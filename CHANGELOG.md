@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Bug Fixes and Improvements
+
+  * Implement an evaluated-keys short-circuit path for `JSONSchex.valid?/2` and `defvalidator` predicates so schemas using `unevaluatedProperties` / `unevaluatedItems` avoid falling back into error-allocating validation, with bare-map annotation tracking, a scalar fast path, O(1) pass/fail for `unevaluatedProperties: false`, generalized object-key saturation switching, and `:maps.iterator/1` map traversal.
+  * Fix Draft 2020-12 bottom-up annotation scoping in `JSONSchex.Validator.Keywords` (`anyOf`, `oneOf`, `not`, `if`/`then`/`else`) and `JSONSchex.Validator.Reference` so parent and sibling evaluated keys never leak into nested `unevaluatedProperties` / `unevaluatedItems`, preserving strict `valid?/2` and `validate/2` parity.
+  * Fix `$id`-rooted `#/$defs/...` fragment pointer cache misses in `JSONSchex.Validator.Reference` via an O(1) `local_refs` fast path, and decouple reference resolution (`$ref` and `$dynamicRef`) from validation execution so short-circuit validation stays out of `JSONSchex.Validator` across local, built-in meta-schema, remote, and JIT references.
+
 ## v0.12.0 (2026-11-24)
 
 ### Bug Fixes and Improvements
