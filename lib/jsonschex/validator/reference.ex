@@ -13,12 +13,89 @@ defmodule JSONSchex.Validator.Reference do
   alias JSONSchex.Draft7.Schemas, as: Draft7Schemas
   alias JSONSchex.Types.{ErrorContext, Schema, ValidationContext}
 
+  @empty_mapset MapSet.new()
+
   @doc """
   Resolves a `$dynamicRef` by checking if the static target has a matching
   `$dynamicAnchor`, then performing dynamic scope lookup through the scope stack.
   Falls back to static `$ref` resolution if no dynamic anchor is found.
   """
-  def validate_dynamic_ref(data, ref_string, {path, evaluated, validation_context} = context) do
+  def validate_dynamic_ref(data, ref_string, {path, evaluated, validation_context}) do
+    case resolve_dynamic_ref(ref_string, validation_context) do
+      {:ok, schema, target_context} ->
+        validate_resolved_target(schema, data, path, target_context, evaluated)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc """
+  Validates a compiled `$ref` using its pre-resolved lookup key.
+
+  `ref_string` is the original reference; `resolved_uri` is the binary key computed
+  during compilation and is looked up without resolving it again. Fragment-only
+  keys distinguish resource-local pointer aliases from registered anchors; other
+  keys are looked up directly in the shared `defs` registry, falling back to
+  resource-local JSON Pointer aliases for fragment references. Cache hits prepare
+  the target's resource context before validation.
+
+  On a cache miss, falls back to `validate_ref/3` with the original reference,
+  allowing built-in schema loading, remote loading, and JIT JSON Pointer resolution.
+  """
+  def validate_ref(data, ref_string, resolved_uri, {path, evaluated, validation_context}) do
+    case resolve_ref(ref_string, resolved_uri, validation_context) do
+      {:ok, schema, target_context} ->
+        validate_resolved_target(schema, data, path, target_context, evaluated)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc """
+  Resolves and validates a static `$ref`.
+
+  Looks up the target schema in the compiled `defs` registry. If not found locally
+  and the reference points to a remote URI, attempts to load it using the `loader`.
+  Supports JSON Pointer references, anchor references, and absolute/relative URIs.
+  """
+  def validate_ref(data, ref_string, {path, evaluated, validation_context}) do
+    case resolve_ref(ref_string, validation_context) do
+      {:ok, schema, target_context} ->
+        validate_resolved_target(schema, data, path, target_context, evaluated)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  # Target schemas evaluate with an isolated annotation scope (Draft 2020-12):
+  # caller-evaluated keys must never leak into a referenced schema's own
+  # unevaluatedProperties/unevaluatedItems, while successful target annotations
+  # are merged back into the caller's set on return.
+  defp validate_resolved_target(schema, data, path, target_context, nil) do
+    Validator.validate_entry(schema, data, path, target_context, nil)
+  end
+
+  defp validate_resolved_target(schema, data, path, target_context, evaluated) do
+    case Validator.validate_entry(schema, data, path, target_context, @empty_mapset) do
+      {:ok, target_evaluated} ->
+        cond do
+          MapSet.size(evaluated) == 0 -> {:ok, target_evaluated}
+          MapSet.size(target_evaluated) == 0 -> {:ok, evaluated}
+          true -> {:ok, MapSet.union(evaluated, target_evaluated)}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc false
+  @spec resolve_dynamic_ref(String.t(), ValidationContext.t()) ::
+          {:ok, Schema.t(), ValidationContext.t()} | {:error, ErrorContext.t()}
+  def resolve_dynamic_ref(ref_string, validation_context) do
     anchor = URIUtil.fragment(ref_string)
 
     static_entry = resolve_scoped_ref(ref_string, validation_context)
@@ -39,59 +116,47 @@ defmodule JSONSchex.Validator.Reference do
           case Map.get(validation_context.root_schema.defs, candidate_uri) do
             %{dynamic_anchor: ^anchor} = schema ->
               schema
+
             _ ->
               nil
           end
         end)
 
       if dynamic_match do
-        validate_resolved({dynamic_match, :registry}, data, path, validation_context, evaluated)
+        resolve_target({dynamic_match, :registry}, validation_context)
       else
-        validate_resolved(static_entry, data, path, validation_context, evaluated)
+        resolve_target(static_entry, validation_context)
       end
     else
-      validate_ref(data, ref_string, context)
+      resolve_ref(ref_string, validation_context)
     end
   end
 
-  @doc """
-  Validates a compiled `$ref` using its pre-resolved lookup key.
-
-  `ref_string` is the original reference; `resolved_uri` is the binary key computed
-  during compilation and is looked up without resolving it again. Fragment-only
-  keys distinguish resource-local pointer aliases from registered anchors; other
-  keys are looked up directly in the shared `defs` registry. Cache hits prepare
-  the target's resource context before validation.
-
-  On a cache miss, falls back to `validate_ref/3` with the original reference,
-  allowing built-in schema loading, remote loading, and JIT JSON Pointer resolution.
-  """
-  def validate_ref(data, ref_string, resolved_uri, {path, evaluated, validation_context} = context) do
-    case resolve_compiled_ref(resolved_uri, validation_context) do
-      {:ok, schema, target_context} ->
-        Validator.validate_entry(schema, data, path, target_context, evaluated)
+  @doc false
+  @spec resolve_ref(String.t(), String.t(), ValidationContext.t()) ::
+          {:ok, Schema.t(), ValidationContext.t()} | {:error, ErrorContext.t()}
+  def resolve_ref(ref_string, resolved_uri, validation_context) do
+    case resolve_compiled_ref(ref_string, resolved_uri, validation_context) do
+      {:ok, _schema, _target_context} = hit ->
+        hit
 
       nil ->
-        validate_ref(data, ref_string, context)
+        resolve_ref(ref_string, validation_context)
     end
   end
 
-  @doc """
-  Resolves and validates a static `$ref`.
-
-  Looks up the target schema in the compiled `defs` registry. If not found locally
-  and the reference points to a remote URI, attempts to load it using the `loader`.
-  Supports JSON Pointer references, anchor references, and absolute/relative URIs.
-  """
-  def validate_ref(data, ref_string, {path, evaluated, validation_context}) do
+  @doc false
+  @spec resolve_ref(String.t(), ValidationContext.t()) ::
+          {:ok, Schema.t(), ValidationContext.t()} | {:error, ErrorContext.t()}
+  def resolve_ref(ref_string, validation_context) do
     effective_context = effective_context_for_ref(validation_context, ref_string)
 
     case resolve_scoped_ref(ref_string, effective_context) do
       nil ->
-        resolve_missing_ref(data, ref_string, path, effective_context, evaluated)
+        resolve_missing_ref(ref_string, effective_context)
 
       {_schema, _origin} = entry ->
-        validate_resolved(entry, data, path, effective_context, evaluated)
+        resolve_target(entry, effective_context)
     end
   end
 
@@ -111,6 +176,50 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
+  defp resolve_compiled_ref(_ref_string, <<?#, _::binary>> = resolved_uri, validation_context) do
+    resolve_compiled_ref(resolved_uri, validation_context)
+  end
+
+  defp resolve_compiled_ref(ref_string, resolved_uri, validation_context) do
+    case Map.get(validation_context.root_schema.defs, resolved_uri) do
+      %Schema{} = schema ->
+        {:ok, schema, context_for_registered_target(schema, validation_context)}
+
+      _ ->
+        resolve_local_pointer_ref(ref_string, validation_context)
+    end
+  end
+
+  # Under an $id-bearing resource, local JSON Pointer refs compile to an absolute
+  # resolved_uri while compiled pointer targets live under bare fragment keys in
+  # the active resource's local_refs map.
+  defp resolve_local_pointer_ref(<<"#/", _::binary>> = ref_string, validation_context) do
+    lookup_local_ref(ref_string, validation_context)
+  end
+
+  defp resolve_local_pointer_ref("#", validation_context) do
+    lookup_local_ref("#", validation_context)
+  end
+
+  defp resolve_local_pointer_ref(<<"#", fragment::binary>> = ref_string, validation_context) do
+    case URI.decode(fragment) do
+      <<"/", _::binary>> -> lookup_local_ref(ref_string, validation_context)
+      _ -> nil
+    end
+  end
+
+  defp resolve_local_pointer_ref(_ref_string, _validation_context), do: nil
+
+  defp lookup_local_ref(ref_string, validation_context) do
+    case Map.get(validation_context.local_refs, ref_string) do
+      %Schema{} = schema ->
+        {:ok, schema, context_for_local_target(schema, validation_context)}
+
+      _ ->
+        nil
+    end
+  end
+
   @doc false
   @spec context_for_child(Schema.t(), ValidationContext.t()) :: ValidationContext.t()
   def context_for_child(%{source_id: nil}, context), do: context
@@ -125,14 +234,12 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  defp validate_resolved({schema, :local}, data, path, context, evaluated) do
-    context = context_for_local_target(schema, context)
-    Validator.validate_entry(schema, data, path, context, evaluated)
+  defp resolve_target({schema, :local}, context) do
+    {:ok, schema, context_for_local_target(schema, context)}
   end
 
-  defp validate_resolved({schema, :registry}, data, path, context, evaluated) do
-    context = context_for_registered_target(schema, context)
-    Validator.validate_entry(schema, data, path, context, evaluated)
+  defp resolve_target({schema, :registry}, context) do
+    {:ok, schema, context_for_registered_target(schema, context)}
   end
 
   defp context_for_local_target(%{source_id: nil}, context), do: context
@@ -195,52 +302,41 @@ defmodule JSONSchex.Validator.Reference do
 
   # A retrieval base need not be registered by $id. An empty reference still
   # belongs to the current raw root, rather than an external load or URI pointer.
-  defp resolve_missing_ref(data, "", path, validation_context, evaluated) do
-    resolve_and_validate_jit(data, validation_context.raw, "", path, validation_context, evaluated)
+  defp resolve_missing_ref("", validation_context) do
+    resolve_jit(validation_context.raw, "", validation_context)
   end
 
-  defp resolve_missing_ref(data, ref_string, path, validation_context, evaluated) do
+  defp resolve_missing_ref(ref_string, validation_context) do
     uri_to_load = resolve_relative_uri(validation_context.source_id, ref_string)
 
     with nil <- check_registry_for_base(uri_to_load, validation_context.root_schema.defs),
          :ok <- check_load_remote(validation_context.root_schema.loader, uri_to_load),
-         result <- load_remote_schema(data, uri_to_load, path, validation_context, evaluated) do
+         result <- load_remote_schema(uri_to_load, validation_context) do
       result
     else
       {:ok, base_schema, fragment} when is_map(base_schema) ->
-        resolve_registry_base_match(data, ref_string, path, validation_context, evaluated, base_schema, fragment)
+        resolve_registry_base_match(validation_context, base_schema, fragment)
 
       :halt ->
-        resolve_and_validate_jit(data, validation_context.raw, uri_to_load, path, validation_context, evaluated)
+        resolve_jit(validation_context.raw, uri_to_load, validation_context)
     end
   end
 
-  defp resolve_registry_base_match(
-         data,
-         _ref_string,
-         path,
-         validation_context,
-         evaluated,
-         base_schema,
-         fragment
-       ) do
+  defp resolve_registry_base_match(validation_context, base_schema, fragment) do
     local_ref = URIUtil.local_ref(fragment)
 
     if base_schema.source_id == validation_context.source_id do
-      resolve_and_validate_jit(data, validation_context.raw, local_ref, path, validation_context, evaluated)
+      resolve_jit(validation_context.raw, local_ref, validation_context)
     else
       updated_context = merge_defs_into_context(validation_context, base_schema.defs)
 
       # Compile the pointer target against the matched resource base, but keep
       # the current validation context so reference entry records the resource
       # transition and preserves dynamic scope semantics.
-      resolve_and_validate_jit(
-        data,
+      resolve_jit(
         base_schema.raw,
         local_ref,
-        path,
         updated_context,
-        evaluated,
         base_schema.source_id
       )
     end
@@ -365,7 +461,7 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  defp load_remote_schema(data, uri, current_path, validation_context, evaluated) do
+  defp load_remote_schema(uri, validation_context) do
     {base, fragment} = URIUtil.split_fragment(uri)
 
     case Map.get(validation_context.root_schema.defs, base) do
@@ -374,12 +470,12 @@ defmodule JSONSchex.Validator.Reference do
           built_in_defs when is_map(built_in_defs) ->
             merged_context = merge_defs_into_context(validation_context, built_in_defs)
             compiled_remote = Map.fetch!(merged_context.root_schema.defs, base)
-            validate_loaded_schema(data, compiled_remote, fragment, current_path, merged_context, evaluated)
+            resolve_loaded_schema(compiled_remote, fragment, merged_context)
 
           nil ->
             case load_external_schema(uri, base, validation_context) do
               {:ok, compiled_remote, merged_context} ->
-                validate_loaded_schema(data, compiled_remote, fragment, current_path, merged_context, evaluated)
+                resolve_loaded_schema(compiled_remote, fragment, merged_context)
 
               :halt ->
                 :halt
@@ -399,7 +495,7 @@ defmodule JSONSchex.Validator.Reference do
           local_refs: local_refs_for(loaded_schema, validation_context.root_schema)
         }
 
-        validate_ref(data, URIUtil.local_ref(fragment), {current_path, evaluated, updated_context})
+        resolve_ref(URIUtil.local_ref(fragment), updated_context)
     end
   end
 
@@ -464,13 +560,13 @@ defmodule JSONSchex.Validator.Reference do
   defp base_uri_or_original(base_uri, _original_base) when is_binary(base_uri), do: base_uri
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
-  defp validate_loaded_schema(data, compiled_schema, fragment, current_path, validation_context, evaluated) do
+  defp resolve_loaded_schema(compiled_schema, fragment, validation_context) do
     updated_context = loaded_schema_context(validation_context, compiled_schema)
 
     if fragment != nil do
-      validate_ref(data, URIUtil.local_ref(fragment), {current_path, evaluated, updated_context})
+      resolve_ref(URIUtil.local_ref(fragment), updated_context)
     else
-      Validator.validate_entry(compiled_schema, data, current_path, updated_context, evaluated)
+      {:ok, compiled_schema, updated_context}
     end
   end
 
@@ -490,15 +586,7 @@ defmodule JSONSchex.Validator.Reference do
     }
   end
 
-  defp resolve_and_validate_jit(
-         data,
-         raw_root,
-         pointer,
-         current_path,
-         validation_context,
-         evaluated,
-         compile_base_uri \\ nil
-       ) do
+  defp resolve_jit(raw_root, pointer, validation_context, compile_base_uri \\ nil) do
     case ExJSONPointer.resolve(raw_root, pointer) do
       {:ok, found_fragment} ->
         {base_uri, resource} = pointer_context(
@@ -520,7 +608,7 @@ defmodule JSONSchex.Validator.Reference do
             # leaf, so subsequent pointers resolve against the same URI and raw root.
             local_refs = if compiled_fragment.raw === resource, do: compiled_fragment.local_refs, else: %{}
             compiled_fragment = %{compiled_fragment | raw: resource, local_refs: local_refs}
-            validate_resolved({compiled_fragment, :registry}, data, current_path, validation_context, evaluated)
+            resolve_target({compiled_fragment, :registry}, validation_context)
 
           {:error, error} ->
             {:error, %ErrorContext{contrast: "invalid_schema", input: pointer, error_detail: error}}
