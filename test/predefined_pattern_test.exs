@@ -12,6 +12,14 @@ defmodule JSONSchex.PredefinedPatternTest do
   @predefined_patterns [
     {"exact literal", "^hello_world$", {:exact, "hello_world"}},
     {"exact empty", "^$", {:exact, ""}},
+    {"exact single group", "^(only)$", {:exact, "only"}},
+    {"exact empty group", "^()$", {:exact, ""}},
+    {"exact literal alternation", "^(foo|bar)$", {:exact_any, %{"foo" => true, "bar" => true}}},
+    {"exact non-capturing alternation", "^(?:yes|no|maybe)$",
+     {:exact_any, %{"yes" => true, "no" => true, "maybe" => true}}},
+    {"exact alternation with empty branch", "^(a|)$", {:exact_any, %{"a" => true, "" => true}}},
+    {"prefix 1-byte", "^/", {:prefix, "/"}},
+    {"prefix 2-byte", "^x-", {:prefix, "x-"}},
     {"prefix literal", "^x-api-", {:prefix, "x-api-"}},
     {"prefix escaped dot", "^v1\\.0\\.", {:prefix, "v1.0."}},
     {"suffix literal", "_id$", {:suffix, "_id"}},
@@ -26,7 +34,30 @@ defmodule JSONSchex.PredefinedPatternTest do
     {"hex fixed", "^[0-9a-fA-F]{8}$", {:ascii_class, :hex, 8, 8}},
     {"word star", "^\\w*$", {:ascii_class, :word, 0, :infinity}},
     {"bracketed word", ~S|^[\w]+$|, {:ascii_class, :word, 1, :infinity}},
-    {"explicit word", "^[A-Z_0-9a-z]+$", {:ascii_class, :word, 1, :infinity}}
+    {"explicit word", "^[A-Z_0-9a-z]+$", {:ascii_class, :word, 1, :infinity}},
+    {"openapi responses", "^[1-5](?:[0-9]{2}|XX)$",
+     {:anchored_seq, 3, 3,
+      [{:range, ?1, ?5}, {:alt, [[{:repeat, :digit, 2}], [{:literal, "XX"}]]}]}},
+    {"case-insensitive literal", "^[Bb][Ee][Aa][Rr][Ee][Rr]$",
+     {:anchored_seq, 6, 6,
+      [
+        {:pair, ?B, ?b},
+        {:pair, ?E, ?e},
+        {:pair, ?A, ?a},
+        {:pair, ?R, ?r},
+        {:pair, ?E, ?e},
+        {:pair, ?R, ?r}
+      ]}},
+    {"version fixed seq", "^v[0-9]\\.[0-9]$",
+     {:anchored_seq, 4, 4, [{:byte, ?v}, :digit, {:byte, ?.}, :digit]}},
+    {"iso date seq", "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+     {:anchored_seq, 10, 10,
+      [{:repeat, :digit, 4}, {:byte, ?-}, {:repeat, :digit, 2}, {:byte, ?-}, {:repeat, :digit, 2}]}},
+    {"variable-length branch seq", "^x(?:a|ab)b$",
+     {:anchored_seq, 3, 4, [{:byte, ?x}, {:alt, [[{:byte, ?a}], [{:literal, "ab"}]]}, {:byte, ?b}]}},
+    {"empty branch seq", "^x(?:|y)$",
+     {:anchored_seq, 1, 2, [{:byte, ?x}, {:alt, [[], [{:byte, ?y}]]}]}},
+    {"literal repeat seq", "^ab{3}$", {:exact, "abbb"}}
   ]
 
   @escaped_range %{"pattern" => ~S|^[\.-z]+$|}
@@ -34,12 +65,23 @@ defmodule JSONSchex.PredefinedPatternTest do
 
   @fallback_patterns [
     "^[^a-z]+$",
-    "^(foo|bar)$",
+    "^(?=foo)bar$",
+    "^(foo|bar)+$",
+    "^(foo|bar)?$",
+    "^(foo|bar){2}$",
+    "^foo|bar$",
+    "^(foo)|bar$",
+    "^((a|b))$",
     "^[a-z]+\\d+$",
     "^a.b$",
     "^\\s+$",
     "^[\\p{L}]+$",
-    "^a?b$"
+    "^a?b$",
+    "^a{0}b$",
+    "^a{1,2}b$",
+    "^a{2}?$",
+    "^a\\$b$",
+    "^[0-9]{2}"
   ]
 
   test "recognizes predefined ASCII pattern shapes" do
@@ -64,15 +106,87 @@ defmodule JSONSchex.PredefinedPatternTest do
   test "predefined matchers agree with the compiled regex" do
     patterns =
       Enum.map(@predefined_patterns, &elem(&1, 1)) ++
-        ["^[a-z0-9_-]+$", "^[A-Z]{2,3}$", "^[a-z]?$"]
+        [
+          "^[a-z0-9_-]+$",
+          "^[A-Z]{2,3}$",
+          "^[a-z]?$",
+          "^(schemas|responses|parameters|examples|requestBodies|headers|securitySchemes|links|callbacks|pathItems)$",
+          "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
+          "^[a-z]{2}(?:_|-)\\d{2}$"
+        ]
 
     subjects = [
       "",
+      "\n",
+      "\n\n",
       "a",
+      "a\n",
+      "a\n\n",
       "A",
       "US",
       "USA",
       "USAA",
+      "only",
+      "only\n",
+      "foo",
+      "bar",
+      "foo\n",
+      "foo\n\n",
+      "baz",
+      "yes",
+      "no",
+      "maybe",
+      "schemas",
+      "schemas\n",
+      "schemas\n\n",
+      "pathItems",
+      "unknownSection",
+      "/",
+      "/pets",
+      "pets",
+      "x",
+      "x-",
+      "x-custom",
+      "200",
+      "200\n",
+      "200\n\n",
+      "100",
+      "599",
+      "5XX",
+      "5XX\n",
+      "5Xx",
+      "600",
+      "099",
+      "20",
+      "2000",
+      "2\n0",
+      "default",
+      "Bearer",
+      "bearer",
+      "BEARER",
+      "Bearer\n",
+      "Bearers",
+      "v1.0",
+      "v1.0\n",
+      "v1X0",
+      "2026-12-03",
+      "2026-12-03\n",
+      "2026-12-3",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "550e8400-e29b-41d4-a716-44665544000g",
+      "ab_12",
+      "ab-12",
+      "ab.12",
+      "xab",
+      "xabb",
+      "xabbb",
+      "xab\n",
+      "xabb\n",
+      "x",
+      "xy",
+      "xyz",
+      "abbb",
+      "abb",
       "hello_world",
       "hello_world\n",
       "\nhello_world",
@@ -147,5 +261,66 @@ defmodule JSONSchex.PredefinedPatternTest do
     embedded = JSONSchex.Schema.compile!(%{"type" => "string", "pattern" => "^[a-z0-9_-]+$"})
     assert :ok = JSONSchex.validate(embedded, "embedded-ok_1")
     assert {:error, [%{rule: :pattern}]} = JSONSchex.validate(embedded, "Bad!")
+
+    embedded_props =
+      JSONSchex.Schema.compile!(%{
+        "type" => "object",
+        "patternProperties" => %{
+          "^x-" => true,
+          "^[1-5](?:[0-9]{2}|XX)$" => %{"type" => "string"}
+        },
+        "additionalProperties" => false
+      })
+
+    assert JSONSchex.valid?(embedded_props, %{"x-meta" => 1, "200" => "ok", "5XX" => "err"})
+    assert :ok = JSONSchex.validate(embedded_props, %{"x-meta" => 1, "200" => "ok", "5XX" => "err"})
+    refute JSONSchex.valid?(embedded_props, %{"200" => 123})
+    refute JSONSchex.valid?(embedded_props, %{"600" => "bad"})
+  end
+
+  test "patternProperties and additionalProperties use predefined matchers with full parity" do
+    schema_raw = %{
+      "type" => "object",
+      "properties" => %{"default" => %{"type" => "string"}},
+      "patternProperties" => %{
+        "^x-" => true,
+        "^/" => %{"type" => "object"},
+        "^[1-5](?:[0-9]{2}|XX)$" => %{"type" => "string"},
+        "^(schemas|responses)$" => %{"type" => "object"}
+      },
+      "additionalProperties" => false
+    }
+
+    assert {:ok, compiled} = JSONSchex.compile(schema_raw)
+    pp_rule = Enum.find(compiled.rules, &(&1.name == :patternProperties))
+    ap_rule = Enum.find(compiled.rules, &(&1.name == :additionalProperties))
+
+    assert Enum.all?(pp_rule.params, &(tuple_size(&1) == 3))
+    assert Enum.all?(ap_rule.params.patterns, &match?({%Regex{}, _}, &1))
+
+    cases = [
+      {%{"default" => "ok", "x-ext" => [1, 2], "/pets" => %{}, "200" => "ok", "5XX" => "err", "schemas" => %{}}, true},
+      {%{"200" => 42}, false},
+      {%{"/pets" => "not-object"}, false},
+      {%{"schemas" => "not-object"}, false},
+      {%{"unknown" => 1}, false},
+      {%{"600" => "out-of-range"}, false}
+    ]
+
+    for {data, expected} <- cases do
+      assert JSONSchex.valid?(compiled, data) == expected
+      assert (JSONSchex.validate(compiled, data) == :ok) == expected
+    end
+  end
+
+  test "predefined matchers reject non-binary subjects with FunctionClauseError" do
+    for source <- ["^/", "^x-", "^x-api-", "^exact$", "^(a|b)$", "_id$", "sub", "", "^\\d+$", "^[1-5](?:[0-9]{2}|XX)$"] do
+      matcher = PredefinedPattern.compile(source)
+      assert matcher != nil
+
+      assert_raise FunctionClauseError, fn ->
+        PredefinedPattern.match?(matcher, 123)
+      end
+    end
   end
 end

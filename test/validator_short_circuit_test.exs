@@ -611,6 +611,35 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
                JSONSchex.validate(if_uneval, %{long_input => 1})
 
       refute JSONSchex.valid?(if_uneval, %{long_input => 1})
+
+      # Boolean-mode `true` subschema skip applies only to predefined matchers;
+      # a PCRE regex entry with `true` subschema must still abort on match limit
+      # both alone and alongside a predefined `true` sibling.
+      {:ok, mixed_bool} =
+        JSONSchex.compile(%{
+          "patternProperties" => %{
+            "^x-" => true,
+            pattern => true
+          }
+        })
+
+      assert {:error, [%{rule: :indeterminate_pattern}]} =
+               JSONSchex.validate(mixed_bool, %{long_input => 1})
+
+      refute JSONSchex.valid?(mixed_bool, %{long_input => 1})
+      assert JSONSchex.valid?(mixed_bool, %{"x-ok" => 1, "ordinary" => 2})
+
+      {:ok, predefined_true_only} =
+        JSONSchex.compile(%{
+          "patternProperties" => %{
+            "^x-" => true,
+            "^y-" => true
+          }
+        })
+
+      assert_parity(predefined_true_only, %{"x-1" => 1, "other" => 2}, true)
+      assert_parity(predefined_true_only, %{}, true)
+      assert_parity(predefined_true_only, "not-a-map", true)
     end
 
     test "cross-type inputs and scalar fast path preserve semantics and $id scope" do

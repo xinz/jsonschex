@@ -964,9 +964,9 @@ defmodule JSONSchex.Compiler do
   defp compile_keyword({"patternProperties", patterns}, _, base, vocabs, ctx) do
     result =
       Enum.reduce_while(patterns, {:ok, []}, fn {pattern, sub}, {:ok, acc} ->
-        with {:ok, regex} <- JSONSchex.Compiler.ECMARegex.compile(pattern),
+        with {:ok, pattern_entry} <- compile_pattern_entry(pattern),
              {:ok, compiled_sub} <- compile_schema_node(sub, base, vocabs, ctx) do
-          {:cont, {:ok, [{regex, compiled_sub} | acc]}}
+          {:cont, {:ok, [pattern_property_entry(pattern_entry, compiled_sub) | acc]}}
         else
           {:error, %Error{} = error} ->
             path = error.path || []
@@ -988,9 +988,9 @@ defmodule JSONSchex.Compiler do
 
     regex_compilation =
       Enum.reduce_while(raw_patterns, {:ok, []}, fn pattern, {:ok, acc} ->
-        case JSONSchex.Compiler.ECMARegex.compile(pattern) do
-          {:ok, regex} ->
-            {:cont, {:ok, [regex | acc]}}
+        case compile_pattern_entry(pattern) do
+          {:ok, pattern_entry} ->
+            {:cont, {:ok, [pattern_entry | acc]}}
 
           {:error, {regex_term, _}} ->
             {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
@@ -1216,10 +1216,11 @@ defmodule JSONSchex.Compiler do
     Enum.reduce_while(patterns, {:ok, [], regex_cache}, fn {pattern, sub},
                                                             {:ok, acc, cache} ->
       case fetch_or_compile_pattern(pattern, cache) do
-        {:ok, regex, updated_cache} ->
+        {:ok, pattern_entry, updated_cache} ->
           case compile_schema_node(sub, base, vocabs, ctx) do
             {:ok, compiled_sub} ->
-              {:cont, {:ok, [{regex, compiled_sub} | acc], updated_cache}}
+              {:cont,
+               {:ok, [pattern_property_entry(pattern_entry, compiled_sub) | acc], updated_cache}}
 
             {:error, %Error{} = error} ->
               path = error.path || []
@@ -1263,8 +1264,8 @@ defmodule JSONSchex.Compiler do
 
     Enum.reduce_while(raw_patterns, {:ok, [], regex_cache}, fn pattern, {:ok, acc, cache} ->
       case fetch_or_compile_pattern(pattern, cache) do
-        {:ok, regex, updated_cache} ->
-          {:cont, {:ok, [regex | acc], updated_cache}}
+        {:ok, pattern_entry, updated_cache} ->
+          {:cont, {:ok, [pattern_entry | acc], updated_cache}}
 
         {:error, {regex_term, _}} ->
           {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
@@ -1274,16 +1275,35 @@ defmodule JSONSchex.Compiler do
 
   defp fetch_or_compile_pattern(pattern, regex_cache) do
     case Map.fetch(regex_cache, pattern) do
-      {:ok, regex} ->
-        {:ok, regex, regex_cache}
+      {:ok, pattern_entry} ->
+        {:ok, pattern_entry, regex_cache}
 
       :error ->
-        case JSONSchex.Compiler.ECMARegex.compile(pattern) do
-          {:ok, regex} -> {:ok, regex, Map.put(regex_cache, pattern, regex)}
-          {:error, _} = error -> error
+        case compile_pattern_entry(pattern) do
+          {:ok, pattern_entry} ->
+            {:ok, pattern_entry, Map.put(regex_cache, pattern, pattern_entry)}
+
+          {:error, _} = error ->
+            error
         end
     end
   end
+
+  defp compile_pattern_entry(pattern) do
+    case JSONSchex.Compiler.ECMARegex.compile(pattern) do
+      {:ok, regex} ->
+        case PredefinedPattern.compile(pattern) do
+          nil -> {:ok, regex}
+          matcher -> {:ok, {regex, matcher}}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp pattern_property_entry({regex, matcher}, compiled_sub), do: {regex, compiled_sub, matcher}
+  defp pattern_property_entry(regex, compiled_sub), do: {regex, compiled_sub}
 
   defp invalid_pattern_properties_regex_error(pattern, regex_term) do
     %Error{

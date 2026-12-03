@@ -6,8 +6,9 @@ defmodule JSONSchex.Validator.Keywords do
   `:ok`, `{:ok, evaluated_keys}`, or `{:error, errors}`.
   """
 
+  alias JSONSchex.PredefinedPattern
   alias JSONSchex.Validator
-  alias JSONSchex.Types.{Error, ErrorContext}
+  alias JSONSchex.Types.{Error, ErrorContext, Schema}
   alias JSONSchex.Validator.Pattern
 
   @empty_mapset MapSet.new()
@@ -20,7 +21,8 @@ defmodule JSONSchex.Validator.Keywords do
             record_eval: 2,
             finalize_eval_result: 2,
             sub_evaluated: 1,
-            record_sub_eval: 2}
+            record_sub_eval: 2,
+            match_pattern?: 3}
 
   defp initial_eval_acc(nil), do: nil
   defp initial_eval_acc(_), do: []
@@ -584,6 +586,30 @@ defmodule JSONSchex.Validator.Keywords do
     do: {finalize_eval_result(errs, eval_keys), cache}
 
   defp reduce_patterns_with_match_cache(
+         [{regex, schema, matcher} | rest_patterns],
+         data_list,
+         path,
+         root,
+         errs,
+         eval_keys,
+         cache
+       ) do
+    {errs, eval_keys, cache} =
+      reduce_pattern_data_with_match_cache(
+        data_list,
+        {regex, matcher},
+        schema,
+        path,
+        root,
+        errs,
+        eval_keys,
+        cache
+      )
+
+    reduce_patterns_with_match_cache(rest_patterns, data_list, path, root, errs, eval_keys, cache)
+  end
+
+  defp reduce_patterns_with_match_cache(
          [{regex, schema} | rest_patterns],
          data_list,
          path,
@@ -598,12 +624,12 @@ defmodule JSONSchex.Validator.Keywords do
     reduce_patterns_with_match_cache(rest_patterns, data_list, path, root, errs, eval_keys, cache)
   end
 
-  defp reduce_pattern_data_with_match_cache([], _regex, _schema, _path, _root, errs, eval_keys, cache),
+  defp reduce_pattern_data_with_match_cache([], _pattern, _schema, _path, _root, errs, eval_keys, cache),
     do: {errs, eval_keys, cache}
 
   defp reduce_pattern_data_with_match_cache(
          [{key, val} | rest],
-         regex,
+         pattern,
          schema,
          path,
          root,
@@ -611,14 +637,14 @@ defmodule JSONSchex.Validator.Keywords do
          eval_keys,
          cache
        ) do
-    if Pattern.match?(regex, key, [key | path]) do
+    if match_pattern?(pattern, key, path) do
       cache = mark_pattern_match(cache, key)
 
       case Validator.validate_entry(schema, val, [key | path], root, nil) do
         {:error, new_errs} ->
           reduce_pattern_data_with_match_cache(
             rest,
-            regex,
+            pattern,
             schema,
             path,
             root,
@@ -630,7 +656,7 @@ defmodule JSONSchex.Validator.Keywords do
         {:ok, _} ->
           reduce_pattern_data_with_match_cache(
             rest,
-            regex,
+            pattern,
             schema,
             path,
             root,
@@ -642,7 +668,7 @@ defmodule JSONSchex.Validator.Keywords do
     else
       reduce_pattern_data_with_match_cache(
         rest,
-        regex,
+        pattern,
         schema,
         path,
         root,
@@ -658,6 +684,41 @@ defmodule JSONSchex.Validator.Keywords do
   # those regex calls whose result is already known.
   defp reduce_patterns_after_additional([], _data_list, _path, _root, _index, errs, eval_keys, cache),
     do: {finalize_eval_result(errs, eval_keys), cache}
+
+  defp reduce_patterns_after_additional(
+         [{regex, schema, matcher} | rest_patterns],
+         data_list,
+         path,
+         root,
+         index,
+         errs,
+         eval_keys,
+         cache
+       ) do
+    {errs, eval_keys} =
+      reduce_pattern_data_after_additional(
+        data_list,
+        {regex, matcher},
+        schema,
+        path,
+        root,
+        index,
+        errs,
+        eval_keys,
+        cache
+      )
+
+    reduce_patterns_after_additional(
+      rest_patterns,
+      data_list,
+      path,
+      root,
+      index + 1,
+      errs,
+      eval_keys,
+      cache
+    )
+  end
 
   defp reduce_patterns_after_additional(
          [{regex, schema} | rest_patterns],
@@ -696,7 +757,7 @@ defmodule JSONSchex.Validator.Keywords do
 
   defp reduce_pattern_data_after_additional(
          [],
-         _regex,
+         _pattern,
          _schema,
          _path,
          _root,
@@ -709,7 +770,7 @@ defmodule JSONSchex.Validator.Keywords do
 
   defp reduce_pattern_data_after_additional(
          [{key, val} | rest],
-         regex,
+         pattern,
          schema,
          path,
          root,
@@ -718,12 +779,12 @@ defmodule JSONSchex.Validator.Keywords do
          eval_keys,
          cache
        ) do
-    if pattern_matches_after_additional?(cache, key, index, regex, path) do
+    if pattern_matches_after_additional?(cache, key, index, pattern, path) do
       case Validator.validate_entry(schema, val, [key | path], root, nil) do
         {:error, new_errs} ->
           reduce_pattern_data_after_additional(
             rest,
-            regex,
+            pattern,
             schema,
             path,
             root,
@@ -736,7 +797,7 @@ defmodule JSONSchex.Validator.Keywords do
         {:ok, _} ->
           reduce_pattern_data_after_additional(
             rest,
-            regex,
+            pattern,
             schema,
             path,
             root,
@@ -749,7 +810,7 @@ defmodule JSONSchex.Validator.Keywords do
     else
       reduce_pattern_data_after_additional(
         rest,
-        regex,
+        pattern,
         schema,
         path,
         root,
@@ -761,7 +822,7 @@ defmodule JSONSchex.Validator.Keywords do
     end
   end
 
-  defp pattern_matches_after_additional?(%{matches: matches}, key, index, regex, path) do
+  defp pattern_matches_after_additional?(%{matches: matches}, key, index, pattern, path) do
     case Map.fetch(matches, key) do
       {:ok, :no_match} ->
         false
@@ -773,7 +834,7 @@ defmodule JSONSchex.Validator.Keywords do
         false
 
       _ ->
-        Pattern.match?(regex, key, [key | path])
+        match_pattern?(pattern, key, path)
     end
   end
 
@@ -787,6 +848,45 @@ defmodule JSONSchex.Validator.Keywords do
   defp reduce_patterns([], _data_list, _path, _root, errs, eval_keys),
     do: finalize_eval_result(errs, eval_keys)
 
+  # Without evaluated-key tracking, a predefined matcher with a `true` subschema
+  # can neither fail nor abort with :indeterminate_pattern.
+  defp reduce_patterns(
+         [{_regex, %Schema{rules: []}, _matcher} | rest_patterns],
+         data_list,
+         path,
+         root,
+         errs,
+         nil
+       ) do
+    reduce_patterns(rest_patterns, data_list, path, root, errs, nil)
+  end
+
+  defp reduce_patterns(
+         [{_regex, %Schema{rules: []}, matcher} | rest_patterns],
+         data_list,
+         path,
+         root,
+         errs,
+         eval_keys
+       ) do
+    eval_keys2 = collect_true_pattern_keys(data_list, matcher, eval_keys)
+    reduce_patterns(rest_patterns, data_list, path, root, errs, eval_keys2)
+  end
+
+  defp reduce_patterns(
+         [{regex, schema, matcher} | rest_patterns],
+         data_list,
+         path,
+         root,
+         errs,
+         eval_keys
+       ) do
+    {errs2, eval_keys2} =
+      reduce_pattern_data(data_list, {regex, matcher}, schema, path, root, errs, eval_keys)
+
+    reduce_patterns(rest_patterns, data_list, path, root, errs2, eval_keys2)
+  end
+
   defp reduce_patterns([{regex, schema} | rest_patterns], data_list, path, root, errs, eval_keys) do
     {errs2, eval_keys2} =
       reduce_pattern_data(data_list, regex, schema, path, root, errs, eval_keys)
@@ -794,19 +894,29 @@ defmodule JSONSchex.Validator.Keywords do
     reduce_patterns(rest_patterns, data_list, path, root, errs2, eval_keys2)
   end
 
-  defp reduce_pattern_data([], _regex, _schema, _path, _root, errs, eval_keys),
+  defp collect_true_pattern_keys([], _matcher, eval_keys), do: eval_keys
+
+  defp collect_true_pattern_keys([{key, _val} | rest], matcher, eval_keys) do
+    if PredefinedPattern.match?(matcher, key) do
+      collect_true_pattern_keys(rest, matcher, [key | eval_keys])
+    else
+      collect_true_pattern_keys(rest, matcher, eval_keys)
+    end
+  end
+
+  defp reduce_pattern_data([], _pattern, _schema, _path, _root, errs, eval_keys),
     do: {errs, eval_keys}
 
-  defp reduce_pattern_data([{key, val} | rest], regex, schema, path, root, errs, eval_keys) do
-    if Pattern.match?(regex, key, [key | path]) do
+  defp reduce_pattern_data([{key, val} | rest], pattern, schema, path, root, errs, eval_keys) do
+    if match_pattern?(pattern, key, path) do
       case Validator.validate_entry(schema, val, [key | path], root, nil) do
         {:error, new_errs} ->
-          reduce_pattern_data(rest, regex, schema, path, root, [new_errs | errs], eval_keys)
+          reduce_pattern_data(rest, pattern, schema, path, root, [new_errs | errs], eval_keys)
 
         {:ok, _} ->
           reduce_pattern_data(
             rest,
-            regex,
+            pattern,
             schema,
             path,
             root,
@@ -815,8 +925,20 @@ defmodule JSONSchex.Validator.Keywords do
           )
       end
     else
-      reduce_pattern_data(rest, regex, schema, path, root, errs, eval_keys)
+      reduce_pattern_data(rest, pattern, schema, path, root, errs, eval_keys)
     end
+  end
+
+  defp match_pattern?({_regex, matcher}, key, _path),
+    do: PredefinedPattern.match?(matcher, key)
+
+  defp match_pattern?(regex, key, path),
+    do: Pattern.match?(regex, key, [key | path])
+
+  defp any_pattern_match?([], _key, _path), do: false
+
+  defp any_pattern_match?([pattern | rest], key, path) do
+    if match_pattern?(pattern, key, path), do: true, else: any_pattern_match?(rest, key, path)
   end
 
   @doc """
@@ -1049,8 +1171,8 @@ defmodule JSONSchex.Validator.Keywords do
 
   defp first_matching_pattern([], _key, _index, _path), do: :no_match
 
-  defp first_matching_pattern([regex | rest], key, index, path) do
-    if Pattern.match?(regex, key, [key | path]) do
+  defp first_matching_pattern([pattern | rest], key, index, path) do
+    if match_pattern?(pattern, key, path) do
       {:first_match, index}
     else
       first_matching_pattern(rest, key, index + 1, path)
@@ -1074,7 +1196,7 @@ defmodule JSONSchex.Validator.Keywords do
       MapSet.member?(known, key) ->
         reduce_additional(rest, schema, known, patterns, path, root, errs, eval_keys)
 
-      patterns != [] and Enum.any?(patterns, &Pattern.match?(&1, key, [key | path])) ->
+      patterns != [] and any_pattern_match?(patterns, key, path) ->
         reduce_additional(rest, schema, known, patterns, path, root, errs, eval_keys)
 
       true ->
@@ -1233,7 +1355,7 @@ defmodule JSONSchex.Validator.Keywords do
       MapSet.member?(known, key) ->
         reduce_collect_additional(rest, known, patterns, path, eval_keys)
 
-      patterns != [] and Enum.any?(patterns, &Pattern.match?(&1, key, [key | path])) ->
+      patterns != [] and any_pattern_match?(patterns, key, path) ->
         reduce_collect_additional(rest, known, patterns, path, eval_keys)
 
       true ->

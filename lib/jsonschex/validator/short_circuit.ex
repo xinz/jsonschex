@@ -184,9 +184,32 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp check_rule(:properties, _compiled_props, _data, _ctx), do: true
 
+  # A predefined matcher cannot raise :indeterminate_pattern, so an always-valid
+  # `true` subschema is a no-op in boolean/saturated mode.
+  defp check_rule(:patternProperties, [{_regex, %Schema{rules: []}, _matcher}], _data, _ctx),
+    do: true
+
+  defp check_rule(:patternProperties, _compiled_patterns, data, _ctx)
+       when is_map(data) and map_size(data) == 0,
+       do: true
+
+  defp check_rule(:patternProperties, [{_regex, sub_schema, matcher}], data, ctx)
+       when is_map(data) do
+    check_single_predefined_pattern(:maps.next(:maps.iterator(data)), matcher, sub_schema, ctx)
+  end
+
+  defp check_rule(:patternProperties, [{regex, sub_schema}], data, ctx)
+       when is_map(data) do
+    check_single_regex_pattern(:maps.next(:maps.iterator(data)), regex, sub_schema, ctx)
+  end
+
   defp check_rule(:patternProperties, compiled_patterns, data, ctx)
-       when is_map(data),
-       do: check_pattern_properties(:maps.next(:maps.iterator(data)), compiled_patterns, ctx)
+       when is_map(data) do
+    case active_check_patterns(compiled_patterns) do
+      [] -> true
+      active -> check_pattern_properties(:maps.next(:maps.iterator(data)), active, ctx)
+    end
+  end
 
   defp check_rule(:patternProperties, _compiled_patterns, _data, _ctx), do: true
 
@@ -404,6 +427,46 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
+  defp active_check_patterns(patterns) do
+    if has_skippable_check_pattern?(patterns) do
+      Enum.reject(patterns, &match?({_regex, %Schema{rules: []}, _matcher}, &1))
+    else
+      patterns
+    end
+  end
+
+  defp has_skippable_check_pattern?([]), do: false
+  defp has_skippable_check_pattern?([{_regex, %Schema{rules: []}, _matcher} | _]), do: true
+  defp has_skippable_check_pattern?([_ | rest]), do: has_skippable_check_pattern?(rest)
+
+  defp check_single_predefined_pattern(:none, _matcher, _sub_schema, _ctx), do: true
+
+  defp check_single_predefined_pattern({key, val, iter}, matcher, sub_schema, ctx) do
+    if PredefinedPattern.match?(matcher, key) do
+      if valid_entry?(sub_schema, val, ctx) do
+        check_single_predefined_pattern(:maps.next(iter), matcher, sub_schema, ctx)
+      else
+        false
+      end
+    else
+      check_single_predefined_pattern(:maps.next(iter), matcher, sub_schema, ctx)
+    end
+  end
+
+  defp check_single_regex_pattern(:none, _regex, _sub_schema, _ctx), do: true
+
+  defp check_single_regex_pattern({key, val, iter}, regex, sub_schema, ctx) do
+    if Pattern.match?(regex, key, [key]) do
+      if valid_entry?(sub_schema, val, ctx) do
+        check_single_regex_pattern(:maps.next(iter), regex, sub_schema, ctx)
+      else
+        false
+      end
+    else
+      check_single_regex_pattern(:maps.next(iter), regex, sub_schema, ctx)
+    end
+  end
+
   defp check_pattern_properties(:none, _patterns, _ctx), do: true
 
   defp check_pattern_properties({key, val, iter}, patterns, ctx) do
@@ -415,6 +478,18 @@ defmodule JSONSchex.Validator.ShortCircuit do
   end
 
   defp check_key_against_patterns([], _key, _val, _ctx), do: true
+
+  defp check_key_against_patterns([{_regex, sub_schema, matcher} | rest], key, val, ctx) do
+    if PredefinedPattern.match?(matcher, key) do
+      if valid_entry?(sub_schema, val, ctx) do
+        check_key_against_patterns(rest, key, val, ctx)
+      else
+        false
+      end
+    else
+      check_key_against_patterns(rest, key, val, ctx)
+    end
+  end
 
   defp check_key_against_patterns([{regex, sub_schema} | rest], key, val, ctx) do
     if Pattern.match?(regex, key, [key]) do
@@ -594,6 +669,32 @@ defmodule JSONSchex.Validator.ShortCircuit do
   end
 
   defp eval_rule(:properties, _compiled_props, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(
+         :patternProperties,
+         [{_regex, %Schema{rules: []}, matcher}],
+         data,
+         _ctx,
+         acc
+       )
+       when is_map(data) do
+    {:ok, eval_single_true_pattern(:maps.next(:maps.iterator(data)), matcher, acc)}
+  end
+
+  defp eval_rule(
+         :patternProperties,
+         [{_regex, sub_schema, matcher}],
+         data,
+         ctx,
+         acc
+       )
+       when is_map(data) do
+    eval_single_predefined_pattern(:maps.next(:maps.iterator(data)), matcher, sub_schema, ctx, acc)
+  end
+
+  defp eval_rule(:patternProperties, [{regex, sub_schema}], data, ctx, acc) when is_map(data) do
+    eval_single_regex_pattern(:maps.next(:maps.iterator(data)), regex, sub_schema, ctx, acc)
+  end
 
   defp eval_rule(:patternProperties, compiled_patterns, data, ctx, acc) when is_map(data) do
     eval_pattern_properties(:maps.next(:maps.iterator(data)), compiled_patterns, ctx, acc)
@@ -860,6 +961,60 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
+  defp eval_single_true_pattern(:none, _matcher, acc), do: acc
+
+  defp eval_single_true_pattern({key, _val, iter}, matcher, acc) when is_map_key(acc, key) do
+    eval_single_true_pattern(:maps.next(iter), matcher, acc)
+  end
+
+  defp eval_single_true_pattern({key, _val, iter}, matcher, acc) do
+    if PredefinedPattern.match?(matcher, key) do
+      eval_single_true_pattern(:maps.next(iter), matcher, :maps.put(key, true, acc))
+    else
+      eval_single_true_pattern(:maps.next(iter), matcher, acc)
+    end
+  end
+
+  defp eval_single_predefined_pattern(:none, _matcher, _sub_schema, _ctx, acc), do: {:ok, acc}
+
+  defp eval_single_predefined_pattern({key, val, iter}, matcher, sub_schema, ctx, acc) do
+    if PredefinedPattern.match?(matcher, key) do
+      if valid_entry?(sub_schema, val, ctx) do
+        eval_single_predefined_pattern(
+          :maps.next(iter),
+          matcher,
+          sub_schema,
+          ctx,
+          :maps.put(key, true, acc)
+        )
+      else
+        :error
+      end
+    else
+      eval_single_predefined_pattern(:maps.next(iter), matcher, sub_schema, ctx, acc)
+    end
+  end
+
+  defp eval_single_regex_pattern(:none, _regex, _sub_schema, _ctx, acc), do: {:ok, acc}
+
+  defp eval_single_regex_pattern({key, val, iter}, regex, sub_schema, ctx, acc) do
+    if Pattern.match?(regex, key, [key]) do
+      if valid_entry?(sub_schema, val, ctx) do
+        eval_single_regex_pattern(
+          :maps.next(iter),
+          regex,
+          sub_schema,
+          ctx,
+          :maps.put(key, true, acc)
+        )
+      else
+        :error
+      end
+    else
+      eval_single_regex_pattern(:maps.next(iter), regex, sub_schema, ctx, acc)
+    end
+  end
+
   defp eval_pattern_properties(:none, _patterns, _ctx, acc), do: {:ok, acc}
 
   defp eval_pattern_properties({key, val, iter}, patterns, ctx, acc) do
@@ -876,6 +1031,29 @@ defmodule JSONSchex.Validator.ShortCircuit do
   end
 
   defp eval_key_against_patterns([], _key, _val, _ctx, matched?), do: {:ok, matched?}
+
+  defp eval_key_against_patterns(
+         [{_regex, %Schema{rules: []}, matcher} | rest],
+         key,
+         val,
+         ctx,
+         matched?
+       ) do
+    next_matched? = matched? or PredefinedPattern.match?(matcher, key)
+    eval_key_against_patterns(rest, key, val, ctx, next_matched?)
+  end
+
+  defp eval_key_against_patterns([{_regex, sub_schema, matcher} | rest], key, val, ctx, matched?) do
+    if PredefinedPattern.match?(matcher, key) do
+      if valid_entry?(sub_schema, val, ctx) do
+        eval_key_against_patterns(rest, key, val, ctx, true)
+      else
+        :error
+      end
+    else
+      eval_key_against_patterns(rest, key, val, ctx, matched?)
+    end
+  end
 
   defp eval_key_against_patterns([{regex, sub_schema} | rest], key, val, ctx, matched?) do
     if Pattern.match?(regex, key, [key]) do
@@ -915,6 +1093,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
   end
 
   defp any_pattern_match?([], _key), do: false
+
+  defp any_pattern_match?([{_regex, matcher} | rest], key) do
+    if PredefinedPattern.match?(matcher, key), do: true, else: any_pattern_match?(rest, key)
+  end
 
   defp any_pattern_match?([regex | rest], key) do
     if Pattern.match?(regex, key, [key]), do: true, else: any_pattern_match?(rest, key)

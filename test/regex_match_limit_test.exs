@@ -436,10 +436,13 @@ defmodule JSONSchex.Test.RegexMatchLimitTest do
     rules =
       Enum.map(rules, fn
         %Rule{name: :patternProperties, params: patterns} = rule ->
-          %{rule | params: Enum.sort_by(patterns, fn {regex, _schema} -> rank.(regex) end)}
+          %{rule | params: Enum.sort_by(patterns, fn entry -> rank.(elem(entry, 0)) end)}
 
         %Rule{name: :additionalProperties, params: %{patterns: patterns} = params} = rule ->
-          %{rule | params: %{params | patterns: Enum.sort_by(patterns, rank)}}
+          %{
+            rule
+            | params: %{params | patterns: Enum.sort_by(patterns, &rank.(pattern_regex(&1)))}
+          }
 
         rule ->
           rule
@@ -447,6 +450,9 @@ defmodule JSONSchex.Test.RegexMatchLimitTest do
 
     %{schema | rules: rules}
   end
+
+  defp pattern_regex({%Regex{} = regex, _matcher}), do: regex
+  defp pattern_regex(%Regex{} = regex), do: regex
 
   # Reverse only additionalProperties' regexes, preserving ordinary semantics
   # while disabling the cache's exact-sequence gate for these two-pattern tests.

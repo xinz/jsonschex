@@ -52,8 +52,15 @@ defmodule JSONSchex.Compiler.Cache do
 
   # Visit only compiler-owned schema slots, never arbitrary enum/const data or
   # raw documents. Unrecognized future rule shapes safely miss reuse.
+  defp index_rule(%Rule{name: :patternProperties, params: entries}, index) do
+    Enum.reduce(entries, index, fn
+      {_regex, child, _matcher}, acc -> index_schema(child, acc)
+      {_regex, child}, acc -> index_schema(child, acc)
+    end)
+  end
+
   defp index_rule(%Rule{name: name, params: pairs}, index)
-       when name in [:properties, :patternProperties, :dependentSchemas] do
+       when name in [:properties, :dependentSchemas] do
     Enum.reduce(pairs, index, fn {_key, child}, acc -> index_schema(child, acc) end)
   end
 
