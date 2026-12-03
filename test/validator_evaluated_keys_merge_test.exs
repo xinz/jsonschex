@@ -246,13 +246,71 @@ defmodule JSONSchex.Test.ValidatorEvaluatedKeysMergeTest do
     assert Enum.map(public_errors, & &1.rule) == expected_rules
   end
 
-  test "anyOf retains its existing list-valued evaluated-key behavior on the direct-merge fallback" do
+  test "anyOf preserves incoming parent evaluated keys without leaking or flattening them into branches" do
     assert {:ok, schema} = JSONSchex.compile(%{"anyOf" => [true, true, true, true]})
     parent_evaluated_keys = MapSet.new(Enum.map(1..8, &[&1]))
 
     assert {:ok, evaluated} = validate_entry(schema, %{}, parent_evaluated_keys)
-    assert evaluated == MapSet.union(parent_evaluated_keys, MapSet.new(1..8))
+    assert evaluated == parent_evaluated_keys
   end
+
+  test "parent and sibling evaluated keys never leak into nested unevaluatedProperties" do
+    # 1. if -> then isolation (then must not see annotations from sibling if)
+    {:ok, if_then} =
+      JSONSchex.compile(%{
+        "if" => %{"properties" => %{"a" => true}},
+        "then" => %{"unevaluatedProperties" => false},
+        "unevaluatedProperties" => true
+      })
+
+    assert {:error, [%{rule: :unevaluatedProperties, path: ["a"]}]} =
+             JSONSchex.validate(if_then, %{"a" => 1})
+
+    # 2. parent properties -> anyOf isolation
+    {:ok, props_any_of} =
+      JSONSchex.compile(%{
+        "properties" => %{"a" => true},
+        "anyOf" => [%{"unevaluatedProperties" => false}],
+        "unevaluatedProperties" => true
+      })
+
+    assert {:error, [%{rule: :unevaluatedProperties, path: ["a"]}]} =
+             JSONSchex.validate(props_any_of, %{"a" => 1})
+
+    # 3. parent properties -> oneOf isolation
+    {:ok, props_one_of} =
+      JSONSchex.compile(%{
+        "properties" => %{"a" => true},
+        "oneOf" => [%{"unevaluatedProperties" => false}],
+        "unevaluatedProperties" => true
+      })
+
+    assert {:error, [%{rule: :unevaluatedProperties, path: ["a"]}]} =
+             JSONSchex.validate(props_one_of, %{"a" => 1})
+
+    # 4. parent properties -> not isolation
+    {:ok, props_not} =
+      JSONSchex.compile(%{
+        "properties" => %{"a" => true},
+        "not" => %{"unevaluatedProperties" => false},
+        "unevaluatedProperties" => false
+      })
+
+    assert :ok == JSONSchex.validate(props_not, %{"a" => 1})
+
+    # 5. parent properties -> anyOf -> $ref isolation
+    {:ok, props_ref} =
+      JSONSchex.compile(%{
+        "properties" => %{"a" => true},
+        "anyOf" => [%{"$ref" => "#/$defs/strict"}],
+        "unevaluatedProperties" => true,
+        "$defs" => %{"strict" => %{"unevaluatedProperties" => false}}
+      })
+
+    assert {:error, [%{rule: :unevaluatedProperties, path: ["a"]}]} =
+             JSONSchex.validate(props_ref, %{"a" => 1})
+  end
+
 
   test "failed allOf and dependentSchemas discard successful child evaluated keys" do
     assert {:ok, all_of_schema} =

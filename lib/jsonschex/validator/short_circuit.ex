@@ -2,11 +2,13 @@ defmodule JSONSchex.Validator.ShortCircuit do
   @moduledoc false
   # Short-circuiting boolean validation engine.
   #
-  # Avoids allocating `%Error{}`, `%ErrorContext{}`, `path` lists, and `MapSet`
-  # evaluated-key annotations whenever a schema node does not depend on
-  # `unevaluatedProperties` or `unevaluatedItems`. Nodes with
-  # `needs_evaluated_annotations: true` delegate to `JSONSchex.Validator.validate_entry/4`
-  # to preserve full Draft 2020-12 annotation semantics.
+  # Avoids allocating `%Error{}`, `%ErrorContext{}`, and `path` lists across all
+  # schema nodes. Nodes with `needs_evaluated_annotations: false` run in zero-
+  # allocation boolean mode (`valid_entry?/3`). Nodes with
+  # `needs_evaluated_annotations: true` track evaluated property keys and array
+  # indices in a bare map (`%{key => true}`) via `eval_entry/3` with bottom-up
+  # Draft 2020-12 annotation scoping, returning immediately to boolean mode for
+  # child-location validations and once an object's evaluated keys saturate.
 
   alias JSONSchex.Compiler.Predicates
   alias JSONSchex.Compiler.Predicates.MultipleOf
@@ -14,8 +16,34 @@ defmodule JSONSchex.Validator.ShortCircuit do
   alias JSONSchex.Guards
   alias JSONSchex.PredefinedPattern
   alias JSONSchex.Types.{Error, Rule, Schema, ValidationContext}
-  alias JSONSchex.Validator
   alias JSONSchex.Validator.{Keywords, Pattern, Reference}
+
+  @pure_assertion_rules [
+    :boolean_schema,
+    :type,
+    :minimum,
+    :maximum,
+    :exclusiveMinimum,
+    :exclusiveMaximum,
+    :multipleOf,
+    :minLength,
+    :maxLength,
+    :pattern,
+    :format,
+    :minProperties,
+    :maxProperties,
+    :minItems,
+    :maxItems,
+    :uniqueItems,
+    :enum,
+    :const,
+    :required,
+    :propertyNames,
+    :dependentRequired,
+    :contentEncoding,
+    :contentMediaType,
+    :contentSchema
+  ]
 
   @spec valid?(Schema.t(), term()) :: boolean()
   def valid?(%Schema{} = root_schema, data) do
@@ -28,8 +56,9 @@ defmodule JSONSchex.Validator.ShortCircuit do
   # Internal entry point for generated predicates too. Only the outer predicate
   # catches pattern errors: a nested `not` must not invert them into a match.
   @spec valid_entry?(Schema.t(), term(), ValidationContext.t() | Schema.t()) :: boolean()
-  def valid_entry?(%Schema{needs_evaluated_annotations: true} = schema, data, ctx) do
-    match?({:ok, _}, Validator.validate_entry(schema, data, [], ensure_context(ctx)))
+  def valid_entry?(%Schema{needs_evaluated_annotations: true} = schema, data, ctx)
+      when is_map(data) or is_list(data) do
+    match?({:ok, _}, eval_entry(schema, data, ctx))
   end
 
   def valid_entry?(%Schema{rules: []}, _data, _ctx), do: true
@@ -157,7 +186,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp check_rule(:patternProperties, compiled_patterns, data, ctx)
        when is_map(data),
-       do: check_pattern_properties(compiled_patterns, Map.to_list(data), ctx)
+       do: check_pattern_properties(:maps.next(:maps.iterator(data)), compiled_patterns, ctx)
 
   defp check_rule(:patternProperties, _compiled_patterns, _data, _ctx), do: true
 
@@ -171,26 +200,32 @@ defmodule JSONSchex.Validator.ShortCircuit do
          ctx
        )
        when is_map(data) do
-    check_additional_properties(Map.to_list(data), compiled_sub, known_props, patterns, ctx)
+    check_additional_properties(
+      :maps.next(:maps.iterator(data)),
+      compiled_sub,
+      known_props,
+      patterns,
+      ctx
+    )
   end
 
   defp check_rule(:additionalProperties, _params, _data, _ctx), do: true
 
   defp check_rule(:propertyNames, compiled_sub, data, ctx)
        when is_map(data),
-       do: check_property_names(Map.keys(data), compiled_sub, ctx)
+       do: check_property_names(:maps.next(:maps.iterator(data)), compiled_sub, ctx)
 
   defp check_rule(:propertyNames, _compiled_sub, _data, _ctx), do: true
 
   defp check_rule(:dependentRequired, deps, data, _ctx)
        when is_map(data),
-       do: check_dependent_required(Map.to_list(deps), data)
+       do: check_dependent_required_iter(:maps.next(:maps.iterator(deps)), data)
 
   defp check_rule(:dependentRequired, _deps, _data, _ctx), do: true
 
   defp check_rule(:dependentSchemas, compiled_deps, data, ctx)
        when is_map(data),
-       do: check_dependent_schemas(Map.to_list(compiled_deps), data, ctx)
+       do: check_dependent_schemas(:maps.next(:maps.iterator(compiled_deps)), data, ctx)
 
   defp check_rule(:dependentSchemas, _compiled_deps, _data, _ctx), do: true
 
@@ -198,10 +233,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp check_rule(:dependencies, _params, data, _ctx) when not is_map(data), do: true
 
   defp check_rule(:dependencies, %{mode: :required, required: req}, data, _ctx),
-    do: check_dependent_required(Map.to_list(req), data)
+    do: check_dependent_required_iter(:maps.next(:maps.iterator(req)), data)
 
   defp check_rule(:dependencies, %{mode: :schemas, schemas: schemas}, data, ctx),
-    do: check_dependent_schemas(Map.to_list(schemas), data, ctx)
+    do: check_dependent_schemas(:maps.next(:maps.iterator(schemas)), data, ctx)
 
   defp check_rule(
          :dependencies,
@@ -209,8 +244,8 @@ defmodule JSONSchex.Validator.ShortCircuit do
          data,
          ctx
        ) do
-    check_dependent_required(Map.to_list(req), data) and
-      check_dependent_schemas(Map.to_list(schemas), data, ctx)
+    check_dependent_required_iter(:maps.next(:maps.iterator(req)), data) and
+      check_dependent_schemas(:maps.next(:maps.iterator(schemas)), data, ctx)
   end
 
   # --- Array Rules ---
@@ -293,21 +328,25 @@ defmodule JSONSchex.Validator.ShortCircuit do
        ) do
     validation_ctx = ensure_context(ctx)
 
-    case Reference.resolve_compiled_ref(resolved_uri, validation_ctx) do
+    case Reference.resolve_ref(ref_string, resolved_uri, validation_ctx) do
       {:ok, target_schema, target_ctx} ->
         valid_entry?(target_schema, data, target_ctx)
 
-      nil ->
-        match?(
-          {:ok, _},
-          Reference.validate_ref(data, ref_string, resolved_uri, {[], nil, validation_ctx})
-        )
+      {:error, _} ->
+        false
     end
   end
 
   defp check_rule(:dynamicRef, ref, data, ctx) do
     validation_ctx = ensure_context(ctx)
-    match?({:ok, _}, Reference.validate_dynamic_ref(data, ref, {[], nil, validation_ctx}))
+
+    case Reference.resolve_dynamic_ref(ref, validation_ctx) do
+      {:ok, target_schema, target_ctx} ->
+        valid_entry?(target_schema, data, target_ctx)
+
+      {:error, _} ->
+        false
+    end
   end
 
   defp check_rule(
@@ -336,6 +375,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
     Keywords.validate_content_assertion(data, media_type, encoding, []) == :ok
   end
 
+  # Scalar fast path: unevaluated* rules are no-ops for non-matching JSON types.
+  defp check_rule(:unevaluatedProperties, _params, data, _ctx) when not is_map(data), do: true
+  defp check_rule(:unevaluatedItems, _params, data, _ctx) when not is_list(data), do: true
+
   defp check_rule(name, _params, _data, _ctx) do
     raise ArgumentError, "unsupported compiled rule: #{inspect(name)}"
   end
@@ -361,75 +404,63 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
-  defp check_pattern_properties([], _data_list, _ctx), do: true
+  defp check_pattern_properties(:none, _patterns, _ctx), do: true
 
-  defp check_pattern_properties([{regex, sub_schema} | rest], data_list, ctx) do
-    if check_pattern_entries(data_list, regex, sub_schema, ctx) do
-      check_pattern_properties(rest, data_list, ctx)
+  defp check_pattern_properties({key, val, iter}, patterns, ctx) do
+    if check_key_against_patterns(patterns, key, val, ctx) do
+      check_pattern_properties(:maps.next(iter), patterns, ctx)
     else
       false
     end
   end
 
-  defp check_pattern_entries([], _regex, _sub_schema, _ctx), do: true
+  defp check_key_against_patterns([], _key, _val, _ctx), do: true
 
-  defp check_pattern_entries([{key, val} | rest], regex, sub_schema, ctx) do
+  defp check_key_against_patterns([{regex, sub_schema} | rest], key, val, ctx) do
     if Pattern.match?(regex, key, [key]) do
       if valid_entry?(sub_schema, val, ctx) do
-        check_pattern_entries(rest, regex, sub_schema, ctx)
+        check_key_against_patterns(rest, key, val, ctx)
       else
         false
       end
     else
-      check_pattern_entries(rest, regex, sub_schema, ctx)
+      check_key_against_patterns(rest, key, val, ctx)
     end
   end
 
-  defp check_additional_properties([], _sub, _known, _patterns, _ctx), do: true
+  defp check_additional_properties(:none, _sub, _known, _patterns, _ctx), do: true
 
-  defp check_additional_properties([{key, val} | rest], sub, known, patterns, ctx) do
+  defp check_additional_properties({key, val, iter}, sub, known, patterns, ctx) do
     cond do
       MapSet.member?(known, key) ->
-        check_additional_properties(rest, sub, known, patterns, ctx)
+        check_additional_properties(:maps.next(iter), sub, known, patterns, ctx)
 
-      patterns != [] and Enum.any?(patterns, &Pattern.match?(&1, key, [key])) ->
-        check_additional_properties(rest, sub, known, patterns, ctx)
+      patterns != [] and any_pattern_match?(patterns, key) ->
+        check_additional_properties(:maps.next(iter), sub, known, patterns, ctx)
 
       valid_entry?(sub, val, ctx) ->
-        check_additional_properties(rest, sub, known, patterns, ctx)
+        check_additional_properties(:maps.next(iter), sub, known, patterns, ctx)
 
       true ->
         false
     end
   end
 
-  defp check_property_names([], _sub, _ctx), do: true
+  defp check_property_names(:none, _sub, _ctx), do: true
 
-  defp check_property_names([key | rest], sub, ctx) do
-    if valid_entry?(sub, key, ctx), do: check_property_names(rest, sub, ctx), else: false
+  defp check_property_names({key, _val, iter}, sub, ctx) do
+    if valid_entry?(sub, key, ctx), do: check_property_names(:maps.next(iter), sub, ctx), else: false
   end
 
-  defp check_dependent_required([], _data), do: true
+  defp check_dependent_schemas(:none, _data, _ctx), do: true
 
-  defp check_dependent_required([{prop, req_keys} | rest], data) do
-    if :maps.is_key(prop, data) do
-      if all_keys_present?(req_keys, data),
-        do: check_dependent_required(rest, data),
-        else: false
-    else
-      check_dependent_required(rest, data)
-    end
-  end
-
-  defp check_dependent_schemas([], _data, _ctx), do: true
-
-  defp check_dependent_schemas([{prop, sub_schema} | rest], data, ctx) do
+  defp check_dependent_schemas({prop, sub_schema, iter}, data, ctx) do
     if :maps.is_key(prop, data) do
       if valid_entry?(sub_schema, data, ctx),
-        do: check_dependent_schemas(rest, data, ctx),
+        do: check_dependent_schemas(:maps.next(iter), data, ctx),
         else: false
     else
-      check_dependent_schemas(rest, data, ctx)
+      check_dependent_schemas(:maps.next(iter), data, ctx)
     end
   end
 
@@ -496,6 +527,581 @@ defmodule JSONSchex.Validator.ShortCircuit do
       if count == 1, do: false, else: check_one_of(rest, data, 1, ctx)
     else
       check_one_of(rest, data, count, ctx)
+    end
+  end
+
+  # ===========================================================================
+  # Evaluated-Keys Short-Circuit Path (Draft 2020-12 `unevaluated*`)
+  # ===========================================================================
+
+  defp eval_entry(%Schema{rules: []}, _data, _ctx), do: {:ok, %{}}
+
+  defp eval_entry(%Schema{rules: rules, source_id: nil}, data, ctx) do
+    run_eval_rules(rules, data, ctx, %{})
+  end
+
+  defp eval_entry(%Schema{rules: rules} = schema, data, %Schema{} = root_schema)
+       when schema === root_schema do
+    run_eval_rules(rules, data, root_schema, %{})
+  end
+
+  defp eval_entry(%Schema{rules: rules} = schema, data, ctx) do
+    child_ctx = Reference.context_for_child(schema, ensure_context(ctx))
+    run_eval_rules(rules, data, child_ctx, %{})
+  end
+
+  defp run_eval_rules([], _data, _ctx, acc), do: {:ok, acc}
+
+  # Once every key of an object instance is already evaluated, no remaining
+  # rule can add a new property annotation and `unevaluatedProperties` cannot
+  # fail, so remaining assertions run in zero-allocation boolean mode.
+  defp run_eval_rules(rules, data, ctx, acc)
+       when is_map(data) and map_size(acc) == map_size(data) do
+    if run_saturated_map_rules(rules, data, ctx), do: {:ok, acc}, else: :error
+  end
+
+  defp run_eval_rules([%Rule{name: name, params: params} | rest], data, ctx, acc) do
+    case eval_rule(name, params, data, ctx, acc) do
+      {:ok, next_acc} -> run_eval_rules(rest, data, ctx, next_acc)
+      :error -> :error
+    end
+  end
+
+  defp run_saturated_map_rules([], _data, _ctx), do: true
+
+  defp run_saturated_map_rules([%Rule{name: :unevaluatedProperties} | rest], data, ctx) do
+    run_saturated_map_rules(rest, data, ctx)
+  end
+
+  defp run_saturated_map_rules([%Rule{name: name, params: params} | rest], data, ctx) do
+    if check_rule(name, params, data, ctx) do
+      run_saturated_map_rules(rest, data, ctx)
+    else
+      false
+    end
+  end
+
+  # --- Pure Assertions ---
+
+  defp eval_rule(name, params, data, ctx, acc) when name in @pure_assertion_rules do
+    if check_rule(name, params, data, ctx), do: {:ok, acc}, else: :error
+  end
+
+  # --- Child-Location Object Rules ---
+
+  defp eval_rule(:properties, compiled_props, data, ctx, acc) when is_map(data) do
+    eval_properties(compiled_props, data, ctx, acc)
+  end
+
+  defp eval_rule(:properties, _compiled_props, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(:patternProperties, compiled_patterns, data, ctx, acc) when is_map(data) do
+    eval_pattern_properties(:maps.next(:maps.iterator(data)), compiled_patterns, ctx, acc)
+  end
+
+  defp eval_rule(:patternProperties, _compiled_patterns, _data, _ctx, acc), do: {:ok, acc}
+
+  # Sibling `properties` and `patternProperties` validate their own covered keys
+  # independently on the same schema node, so an `always_valid?: true`
+  # `additionalProperties` marks every object key evaluated without re-running
+  # sibling regexes.
+  defp eval_rule(:additionalProperties, %{always_valid?: true}, data, _ctx, acc)
+       when is_map(data) do
+    {:ok, mark_all_map_keys(:maps.next(:maps.iterator(data)), acc)}
+  end
+
+  defp eval_rule(
+         :additionalProperties,
+         %{schema: compiled_sub, known_props: known_props, patterns: patterns},
+         data,
+         ctx,
+         acc
+       )
+       when is_map(data) do
+    eval_additional_properties(
+      :maps.next(:maps.iterator(data)),
+      compiled_sub,
+      known_props,
+      patterns,
+      ctx,
+      acc
+    )
+  end
+
+  defp eval_rule(:additionalProperties, _params, _data, _ctx, acc), do: {:ok, acc}
+
+  # --- Same-Location Dependent Object Rules ---
+
+  defp eval_rule(:dependentSchemas, compiled_deps, data, ctx, acc) when is_map(data) do
+    eval_dependent_schemas(:maps.next(:maps.iterator(compiled_deps)), data, ctx, acc)
+  end
+
+  defp eval_rule(:dependentSchemas, _compiled_deps, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(:dependencies, :ok, _data, _ctx, acc), do: {:ok, acc}
+  defp eval_rule(:dependencies, _params, data, _ctx, acc) when not is_map(data), do: {:ok, acc}
+
+  defp eval_rule(:dependencies, %{mode: :required, required: req}, data, _ctx, acc) do
+    if check_dependent_required_iter(:maps.next(:maps.iterator(req)), data),
+      do: {:ok, acc},
+      else: :error
+  end
+
+  defp eval_rule(:dependencies, %{mode: :schemas, schemas: schemas}, data, ctx, acc) do
+    eval_dependent_schemas(:maps.next(:maps.iterator(schemas)), data, ctx, acc)
+  end
+
+  defp eval_rule(:dependencies, %{mode: :both, required: req, schemas: schemas}, data, ctx, acc) do
+    if check_dependent_required_iter(:maps.next(:maps.iterator(req)), data) do
+      eval_dependent_schemas(:maps.next(:maps.iterator(schemas)), data, ctx, acc)
+    else
+      :error
+    end
+  end
+
+  # --- Child-Location Array Rules ---
+
+  defp eval_rule(:prefixItems, compiled_schemas, data, ctx, acc) when is_list(data) do
+    eval_prefix_items(compiled_schemas, data, 0, ctx, acc)
+  end
+
+  defp eval_rule(:prefixItems, _compiled_schemas, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(
+         :items,
+         %{draft: "draft7", schemas: schemas, additional: additional},
+         data,
+         ctx,
+         acc
+       )
+       when is_list(data) do
+    eval_tuple_items(schemas, data, additional, 0, ctx, acc)
+  end
+
+  defp eval_rule(
+         :items,
+         %{start_index: start_index, schema: %Schema{rules: []}},
+         data,
+         _ctx,
+         acc
+       )
+       when is_list(data) do
+    items = if start_index == 0, do: data, else: Enum.drop(data, start_index)
+    {:ok, mark_item_indices(items, start_index, acc)}
+  end
+
+  defp eval_rule(:items, %{start_index: start_index, schema: compiled_sub}, data, ctx, acc)
+       when is_list(data) do
+    items = if start_index == 0, do: data, else: Enum.drop(data, start_index)
+    eval_items_list(items, compiled_sub, start_index, ctx, acc)
+  end
+
+  defp eval_rule(:items, _params, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(:contains, %{schema: compiled_sub, min: min, max: max}, data, ctx, acc)
+       when is_list(data) do
+    eval_contains(data, compiled_sub, min, max, 0, 0, ctx, acc)
+  end
+
+  defp eval_rule(:contains, _params, _data, _ctx, acc), do: {:ok, acc}
+
+  # --- Same-Location Combinators & Conditionals ---
+
+  defp eval_rule(:allOf, schemas, data, ctx, acc) do
+    eval_all_of(schemas, data, ctx, acc)
+  end
+
+  defp eval_rule(:anyOf, schemas, data, ctx, acc) do
+    eval_any_of(schemas, data, ctx, false, acc)
+  end
+
+  defp eval_rule(:oneOf, schemas, data, ctx, acc) do
+    eval_one_of(schemas, data, ctx, acc)
+  end
+
+  defp eval_rule(:not, compiled_sub, data, ctx, acc) do
+    if valid_entry?(compiled_sub, data, ctx), do: :error, else: {:ok, acc}
+  end
+
+  defp eval_rule(
+         :if,
+         %{if: compiled_if, then: compiled_then, else: compiled_else},
+         data,
+         ctx,
+         acc
+       ) do
+    case eval_entry(compiled_if, data, ctx) do
+      {:ok, if_eval} ->
+        next_acc = merge_eval(acc, if_eval)
+
+        if compiled_then != nil do
+          case eval_entry(compiled_then, data, ctx) do
+            {:ok, then_eval} -> {:ok, merge_eval(next_acc, then_eval)}
+            :error -> :error
+          end
+        else
+          {:ok, next_acc}
+        end
+
+      :error ->
+        if compiled_else != nil do
+          case eval_entry(compiled_else, data, ctx) do
+            {:ok, else_eval} -> {:ok, merge_eval(acc, else_eval)}
+            :error -> :error
+          end
+        else
+          {:ok, acc}
+        end
+    end
+  end
+
+  # --- Same-Location References ---
+
+  defp eval_rule(:ref, %{ref: ref_string, resolved_uri: resolved_uri}, data, ctx, acc) do
+    validation_ctx = ensure_context(ctx)
+
+    case Reference.resolve_ref(ref_string, resolved_uri, validation_ctx) do
+      {:ok, target_schema, target_ctx} ->
+        case eval_entry(target_schema, data, target_ctx) do
+          {:ok, ref_eval} -> {:ok, merge_eval(acc, ref_eval)}
+          :error -> :error
+        end
+
+      {:error, _} ->
+        :error
+    end
+  end
+
+  defp eval_rule(:dynamicRef, ref, data, ctx, acc) do
+    validation_ctx = ensure_context(ctx)
+
+    case Reference.resolve_dynamic_ref(ref, validation_ctx) do
+      {:ok, target_schema, target_ctx} ->
+        case eval_entry(target_schema, data, target_ctx) do
+          {:ok, ref_eval} -> {:ok, merge_eval(acc, ref_eval)}
+          :error -> :error
+        end
+
+      {:error, _} ->
+        :error
+    end
+  end
+
+  # --- Finalizers ---
+
+  defp eval_rule(:unevaluatedProperties, %{false_schema?: true}, data, _ctx, acc)
+       when is_map(data) do
+    if map_size(acc) == map_size(data), do: {:ok, acc}, else: :error
+  end
+
+  defp eval_rule(:unevaluatedProperties, %{schema: sub_schema}, data, ctx, acc)
+       when is_map(data) do
+    if map_size(acc) == map_size(data) do
+      {:ok, acc}
+    else
+      eval_unevaluated_props(:maps.next(:maps.iterator(data)), sub_schema, ctx, acc)
+    end
+  end
+
+  defp eval_rule(:unevaluatedProperties, _params, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(
+         :unevaluatedItems,
+         %{schema: sub_schema, false_schema?: false_schema?},
+         data,
+         ctx,
+         acc
+       )
+       when is_list(data) do
+    eval_unevaluated_items(data, sub_schema, false_schema?, 0, ctx, acc)
+  end
+
+  defp eval_rule(:unevaluatedItems, _params, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_rule(name, _params, _data, _ctx, _acc) do
+    raise ArgumentError, "unsupported compiled rule: #{inspect(name)}"
+  end
+
+  # --- Evaluated-Keys Helper Loops ---
+
+  defp merge_eval(acc, empty) when map_size(empty) == 0, do: acc
+  defp merge_eval(empty, new) when map_size(empty) == 0, do: new
+  defp merge_eval(acc, new), do: :maps.merge(acc, new)
+
+  defp mark_all_map_keys(:none, acc), do: acc
+
+  defp mark_all_map_keys({key, _val, iter}, acc) when is_map_key(acc, key) do
+    mark_all_map_keys(:maps.next(iter), acc)
+  end
+
+  defp mark_all_map_keys({key, _val, iter}, acc) do
+    mark_all_map_keys(:maps.next(iter), :maps.put(key, true, acc))
+  end
+
+  defp mark_item_indices([], _idx, acc), do: acc
+
+  defp mark_item_indices([_ | rest], idx, acc) do
+    mark_item_indices(rest, idx + 1, :maps.put(idx, true, acc))
+  end
+
+  defp eval_properties([], _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_properties([{key, sub_schema} | rest], data, ctx, acc) do
+    case data do
+      %{^key => val} ->
+        if valid_entry?(sub_schema, val, ctx) do
+          eval_properties(rest, data, ctx, :maps.put(key, true, acc))
+        else
+          :error
+        end
+
+      _ ->
+        eval_properties(rest, data, ctx, acc)
+    end
+  end
+
+  defp eval_pattern_properties(:none, _patterns, _ctx, acc), do: {:ok, acc}
+
+  defp eval_pattern_properties({key, val, iter}, patterns, ctx, acc) do
+    case eval_key_against_patterns(patterns, key, val, ctx, false) do
+      {:ok, true} ->
+        eval_pattern_properties(:maps.next(iter), patterns, ctx, :maps.put(key, true, acc))
+
+      {:ok, false} ->
+        eval_pattern_properties(:maps.next(iter), patterns, ctx, acc)
+
+      :error ->
+        :error
+    end
+  end
+
+  defp eval_key_against_patterns([], _key, _val, _ctx, matched?), do: {:ok, matched?}
+
+  defp eval_key_against_patterns([{regex, sub_schema} | rest], key, val, ctx, matched?) do
+    if Pattern.match?(regex, key, [key]) do
+      if valid_entry?(sub_schema, val, ctx) do
+        eval_key_against_patterns(rest, key, val, ctx, true)
+      else
+        :error
+      end
+    else
+      eval_key_against_patterns(rest, key, val, ctx, matched?)
+    end
+  end
+
+  defp eval_additional_properties(:none, _sub, _known, _patterns, _ctx, acc), do: {:ok, acc}
+
+  defp eval_additional_properties({key, val, iter}, sub, known, patterns, ctx, acc) do
+    cond do
+      MapSet.member?(known, key) ->
+        eval_additional_properties(:maps.next(iter), sub, known, patterns, ctx, acc)
+
+      patterns != [] and any_pattern_match?(patterns, key) ->
+        eval_additional_properties(:maps.next(iter), sub, known, patterns, ctx, acc)
+
+      valid_entry?(sub, val, ctx) ->
+        eval_additional_properties(
+          :maps.next(iter),
+          sub,
+          known,
+          patterns,
+          ctx,
+          :maps.put(key, true, acc)
+        )
+
+      true ->
+        :error
+    end
+  end
+
+  defp any_pattern_match?([], _key), do: false
+
+  defp any_pattern_match?([regex | rest], key) do
+    if Pattern.match?(regex, key, [key]), do: true, else: any_pattern_match?(rest, key)
+  end
+
+  defp check_dependent_required_iter(:none, _data), do: true
+
+  defp check_dependent_required_iter({prop, req_keys, iter}, data) do
+    if :maps.is_key(prop, data) do
+      if all_keys_present?(req_keys, data),
+        do: check_dependent_required_iter(:maps.next(iter), data),
+        else: false
+    else
+      check_dependent_required_iter(:maps.next(iter), data)
+    end
+  end
+
+  defp eval_dependent_schemas(:none, _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_dependent_schemas({prop, sub_schema, iter}, data, ctx, acc) do
+    if :maps.is_key(prop, data) do
+      case eval_entry(sub_schema, data, ctx) do
+        {:ok, sub_eval} ->
+          eval_dependent_schemas(:maps.next(iter), data, ctx, merge_eval(acc, sub_eval))
+
+        :error ->
+          :error
+      end
+    else
+      eval_dependent_schemas(:maps.next(iter), data, ctx, acc)
+    end
+  end
+
+  defp eval_prefix_items([], _data, _idx, _ctx, acc), do: {:ok, acc}
+  defp eval_prefix_items(_schemas, [], _idx, _ctx, acc), do: {:ok, acc}
+
+  defp eval_prefix_items([schema | rest_schemas], [item | rest_data], idx, ctx, acc) do
+    if valid_entry?(schema, item, ctx) do
+      eval_prefix_items(rest_schemas, rest_data, idx + 1, ctx, :maps.put(idx, true, acc))
+    else
+      :error
+    end
+  end
+
+  defp eval_tuple_items([], [], _additional, _idx, _ctx, acc), do: {:ok, acc}
+
+  defp eval_tuple_items([], rest_data, %Schema{rules: []}, idx, _ctx, acc) do
+    {:ok, mark_item_indices(rest_data, idx, acc)}
+  end
+
+  defp eval_tuple_items([], rest_data, additional, idx, ctx, acc) do
+    eval_items_list(rest_data, additional, idx, ctx, acc)
+  end
+
+  defp eval_tuple_items(_schemas, [], _additional, _idx, _ctx, acc), do: {:ok, acc}
+
+  defp eval_tuple_items([schema | rest_schemas], [item | rest_data], additional, idx, ctx, acc) do
+    if valid_entry?(schema, item, ctx) do
+      eval_tuple_items(
+        rest_schemas,
+        rest_data,
+        additional,
+        idx + 1,
+        ctx,
+        :maps.put(idx, true, acc)
+      )
+    else
+      :error
+    end
+  end
+
+  defp eval_items_list([], _sub_schema, _idx, _ctx, acc), do: {:ok, acc}
+
+  defp eval_items_list([item | rest], sub_schema, idx, ctx, acc) do
+    if valid_entry?(sub_schema, item, ctx) do
+      eval_items_list(rest, sub_schema, idx + 1, ctx, :maps.put(idx, true, acc))
+    else
+      :error
+    end
+  end
+
+  defp eval_contains(_data, _sub, _min, max, _idx, count, _ctx, _acc)
+       when max != nil and count > max,
+       do: :error
+
+  defp eval_contains([], _sub, min, max, _idx, count, _ctx, acc) do
+    if count >= min and (max == nil or count <= max), do: {:ok, acc}, else: :error
+  end
+
+  defp eval_contains([item | rest], sub, min, max, idx, count, ctx, acc) do
+    if valid_entry?(sub, item, ctx) do
+      eval_contains(rest, sub, min, max, idx + 1, count + 1, ctx, :maps.put(idx, true, acc))
+    else
+      eval_contains(rest, sub, min, max, idx + 1, count, ctx, acc)
+    end
+  end
+
+  defp eval_all_of([], _data, _ctx, acc), do: {:ok, acc}
+
+  defp eval_all_of(schemas, data, ctx, acc)
+       when is_map(data) and map_size(acc) == map_size(data) do
+    if check_all_of(schemas, data, ctx), do: {:ok, acc}, else: :error
+  end
+
+  defp eval_all_of([schema | rest], data, ctx, acc) do
+    case eval_entry(schema, data, ctx) do
+      {:ok, sub_eval} -> eval_all_of(rest, data, ctx, merge_eval(acc, sub_eval))
+      :error -> :error
+    end
+  end
+
+  defp eval_any_of([], _data, _ctx, true, acc), do: {:ok, acc}
+  defp eval_any_of([], _data, _ctx, false, _acc), do: :error
+
+  defp eval_any_of(_schemas, data, _ctx, true, acc)
+       when is_map(data) and map_size(acc) == map_size(data) do
+    {:ok, acc}
+  end
+
+  defp eval_any_of([schema | rest], data, ctx, matched?, acc) do
+    case eval_entry(schema, data, ctx) do
+      {:ok, sub_eval} ->
+        eval_any_of(rest, data, ctx, true, merge_eval(acc, sub_eval))
+
+      :error ->
+        eval_any_of(rest, data, ctx, matched?, acc)
+    end
+  end
+
+  defp eval_one_of([], _data, _ctx, _acc), do: :error
+
+  defp eval_one_of([schema | rest], data, ctx, acc) do
+    case eval_entry(schema, data, ctx) do
+      {:ok, first_eval} ->
+        if none_match?(rest, data, ctx) do
+          {:ok, merge_eval(acc, first_eval)}
+        else
+          :error
+        end
+
+      :error ->
+        eval_one_of(rest, data, ctx, acc)
+    end
+  end
+
+  defp none_match?([], _data, _ctx), do: true
+
+  defp none_match?([schema | rest], data, ctx) do
+    if valid_entry?(schema, data, ctx), do: false, else: none_match?(rest, data, ctx)
+  end
+
+  defp eval_unevaluated_props(:none, _sub_schema, _ctx, acc), do: {:ok, acc}
+
+  defp eval_unevaluated_props({key, _val, iter}, sub_schema, ctx, acc)
+       when is_map_key(acc, key) do
+    eval_unevaluated_props(:maps.next(iter), sub_schema, ctx, acc)
+  end
+
+  defp eval_unevaluated_props({key, val, iter}, sub_schema, ctx, acc) do
+    if valid_entry?(sub_schema, val, ctx) do
+      eval_unevaluated_props(:maps.next(iter), sub_schema, ctx, :maps.put(key, true, acc))
+    else
+      :error
+    end
+  end
+
+  defp eval_unevaluated_items([], _sub_schema, _false?, _idx, _ctx, acc), do: {:ok, acc}
+
+  defp eval_unevaluated_items([_item | rest], sub_schema, false?, idx, ctx, acc)
+       when is_map_key(acc, idx) do
+    eval_unevaluated_items(rest, sub_schema, false?, idx + 1, ctx, acc)
+  end
+
+  defp eval_unevaluated_items(_items, _sub_schema, true, _idx, _ctx, _acc), do: :error
+
+  defp eval_unevaluated_items([item | rest], sub_schema, false, idx, ctx, acc) do
+    if valid_entry?(sub_schema, item, ctx) do
+      eval_unevaluated_items(
+        rest,
+        sub_schema,
+        false,
+        idx + 1,
+        ctx,
+        :maps.put(idx, true, acc)
+      )
+    else
+      :error
     end
   end
 end

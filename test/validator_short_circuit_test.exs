@@ -122,4 +122,561 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
     assert {:error, errors} = JSONSchex.validate(draft7_tuple, ["bad", "ok", 123])
     assert Enum.map(errors, &{&1.path, &1.rule}) == [{[0], :type}, {[2], :type}]
   end
+
+  use JSONSchex
+
+  defvalidator :validate_strict_ext_object, ~X|%{
+    "$id" => "https://example.test/strict-ext",
+    "$defs" => %{
+      "ext" => %{"patternProperties" => %{"^x-" => true}},
+      "extra" => %{"properties" => %{"b" => %{"type" => "integer"}}}
+    },
+    "type" => "object",
+    "required" => ["a"],
+    "properties" => %{"a" => %{"type" => "string"}},
+    "allOf" => [%{"$ref" => "#/$defs/ext"}, %{"$ref" => "#/$defs/extra"}],
+    "unevaluatedProperties" => false
+  }|
+
+  describe "evaluated-keys short-circuit path" do
+
+    test "nested unevaluated* preserves outer/inner and sibling bottom-up scoping" do
+      # Outer false + inner subschema evaluates leftover keys for outer
+      {:ok, outer_false_inner_sub} =
+        JSONSchex.compile(%{
+          "allOf" => [
+            %{
+              "properties" => %{"a" => %{"type" => "integer"}},
+              "unevaluatedProperties" => %{"type" => "string"}
+            }
+          ],
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(outer_false_inner_sub, %{"a" => 1, "b" => "ok"}, true)
+      assert_parity(outer_false_inner_sub, %{"a" => 1, "b" => 2}, false)
+
+      # Outer properties are NOT visible to inner allOf unevaluatedProperties
+      {:ok, outer_blind_inner_sub} =
+        JSONSchex.compile(%{
+          "properties" => %{"a" => %{"type" => "integer"}},
+          "allOf" => [
+            %{"unevaluatedProperties" => %{"type" => "string"}}
+          ],
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(outer_blind_inner_sub, %{"a" => 1, "b" => "ok"}, false)
+
+      # Sibling isolation in allOf
+      {:ok, sibling_all_of} =
+        JSONSchex.compile(%{
+          "allOf" => [
+            %{"properties" => %{"a" => true}},
+            %{"unevaluatedProperties" => false}
+          ]
+        })
+
+      assert_parity(sibling_all_of, %{"a" => 1}, false)
+      assert_parity(sibling_all_of, %{}, true)
+
+      # Bottom-up isolation across anyOf, oneOf, if/then, not, $ref, $dynamicRef
+      isolation_schemas = [
+        %{
+          "properties" => %{"a" => true},
+          "anyOf" => [%{"unevaluatedProperties" => false}],
+          "unevaluatedProperties" => true
+        },
+        %{
+          "properties" => %{"a" => true},
+          "oneOf" => [%{"unevaluatedProperties" => false}],
+          "unevaluatedProperties" => true
+        },
+        %{
+          "if" => %{"properties" => %{"a" => true}},
+          "then" => %{"unevaluatedProperties" => false},
+          "unevaluatedProperties" => true
+        },
+        %{
+          "properties" => %{"a" => true},
+          "anyOf" => [%{"$ref" => "#/$defs/strict"}],
+          "unevaluatedProperties" => true,
+          "$defs" => %{"strict" => %{"unevaluatedProperties" => false}}
+        }
+      ]
+
+      for raw <- isolation_schemas do
+        {:ok, compiled} = JSONSchex.compile(raw)
+        assert_parity(compiled, %{"a" => 1}, false)
+        assert_parity(compiled, %{}, true)
+      end
+
+      # Parent properties must not leak into `not`
+      {:ok, props_not} =
+        JSONSchex.compile(%{
+          "properties" => %{"a" => true},
+          "not" => %{"unevaluatedProperties" => false},
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(props_not, %{"a" => 1}, true)
+      assert_parity(props_not, %{}, false)
+
+      # Nested unevaluatedItems: outer false + inner true
+      {:ok, nested_items} =
+        JSONSchex.compile(%{
+          "prefixItems" => [%{"type" => "string"}],
+          "allOf" => [%{"unevaluatedItems" => true}],
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(nested_items, ["a", 1, true], true)
+      assert_parity(nested_items, [1, 2], false)
+    end
+
+    test "anyOf map-saturation short-circuit skips later branches once all keys are covered" do
+      parent = self()
+
+      {:ok, schema} =
+        JSONSchex.compile(
+          %{
+            "anyOf" => [
+              %{"properties" => %{"a" => %{"type" => "integer"}}},
+              %{"properties" => %{"b" => %{"type" => "string"}}},
+              %{"$ref" => "https://example.test/should-be-skipped.json"}
+            ],
+            "unevaluatedProperties" => false
+          },
+          loader: fn uri ->
+            send(parent, {:loaded, uri})
+            {:ok, %{"properties" => %{"c" => true}}}
+          end
+        )
+
+      # Both "a" and "b" are covered after branch 2, so branch 3 is skipped on valid?/2
+      assert JSONSchex.valid?(schema, %{"a" => 1, "b" => "ok"})
+      refute_received {:loaded, _}
+
+      # With an uncovered "c", branch 3 must be evaluated
+      assert_parity(schema, %{"a" => 1, "b" => "ok", "c" => true}, true)
+      assert_received {:loaded, "https://example.test/should-be-skipped.json"}
+
+      # With uncovered "d", all branches run and unevaluatedProperties rejects
+      assert_parity(schema, %{"a" => 1, "b" => "ok", "d" => true}, false)
+    end
+
+    test "saturated map still enforces remaining assertions including on empty map" do
+      {:ok, schema} =
+        JSONSchex.compile(%{
+          "type" => "object",
+          "properties" => %{"a" => %{"type" => "integer"}},
+          "required" => ["a"],
+          "allOf" => [%{"properties" => %{"a" => %{"minimum" => 10}}}],
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(schema, %{}, false)
+      assert_parity(schema, %{"a" => 5}, false)
+      assert_parity(schema, %{"a" => 15}, true)
+      assert_parity(schema, %{"a" => 15, "extra" => 1}, false)
+    end
+
+    test "oneOf handles 0, 1, and 2 matches and short-circuits on 2nd match" do
+      parent = self()
+
+      {:ok, schema} =
+        JSONSchex.compile(
+          %{
+            "oneOf" => [
+              %{"required" => ["a"], "properties" => %{"a" => %{"type" => "integer"}}},
+              %{"required" => ["b"], "properties" => %{"b" => %{"type" => "string"}}},
+              %{"$ref" => "https://example.test/third-branch.json"}
+            ],
+            "unevaluatedProperties" => false
+          },
+          loader: fn uri ->
+            send(parent, {:loaded, uri})
+            {:ok, %{"required" => ["c"], "properties" => %{"c" => true}}}
+          end
+        )
+
+      # 0 matches -> false (checks all branches)
+      assert_parity(schema, %{}, false)
+      assert_received {:loaded, "https://example.test/third-branch.json"}
+
+      # 1 match -> true when no unevaluated keys, false when unevaluated key exists
+      assert_parity(schema, %{"a" => 1}, true)
+      assert_parity(schema, %{"a" => 1, "extra" => 2}, false)
+
+      # 2 matches -> stops at branch 2 without invoking branch 3
+      drain_loaded_messages()
+      refute JSONSchex.valid?(schema, %{"a" => 1, "b" => "x"})
+      refute_received {:loaded, _}
+      assert_parity(schema, %{"a" => 1, "b" => "x"}, false)
+    end
+
+    test "if/then/else handles all branch presence combinations and discards failed if annotations" do
+      {:ok, if_only} =
+        JSONSchex.compile(%{
+          "if" => %{"properties" => %{"a" => %{"const" => 1}}, "required" => ["a"]},
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(if_only, %{"a" => 1}, true)
+      assert_parity(if_only, %{"a" => 2}, false)
+      assert_parity(if_only, %{"a" => 1, "b" => 2}, false)
+
+      {:ok, if_then_else} =
+        JSONSchex.compile(%{
+          "if" => %{"properties" => %{"kind" => %{"const" => "a"}}, "required" => ["kind"]},
+          "then" => %{"properties" => %{"a_val" => %{"type" => "integer"}}, "required" => ["a_val"]},
+          "else" => %{"properties" => %{"b_val" => %{"type" => "string"}}, "required" => ["b_val"]},
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(if_then_else, %{"kind" => "a", "a_val" => 1}, true)
+      assert_parity(if_then_else, %{"kind" => "a", "a_val" => 1, "b_val" => "x"}, false)
+      assert_parity(if_then_else, %{"b_val" => "x"}, true)
+      # Failed `if` must NOT evaluate "kind"
+      assert_parity(if_then_else, %{"kind" => "b", "b_val" => "x"}, false)
+    end
+
+    test "dependentSchemas and legacy dependencies preserve evaluated keys and trigger isolation" do
+      {:ok, dep_schema} =
+        JSONSchex.compile(%{
+          "properties" => %{"a" => true},
+          "dependentSchemas" => %{
+            "a" => %{"properties" => %{"b" => %{"type" => "integer"}}},
+            "c" => %{"properties" => %{"d" => %{"type" => "string"}}}
+          },
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(dep_schema, %{"a" => 1, "b" => 2}, true)
+      assert_parity(dep_schema, %{"a" => 1, "b" => "bad"}, false)
+      # Trigger key "c" itself is not evaluated by dependentSchemas
+      assert_parity(dep_schema, %{"c" => 1, "d" => "ok"}, false)
+
+      # Legacy `dependencies` (all 4 modes: empty, required, schemas, both)
+      for {raw, cases} <- [
+            {
+              %{"dependencies" => %{}, "properties" => %{"a" => true}, "unevaluatedProperties" => false},
+              [{%{"a" => 1}, true}, {%{"a" => 1, "b" => 2}, false}]
+            },
+            {
+              %{
+                "dependencies" => %{"a" => ["b"]},
+                "properties" => %{"a" => true, "b" => true},
+                "unevaluatedProperties" => false
+              },
+              [{%{"a" => 1, "b" => 2}, true}, {%{"a" => 1}, false}]
+            },
+            {
+              %{
+                "dependencies" => %{"a" => %{"properties" => %{"b" => %{"type" => "integer"}}}},
+                "properties" => %{"a" => true},
+                "unevaluatedProperties" => false
+              },
+              [{%{"a" => 1, "b" => 2}, true}, {%{"a" => 1, "b" => "bad"}, false}, {%{"b" => 2}, false}]
+            },
+            {
+              %{
+                "dependencies" => %{
+                  "a" => ["b"],
+                  "b" => %{"properties" => %{"c" => %{"type" => "string"}}}
+                },
+                "properties" => %{"a" => true, "b" => true},
+                "unevaluatedProperties" => false
+              },
+              [
+                {%{"a" => 1, "b" => 2, "c" => "ok"}, true},
+                {%{"a" => 1}, false},
+                {%{"a" => 1, "b" => 2, "c" => 99}, false},
+                {%{"a" => 1, "b" => 2, "d" => 1}, false}
+              ]
+            }
+          ] do
+        {:ok, compiled} = JSONSchex.compile(raw)
+
+        for {data, expected} <- cases do
+          assert_parity(compiled, data, expected)
+        end
+      end
+    end
+
+    test "additionalProperties: true and items: true record evaluated keys/indices" do
+      {:ok, addl_true} =
+        JSONSchex.compile(%{
+          "properties" => %{"a" => %{"type" => "integer"}},
+          "patternProperties" => %{"^x-" => %{"type" => "string"}},
+          "additionalProperties" => true,
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(addl_true, %{"a" => 1, "x-tag" => "ok", "other" => [1, 2]}, true)
+      assert_parity(addl_true, %{"a" => "bad", "other" => 1}, false)
+      assert_parity(addl_true, %{"x-tag" => 123, "other" => 1}, false)
+
+      {:ok, items_true_prefix} =
+        JSONSchex.compile(%{
+          "prefixItems" => [%{"type" => "integer"}],
+          "items" => true,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(items_true_prefix, [1, "anything", true], true)
+      assert_parity(items_true_prefix, ["bad", "anything"], false)
+
+      {:ok, items_true_all} =
+        JSONSchex.compile(%{
+          "items" => true,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(items_true_all, [1, "a", nil], true)
+    end
+
+    test "contains scans all items for unevaluatedItems and respects minContains/maxContains" do
+      {:ok, default_contains} =
+        JSONSchex.compile(%{
+          "contains" => %{"type" => "integer"},
+          "unevaluatedItems" => false
+        })
+
+      # Must not stop after the first integer match
+      assert_parity(default_contains, [1, 2, 3], true)
+      assert_parity(default_contains, [1, "bad", 2], false)
+      assert_parity(default_contains, ["a"], false)
+
+      {:ok, min_zero_contains} =
+        JSONSchex.compile(%{
+          "contains" => %{"type" => "string"},
+          "minContains" => 0,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(min_zero_contains, [], true)
+      assert_parity(min_zero_contains, ["a", "b"], true)
+      assert_parity(min_zero_contains, ["a", 1], false)
+      assert_parity(min_zero_contains, [1], false)
+
+      {:ok, max_contains} =
+        JSONSchex.compile(%{
+          "contains" => %{"type" => "integer"},
+          "maxContains" => 2,
+          "unevaluatedItems" => %{"type" => "string"}
+        })
+
+      assert_parity(max_contains, [1, "ok", 2], true)
+      assert_parity(max_contains, [1, 2, 3], false)
+      assert_parity(max_contains, [1, false], false)
+    end
+
+    test "$ref and $dynamicRef preserve evaluated keys across $id, nested $id, built-in, remote, and JIT targets" do
+      # 1. $id-rooted schema with local #/$defs/... refs (OpenAPI 3.1 style)
+      {:ok, id_rooted} =
+        JSONSchex.compile(%{
+          "$id" => "https://example.test/api.json",
+          "$defs" => %{
+            "ext" => %{"patternProperties" => %{"^x-" => true}},
+            "item" => %{
+              "type" => "object",
+              "properties" => %{"id" => %{"type" => "integer"}},
+              "$ref" => "#/$defs/ext",
+              "unevaluatedProperties" => false
+            }
+          },
+          "type" => "object",
+          "properties" => %{"item" => %{"$ref" => "#/$defs/item"}},
+          "$ref" => "#/$defs/ext",
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(id_rooted, %{"item" => %{"id" => 1, "x-meta" => "v"}, "x-root" => true}, true)
+      assert_parity(id_rooted, %{"item" => %{"id" => 1, "bad" => 2}}, false)
+      assert_parity(id_rooted, %{"item" => %{"id" => 1}, "bad" => 2}, false)
+
+      # 2. Nested $id inside same-location allOf combinator
+      {:ok, nested_id} =
+        JSONSchex.compile(%{
+          "$id" => "https://example.test/root.json",
+          "$defs" => %{"field" => %{"properties" => %{"wrong" => true}}},
+          "allOf" => [
+            %{
+              "$id" => "https://example.test/child.json",
+              "$defs" => %{"field" => %{"properties" => %{"right" => %{"type" => "string"}}}},
+              "$ref" => "#/$defs/field"
+            }
+          ],
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(nested_id, %{"right" => "ok"}, true)
+      assert_parity(nested_id, %{"wrong" => "nope"}, false)
+
+      # 3. $dynamicRef with $dynamicAnchor override
+      {:ok, dynamic_schema} =
+        JSONSchex.compile(%{
+          "$id" => "https://example.test/derived",
+          "$ref" => "./base",
+          "$defs" => %{
+            "derived_ext" => %{
+              "$dynamicAnchor" => "ext",
+              "properties" => %{"bar" => %{"type" => "integer"}}
+            },
+            "base" => %{
+              "$id" => "./base",
+              "properties" => %{"foo" => %{"type" => "string"}},
+              "$dynamicRef" => "#ext",
+              "unevaluatedProperties" => false,
+              "$defs" => %{
+                "default_ext" => %{"$dynamicAnchor" => "ext"}
+              }
+            }
+          }
+        })
+
+      assert_parity(dynamic_schema, %{"foo" => "a", "bar" => 1}, true)
+      assert_parity(dynamic_schema, %{"foo" => "a", "bar" => 1, "baz" => 2}, false)
+
+      # 4. Remote loader ref
+      {:ok, remote_ref} =
+        JSONSchex.compile(
+          %{
+            "properties" => %{"local" => true},
+            "$ref" => "https://example.test/remote-base.json",
+            "unevaluatedProperties" => false
+          },
+          loader: fn
+            "https://example.test/remote-base.json" ->
+              {:ok, %{"properties" => %{"remote" => %{"type" => "integer"}}}}
+
+            _ ->
+              {:error, :not_found}
+          end
+        )
+
+      assert_parity(remote_ref, %{"local" => 1, "remote" => 2}, true)
+      assert_parity(remote_ref, %{"local" => 1, "remote" => "bad"}, false)
+      assert_parity(remote_ref, %{"local" => 1, "extra" => 3}, false)
+
+      # 5. Built-in Draft 2020-12 meta-schema $ref + unevaluatedProperties
+      {:ok, meta_wrapped} =
+        JSONSchex.compile(%{
+          "properties" => %{"schema" => %{"$ref" => "https://json-schema.org/draft/2020-12/schema"}},
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(meta_wrapped, %{"schema" => %{"type" => "string", "minLength" => 1}}, true)
+      assert_parity(meta_wrapped, %{"schema" => %{"minLength" => -5}}, false)
+      assert_parity(meta_wrapped, %{"schema" => true, "extra" => 1}, false)
+
+      # 6. JIT JSON Pointer ref (percent-encoded pointer bypasses eager local_refs cache)
+      {:ok, jit_ref} =
+        JSONSchex.compile(%{
+          "$defs" => %{"extra" => %{"properties" => %{"b" => %{"type" => "integer"}}}},
+          "properties" => %{"a" => true},
+          "$ref" => "#/%24defs/extra",
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(jit_ref, %{"a" => 1, "b" => 2}, true)
+      assert_parity(jit_ref, %{"a" => 1, "c" => 3}, false)
+    end
+
+    test "indeterminate_pattern aborts cleanly under eval_entry (not, if, patternProperties)" do
+      pattern = "^(?:(a+)+b|a+!)$"
+      long_input = String.duplicate("a", 25) <> "!"
+
+      {:ok, not_uneval} =
+        JSONSchex.compile(%{
+          "properties" => %{"v" => %{"not" => %{"pattern" => pattern}}},
+          "unevaluatedProperties" => false
+        })
+
+      assert {:error, [%{rule: :indeterminate_pattern}]} =
+               JSONSchex.validate(not_uneval, %{"v" => long_input})
+
+      refute JSONSchex.valid?(not_uneval, %{"v" => long_input})
+
+      {:ok, if_uneval} =
+        JSONSchex.compile(%{
+          "if" => %{"patternProperties" => %{pattern => true}},
+          "then" => false,
+          "else" => true,
+          "unevaluatedProperties" => true
+        })
+
+      assert {:error, [%{rule: :indeterminate_pattern}]} =
+               JSONSchex.validate(if_uneval, %{long_input => 1})
+
+      refute JSONSchex.valid?(if_uneval, %{long_input => 1})
+    end
+
+    test "cross-type inputs and scalar fast path preserve semantics and $id scope" do
+      {:ok, combined} =
+        JSONSchex.compile(%{
+          "$id" => "https://example.test/combined.json",
+          "$defs" => %{"num" => %{"type" => "integer", "minimum" => 10}},
+          "properties" => %{"a" => %{"type" => "integer"}},
+          "prefixItems" => [%{"type" => "string"}],
+          "unevaluatedProperties" => false,
+          "unevaluatedItems" => false,
+          "if" => %{"type" => "integer"},
+          "then" => %{"$ref" => "#/$defs/num"}
+        })
+
+      assert_parity(combined, %{"a" => 1}, true)
+      assert_parity(combined, %{"a" => 1, "b" => 2}, false)
+      assert_parity(combined, ["ok"], true)
+      assert_parity(combined, ["ok", "extra"], false)
+      assert_parity(combined, 15, true)
+      assert_parity(combined, 5, false)
+      assert_parity(combined, "scalar", true)
+      assert_parity(combined, true, true)
+      assert_parity(combined, nil, true)
+    end
+
+    test "defvalidator predicate works with unevaluatedProperties: false and $ref" do
+      assert validate_strict_ext_object?(%{"a" => "hi", "b" => 1, "x-custom" => true})
+      assert :ok == validate_strict_ext_object(%{"a" => "hi", "b" => 1, "x-custom" => true})
+
+      refute validate_strict_ext_object?(%{"a" => "hi", "extra" => 1})
+      assert {:error, [%{rule: :unevaluatedProperties, path: ["extra"]}]} =
+               validate_strict_ext_object(%{"a" => "hi", "extra" => 1})
+
+      refute validate_strict_ext_object?("not an object")
+    end
+
+    test "OpenAPI 3.1 fixture parity between validate/2 and valid?/2" do
+      fixture = "bench/priv/openapi_spec_schema.json" |> File.read!() |> JSONSchex.JSON.decode!()
+      {:ok, schema} = JSONSchex.compile(fixture["schema"])
+
+      for %{"instance" => instance} <- fixture["tests"] do
+        assert_parity(schema, instance, true)
+
+        invalid_root = Map.put(instance, "unexpectedField", 123)
+        assert_parity(schema, invalid_root, false)
+
+        invalid_info = put_in(instance, ["info", "unexpectedField"], 123)
+        assert_parity(schema, invalid_info, false)
+      end
+    end
+  end
+
+  defp drain_loaded_messages do
+    receive do
+      {:loaded, _} -> drain_loaded_messages()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp assert_parity(schema, data, expected) do
+    detailed = JSONSchex.validate(schema, data)
+    fast = JSONSchex.valid?(schema, data)
+    assert (detailed == :ok) == expected, "validate/2 mismatch for #{inspect(data)}: #{inspect(detailed)}"
+    assert fast === expected, "valid?/2 mismatch for #{inspect(data)}: got #{inspect(fast)}"
+    assert fast === (detailed == :ok)
+  end
 end

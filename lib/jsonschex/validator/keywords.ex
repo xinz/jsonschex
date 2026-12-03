@@ -353,44 +353,45 @@ defmodule JSONSchex.Validator.Keywords do
   @doc """
   Validates data against schemas in an `anyOf` array.
   """
-  def validate_anyOf(data, schemas, path, root, nil) do
-    reduce_anyOf(schemas, data, path, root, nil, 0, nil, [])
-  end
-
   def validate_anyOf(data, schemas, path, root, evaluated) do
-    if any_of_direct_merge_candidate?(schemas, evaluated) do
-      reduce_anyOf_with_shared_evaluated_keys(schemas, data, path, root, evaluated, 0, 0, [], [])
-    else
-      reduce_anyOf(schemas, data, path, root, evaluated, 0, [], [])
-    end
+    reduce_anyOf(
+      schemas,
+      data,
+      path,
+      root,
+      sub_evaluated(evaluated),
+      0,
+      initial_eval_acc(evaluated),
+      []
+    )
   end
 
-  defp reduce_anyOf([], _data, _path, _root, _evaluated, count, nil, _error_lists)
+  defp reduce_anyOf([], _data, _path, _root, _sub_eval, count, nil, _error_lists)
        when count > 0,
        do: :ok
 
-  defp reduce_anyOf([], _data, _path, _root, _evaluated, count, [], _error_lists)
+  defp reduce_anyOf([], _data, _path, _root, _sub_eval, count, [], _error_lists)
        when count > 0,
        do: :ok
 
-  defp reduce_anyOf([], _data, _path, _root, _evaluated, count, merged_keys, _error_lists)
+  defp reduce_anyOf([], _data, _path, _root, _sub_eval, count, merged_keys, _error_lists)
        when count > 0 do
     {:ok, MapSet.new(List.flatten(merged_keys))}
   end
 
-  defp reduce_anyOf([], _data, _path, _root, _evaluated, 0, _merged_keys, error_lists) do
+  defp reduce_anyOf([], _data, _path, _root, _sub_eval, 0, _merged_keys, error_lists) do
     {:error, List.flatten(Enum.reverse(error_lists))}
   end
 
-  defp reduce_anyOf([schema | rest], data, path, root, evaluated, count, acc_keys, acc_errs) do
-    case Validator.validate_entry(schema, data, path, root, evaluated) do
+  defp reduce_anyOf([schema | rest], data, path, root, sub_eval, count, acc_keys, acc_errs) do
+    case Validator.validate_entry(schema, data, path, root, sub_eval) do
       {:ok, keys} ->
         reduce_anyOf(
           rest,
           data,
           path,
           root,
-          evaluated,
+          sub_eval,
           count + 1,
           record_sub_eval(acc_keys, keys),
           acc_errs
@@ -398,129 +399,7 @@ defmodule JSONSchex.Validator.Keywords do
 
       {:error, errs} ->
         new_errs = if count == 0, do: [errs | acc_errs], else: acc_errs
-        reduce_anyOf(rest, data, path, root, evaluated, count, acc_keys, new_errs)
-    end
-  end
-
-  # The specialized reducer is reachable only for a sufficiently large incoming
-  # evaluated-key set and at least four branches. It preserves the input supplied
-  # to every child and selects direct merging only after all branches run.
-  defp any_of_direct_merge_candidate?([_, _, _, _ | _], evaluated),
-    do: MapSet.size(evaluated) >= 8
-
-  defp any_of_direct_merge_candidate?(_schemas, _evaluated), do: false
-
-  defp reduce_anyOf_with_shared_evaluated_keys(
-         [],
-         _data,
-         _path,
-         _root,
-         evaluated,
-         count,
-         total_evaluated_key_count,
-         evaluated_key_sets,
-         _error_lists
-       )
-       when count > 0 do
-    {:ok,
-     merge_any_of_evaluated_key_sets(
-       evaluated_key_sets,
-       evaluated,
-       count,
-       total_evaluated_key_count
-     )}
-  end
-
-  defp reduce_anyOf_with_shared_evaluated_keys(
-         [],
-         _data,
-         _path,
-         _root,
-         _evaluated,
-         0,
-         _total_evaluated_key_count,
-         _evaluated_key_sets,
-         error_lists
-       ) do
-    {:error, List.flatten(Enum.reverse(error_lists))}
-  end
-
-  defp reduce_anyOf_with_shared_evaluated_keys(
-         [schema | rest],
-         data,
-         path,
-         root,
-         evaluated,
-         count,
-         total_evaluated_key_count,
-         evaluated_key_sets,
-         acc_errs
-       ) do
-    case Validator.validate_entry(schema, data, path, root, evaluated) do
-      {:ok, keys} ->
-        key_count = MapSet.size(keys)
-
-        if key_count == 0 do
-          reduce_anyOf_with_shared_evaluated_keys(
-            rest,
-            data,
-            path,
-            root,
-            evaluated,
-            count + 1,
-            total_evaluated_key_count,
-            evaluated_key_sets,
-            acc_errs
-          )
-        else
-          new_count = count + 1
-          new_total_evaluated_key_count = total_evaluated_key_count + key_count
-          new_evaluated_key_sets = [keys | evaluated_key_sets]
-
-          if any_of_incoming_evaluated_keys_dominate_successful_prefix?(
-               evaluated,
-               new_count,
-               new_total_evaluated_key_count
-             ) do
-            reduce_anyOf_with_shared_evaluated_keys(
-              rest,
-              data,
-              path,
-              root,
-              evaluated,
-              new_count,
-              new_total_evaluated_key_count,
-              new_evaluated_key_sets,
-              acc_errs
-            )
-          else
-            reduce_anyOf(
-              rest,
-              data,
-              path,
-              root,
-              evaluated,
-              new_count,
-              evaluated_key_sets_to_lists(new_evaluated_key_sets),
-              acc_errs
-            )
-          end
-        end
-
-      {:error, errs} ->
-        new_errs = if count == 0, do: [errs | acc_errs], else: acc_errs
-
-        reduce_anyOf_with_shared_evaluated_keys(
-          rest,
-          data,
-          path,
-          root,
-          evaluated,
-          count,
-          total_evaluated_key_count,
-          evaluated_key_sets,
-          new_errs
-        )
+        reduce_anyOf(rest, data, path, root, sub_eval, count, acc_keys, new_errs)
     end
   end
 
@@ -529,22 +408,24 @@ defmodule JSONSchex.Validator.Keywords do
   Exactly one schema must pass.
   """
   def validate_oneOf(data, schemas, path, root, evaluated) do
-    reduce_oneOf(schemas, data, path, root, evaluated, 0, nil, [])
+    reduce_oneOf(schemas, data, path, root, sub_evaluated(evaluated), 0, nil, [])
   end
 
-  defp reduce_oneOf([], _data, _path, _root, _evaluated, 1, first_keys, _acc_errs) do
+  defp reduce_oneOf([], _data, _path, _root, _sub_eval, 1, nil, _acc_errs), do: :ok
+
+  defp reduce_oneOf([], _data, _path, _root, _sub_eval, 1, first_keys, _acc_errs) do
     {:ok, first_keys}
   end
 
-  defp reduce_oneOf([], _data, _path, _root, _evaluated, 0, _first_keys, acc_errs) do
+  defp reduce_oneOf([], _data, _path, _root, _sub_eval, 0, _first_keys, acc_errs) do
     {:error, List.flatten(Enum.reverse(acc_errs))}
   end
 
-  defp reduce_oneOf([schema | rest], data, path, root, evaluated, count, first_keys, acc_errs) do
-    case Validator.validate_entry(schema, data, path, root, evaluated) do
+  defp reduce_oneOf([schema | rest], data, path, root, sub_eval, count, first_keys, acc_errs) do
+    case Validator.validate_entry(schema, data, path, root, sub_eval) do
       {:ok, keys} ->
         if count == 0 do
-          reduce_oneOf(rest, data, path, root, evaluated, 1, keys, acc_errs)
+          reduce_oneOf(rest, data, path, root, sub_eval, 1, keys, acc_errs)
         else
           error = %Error{
             path: path,
@@ -560,15 +441,15 @@ defmodule JSONSchex.Validator.Keywords do
 
       {:error, errs} ->
         new_errs = if count == 0, do: [errs | acc_errs], else: acc_errs
-        reduce_oneOf(rest, data, path, root, evaluated, count, first_keys, new_errs)
+        reduce_oneOf(rest, data, path, root, sub_eval, count, first_keys, new_errs)
     end
   end
 
   @doc """
   Validates data against a `not` schema. The schema must NOT match.
   """
-  def validate_not(data, schema, path, root, evaluated) do
-    case Validator.validate_entry(schema, data, path, root, evaluated) do
+  def validate_not(data, schema, path, root, _evaluated) do
+    case Validator.validate_entry(schema, data, path, root, nil) do
       {:error, _} ->
         :ok
 
@@ -1387,15 +1268,13 @@ defmodule JSONSchex.Validator.Keywords do
     end
   end
 
-  def validate_if(data, compiled_if, compiled_then, compiled_else, path, root, evaluated) do
-    case Validator.validate_entry(compiled_if, data, path, root, evaluated) do
+  def validate_if(data, compiled_if, compiled_then, compiled_else, path, root, _evaluated) do
+    case Validator.validate_entry(compiled_if, data, path, root, @empty_mapset) do
       {:ok, if_keys} ->
         if compiled_then do
-          merged = MapSet.union(evaluated, if_keys)
-
-          case Validator.validate_entry(compiled_then, data, path, root, merged) do
+          case Validator.validate_entry(compiled_then, data, path, root, @empty_mapset) do
             {:ok, then_keys} ->
-              {:ok, MapSet.union(if_keys, then_keys)}
+              {:ok, union_eval_sets(if_keys, then_keys)}
 
             {:error, errs} ->
               {:error, errs}
@@ -1406,10 +1285,18 @@ defmodule JSONSchex.Validator.Keywords do
 
       {:error, _if_errors} ->
         if compiled_else do
-          Validator.validate_entry(compiled_else, data, path, root, evaluated)
+          Validator.validate_entry(compiled_else, data, path, root, @empty_mapset)
         else
           :ok
         end
+    end
+  end
+
+  defp union_eval_sets(left, right) do
+    cond do
+      MapSet.size(left) == 0 -> right
+      MapSet.size(right) == 0 -> left
+      true -> MapSet.union(left, right)
     end
   end
 
@@ -1528,89 +1415,6 @@ defmodule JSONSchex.Validator.Keywords do
     else
       reduce_dependent_schemas(rest, data, path, root, errs, eval_keys)
     end
-  end
-
-  # Retain the existing flatten-and-rebuild semantics when direct union would
-  # otherwise change historical recursive handling of list-valued Elixir keys.
-  defp merge_evaluated_key_sets([]), do: @empty_mapset
-
-  defp merge_evaluated_key_sets(evaluated_key_sets) do
-    evaluated_key_sets
-    |> Enum.map(&MapSet.to_list/1)
-    |> List.flatten()
-    |> MapSet.new()
-  end
-
-  # Every successful anyOf child receives the same incoming evaluated keys.
-  # Direct pairwise union helps only when that known shared portion dominates.
-  # The fallback deliberately retains the historical recursive-flatten behavior.
-  defp merge_any_of_evaluated_key_sets(
-         evaluated_key_sets,
-         evaluated,
-         count,
-         total_evaluated_key_count
-       ) do
-    if any_of_shared_evaluated_keys_dominate?(evaluated, count, total_evaluated_key_count) do
-      merged_evaluated_keys = balanced_union_evaluated_key_sets(evaluated_key_sets)
-
-      if list_free_evaluated_key_set?(merged_evaluated_keys) do
-        merged_evaluated_keys
-      else
-        merge_evaluated_key_sets(evaluated_key_sets)
-      end
-    else
-      merge_evaluated_key_sets(evaluated_key_sets)
-    end
-  end
-
-  # The benchmark-derived gate requires known shared evaluated keys to make up
-  # at least two thirds of successful child evaluated-key memberships before
-  # unioning them.
-  defp any_of_shared_evaluated_keys_dominate?(evaluated, count, total_evaluated_key_count) do
-    count >= 4 and
-      any_of_incoming_evaluated_keys_dominate_successful_prefix?(
-        evaluated,
-        count,
-        total_evaluated_key_count
-      )
-  end
-
-  # Once the processed successful-branch prefix is not dominated by incoming
-  # evaluated keys, resume the original reducer rather than retaining raw
-  # MapSets in hopes that a later branch restores the average. That conservative
-  # choice keeps the fallback near its original allocation profile.
-  defp any_of_incoming_evaluated_keys_dominate_successful_prefix?(
-         evaluated,
-         count,
-         total_evaluated_key_count
-       ) do
-    shared_evaluated_key_count = MapSet.size(evaluated) * count
-    3 * shared_evaluated_key_count >= 2 * total_evaluated_key_count
-  end
-
-  defp evaluated_key_sets_to_lists(evaluated_key_sets),
-    do: Enum.map(evaluated_key_sets, &MapSet.to_list/1)
-
-  defp list_free_evaluated_key_set?(evaluated_keys) do
-    Enum.all?(evaluated_keys, &(not is_list(&1)))
-  end
-
-  defp balanced_union_evaluated_key_sets([]), do: @empty_mapset
-  defp balanced_union_evaluated_key_sets([evaluated_keys]), do: evaluated_keys
-
-  defp balanced_union_evaluated_key_sets(evaluated_key_sets) do
-    evaluated_key_sets
-    |> union_evaluated_key_pairs([])
-    |> balanced_union_evaluated_key_sets()
-  end
-
-  defp union_evaluated_key_pairs([], acc), do: Enum.reverse(acc)
-
-  defp union_evaluated_key_pairs([evaluated_keys], acc),
-    do: Enum.reverse([evaluated_keys | acc])
-
-  defp union_evaluated_key_pairs([left, right | rest], acc) do
-    union_evaluated_key_pairs(rest, [MapSet.union(left, right) | acc])
   end
 
   @doc """
