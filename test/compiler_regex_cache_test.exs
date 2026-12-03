@@ -20,9 +20,14 @@ defmodule JSONSchex.Test.CompilerRegexCacheTest do
     pattern_rule = rule(compiled, :patternProperties)
     additional_rule = rule(compiled, :additionalProperties)
     pattern_regexes = Enum.map(pattern_rule.params, &elem(&1, 0))
+    pattern_matchers = Enum.map(pattern_rule.params, &elem(&1, 2))
+    additional_regexes = Enum.map(additional_rule.params.patterns, &pattern_regex/1)
+    additional_matchers = Enum.map(additional_rule.params.patterns, &pattern_matcher/1)
 
     assert Enum.all?(pattern_regexes, &match?(%Regex{}, &1))
-    assert pattern_regexes === additional_rule.params.patterns
+    assert pattern_regexes === additional_regexes
+    assert pattern_matchers === additional_matchers
+    assert Enum.all?(pattern_matchers, &(&1 != nil))
     assert additional_rule.params.known_props == MapSet.new(["fixed"])
     refute additional_rule.params.always_valid?
 
@@ -115,6 +120,30 @@ defmodule JSONSchex.Test.CompilerRegexCacheTest do
   end
 
   defp rule(%Schema{rules: rules}, name), do: Enum.find(rules, &(&1.name == name))
+
+  defp pattern_regex({%Regex{} = regex, _matcher}), do: regex
+  defp pattern_regex(%Regex{} = regex), do: regex
+
+  defp pattern_matcher({%Regex{}, matcher}), do: matcher
+  defp pattern_matcher(%Regex{}), do: nil
+
+  test "non-predefined sibling patterns stay bare regex entries" do
+    schema = %{
+      "patternProperties" => %{
+        "^a+b+$" => %{"type" => "string"},
+        "\\p{Letter}\\s" => %{"type" => "integer"}
+      },
+      "additionalProperties" => false
+    }
+
+    assert {:ok, compiled} = JSONSchex.compile(schema)
+    pattern_rule = rule(compiled, :patternProperties)
+    additional_rule = rule(compiled, :additionalProperties)
+
+    assert Enum.all?(pattern_rule.params, &(tuple_size(&1) == 2))
+    assert Enum.all?(additional_rule.params.patterns, &match?(%Regex{}, &1))
+    assert Enum.map(pattern_rule.params, &elem(&1, 0)) === additional_rule.params.patterns
+  end
 
   defp wide_pattern_schema(width, additional?) do
     patterns =

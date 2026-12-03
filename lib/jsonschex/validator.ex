@@ -499,6 +499,14 @@ defmodule JSONSchex.Validator do
 
   defp same_pattern_sequence?([], []), do: true
 
+  defp same_pattern_sequence?(
+         [{regex, _schema, matcher} | compiled_rest],
+         [{pattern, pattern_matcher} | patterns]
+       )
+       when regex === pattern and matcher === pattern_matcher do
+    same_pattern_sequence?(compiled_rest, patterns)
+  end
+
   defp same_pattern_sequence?([{regex, _schema} | compiled_rest], [pattern | patterns])
        when regex === pattern do
     same_pattern_sequence?(compiled_rest, patterns)
