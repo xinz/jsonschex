@@ -54,6 +54,9 @@ defmodule JSONSchex.StaticValidatorReferenceTest do
   defvalidator :dynamic_value, @dynamic
 
   test "a nested dynamicRef can select the outer resource's dynamic anchor" do
+    assert {_, _} = @dynamic.owner_id
+    assert Map.fetch!(@dynamic.defs, "https://example.org/outer#value").owner_id == @dynamic.owner_id
+
     assert_matches(@dynamic, &dynamic_value?/1, &dynamic_value/1, [
       {%{"child" => %{"value" => 1}}, true},
       {%{"child" => %{"value" => "inner"}}, false}

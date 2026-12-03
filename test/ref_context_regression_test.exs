@@ -816,6 +816,217 @@ defmodule JSONSchex.Test.RefContextRegression do
              JSONSchex.validate(compiled, "entry-only")
   end
 
+  test "Draft 2020-12 $id-rooted $defs preserve source_id and pre-resolved $dynamicRef URIs" do
+    root_id = "https://example.com/api/schema.json"
+
+    schema = %{
+      "$id" => root_id,
+      "$defs" => %{
+        "meta_node" => %{
+          "$dynamicAnchor" => "meta",
+          "type" => "object",
+          "properties" => %{"ok" => %{"type" => "boolean"}}
+        },
+        "wrapper" => %{
+          "type" => "object",
+          "properties" => %{
+            "schema" => %{"$dynamicRef" => "#meta"}
+          }
+        }
+      },
+      "properties" => %{
+        "item" => %{"$ref" => "#/$defs/wrapper"}
+      }
+    }
+
+    assert {:ok, compiled} = JSONSchex.compile(schema)
+    wrapper = Map.fetch!(compiled.local_refs, "#/$defs/wrapper")
+    assert wrapper.source_id == root_id
+
+    props_rule = Enum.find(wrapper.rules, &(&1.name == :properties))
+    {"schema", schema_prop} = List.keyfind(props_rule.params, "schema", 0)
+    dynamic_rule = Enum.find(schema_prop.rules, &(&1.name == :dynamicRef))
+
+    assert dynamic_rule.params == %{
+             ref: "#meta",
+             anchor: "meta",
+             resolved_uri: root_id <> "#meta"
+           }
+
+    assert compiled.owner_id != nil
+    assert Map.fetch!(compiled.defs, root_id <> "#meta").owner_id == compiled.owner_id
+
+    valid_data = %{"item" => %{"schema" => %{"ok" => true}}}
+    invalid_data = %{"item" => %{"schema" => %{"ok" => "no"}}}
+
+    for candidate <- [compiled, :erlang.binary_to_term(:erlang.term_to_binary(compiled))] do
+      assert :ok == JSONSchex.validate(candidate, valid_data)
+      assert JSONSchex.valid?(candidate, valid_data)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(candidate, invalid_data)
+      refute JSONSchex.valid?(candidate, invalid_data)
+    end
+  end
+
+  test "local_refs keeps root $id resolution for $defs alongside base_uri and non-$defs pointers" do
+    schema = %{
+      "$id" => "nested/root.json",
+      "$defs" => %{
+        "right_leaf" => %{
+          "$id" => "https://example.com/api/nested/leaf.json",
+          "const" => "from-root-id"
+        },
+        "wrong_leaf" => %{
+          "$id" => "https://example.com/api/leaf.json",
+          "const" => "from-init-base"
+        },
+        "value" => %{"$ref" => "leaf.json"}
+      },
+      "properties" => %{
+        "shared" => %{"type" => "integer"},
+        "from_def" => %{"$ref" => "#/$defs/value"},
+        "from_prop" => %{"$ref" => "#/properties/shared"}
+      }
+    }
+
+    assert {:ok, compiled} =
+             JSONSchex.compile(schema, base_uri: "https://example.com/api/document.json")
+
+    # `$defs` entries in `local_refs` keep the root's effective `$id` base so
+    # relative `$ref`s resolve against the root `$id` rather than `base_uri`.
+    value_def = Map.fetch!(compiled.local_refs, "#/$defs/value")
+    assert value_def.source_id == "https://example.com/api/nested/root.json"
+    ref_rule = Enum.find(value_def.rules, &(&1.name == :ref))
+    assert ref_rule.params.resolved_uri == "https://example.com/api/nested/leaf.json"
+
+    # Non-`$defs` eager pointers from `resolved_runtime_defs` are still preserved.
+    assert Map.has_key?(compiled.local_refs, "#/properties/shared")
+
+    valid_data = %{"from_def" => "from-root-id", "from_prop" => 42}
+    wrong_base_data = %{"from_def" => "from-init-base", "from_prop" => 42}
+    wrong_prop_data = %{"from_def" => "from-root-id", "from_prop" => "nope"}
+
+    assert :ok == JSONSchex.validate(compiled, valid_data)
+    assert JSONSchex.valid?(compiled, valid_data)
+    assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, wrong_base_data)
+    refute JSONSchex.valid?(compiled, wrong_base_data)
+    assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, wrong_prop_data)
+    refute JSONSchex.valid?(compiled, wrong_prop_data)
+  end
+
+  test "copied schemas keep O(1) owner identity across $dynamicRef and distinct same-$id snapshots" do
+    shared_id = "https://example.com/shared-owner.json"
+    padding = Map.new(1..200, fn i -> {"k_#{i}", %{"type" => "string"}} end)
+
+    raw_large = %{
+      "$id" => shared_id,
+      "$defs" => %{
+        "pad" => %{"type" => "object", "properties" => padding},
+        "meta_node" => %{
+          "$dynamicAnchor" => "meta",
+          "type" => "object",
+          "properties" => %{"id" => %{"type" => "integer"}}
+        }
+      },
+      "type" => "object",
+      "properties" => %{
+        "items" => %{"type" => "array", "items" => %{"$dynamicRef" => "#meta"}}
+      }
+    }
+
+    assert {:ok, compiled} = JSONSchex.compile(raw_large)
+    copied = :erlang.binary_to_term(:erlang.term_to_binary(compiled))
+
+    assert compiled.owner_id != nil
+    assert copied.owner_id == compiled.owner_id
+    assert Map.fetch!(copied.defs, shared_id <> "#meta").owner_id == copied.owner_id
+
+    data = %{"items" => Enum.map(1..60, &%{"id" => &1})}
+    assert JSONSchex.valid?(compiled, data)
+    assert JSONSchex.valid?(copied, data)
+    assert :ok == JSONSchex.validate(compiled, data)
+    assert :ok == JSONSchex.validate(copied, data)
+
+    # Confirm copied schema stays within O(1) parity of shared schema (no deep raw map walks).
+    :erlang.garbage_collect()
+    {:reductions, r0} = Process.info(self(), :reductions)
+    assert JSONSchex.valid?(compiled, data)
+    {:reductions, r1} = Process.info(self(), :reductions)
+
+    :erlang.garbage_collect()
+    {:reductions, r2} = Process.info(self(), :reductions)
+    assert JSONSchex.valid?(copied, data)
+    {:reductions, r3} = Process.info(self(), :reductions)
+
+    shared_reds = r1 - r0
+    copied_reds = r3 - r2
+    assert copied_reds < shared_reds * 2,
+           "expected O(1) copied owner check, got copied=#{copied_reds} vs shared=#{shared_reds} reductions"
+
+    # Two independently compiled schemas declaring the same $id must never share owner_id.
+    raw_other = %{
+      "$id" => shared_id,
+      "$defs" => %{"x" => %{"const" => "other"}},
+      "$ref" => "#/$defs/x"
+    }
+
+    assert {:ok, other} = JSONSchex.compile(raw_other)
+    assert other.owner_id != compiled.owner_id
+  end
+
+  test "legacy binary dynamicRef rule params and nil owner_id contexts stay compatible" do
+    alias JSONSchex.Types.{Rule, ValidationContext}
+    alias JSONSchex.Validator.Reference
+
+    raw = %{
+      "$id" => "https://example.com/legacy-dyn.json",
+      "$dynamicAnchor" => "node",
+      "type" => "object",
+      "properties" => %{"next" => %{"$dynamicRef" => "#node"}}
+    }
+
+    assert {:ok, compiled} = JSONSchex.compile(raw)
+
+    # Downgrade compiled :dynamicRef rule params to plain binary string
+    downgraded_rules =
+      Enum.map(compiled.rules, fn
+        %Rule{name: :properties, params: props} = rule ->
+          updated_props =
+            Enum.map(props, fn
+              {"next", sub} ->
+                updated_sub_rules =
+                  Enum.map(sub.rules, fn
+                    %Rule{name: :dynamicRef, params: %{ref: ref}} = dr -> %{dr | params: ref}
+                    other -> other
+                  end)
+
+                {"next", %{sub | rules: updated_sub_rules}}
+
+              other ->
+                other
+            end)
+
+          %{rule | params: updated_props}
+
+        other ->
+          other
+      end)
+
+    downgraded = %{compiled | rules: downgraded_rules, owner_id: nil}
+    assert :ok == JSONSchex.validate(downgraded, %{"next" => %{"next" => %{}}})
+    assert JSONSchex.valid?(downgraded, %{"next" => %{"next" => %{}}})
+    refute JSONSchex.valid?(downgraded, %{"next" => 123})
+
+    # Hand-constructed ValidationContext without owner_id
+    ctx = %ValidationContext{
+      root_schema: compiled,
+      source_id: compiled.source_id,
+      raw: compiled.raw,
+      local_refs: compiled.local_refs,
+      scope_stack: [compiled.source_id]
+    }
+
+    assert {:ok, _} = Reference.validate_dynamic_ref(%{"next" => %{}}, "#node", {[], nil, ctx})
+  end
 
   defp compile_alias_collision(draft, target \\ %{"const" => "remote"}) do
     remote_uri = "https://example.com/remote"

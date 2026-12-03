@@ -7,11 +7,18 @@ defmodule JSONSchex.Types do
     @moduledoc """
     A compiled JSON Schema containing executable rules and reference metadata.
 
-    For registered reference targets, `raw` and `local_refs` describe the owning
-    resource's JSON Pointer root and cache, not necessarily the selected node.
-    Structural children inherit that reference context during validation.
-    `dynamic_anchor` retains the selected node's own `$dynamicAnchor` name,
-    independently of its owning resource.
+    For registered reference targets, `raw`, `owner_id`, and `local_refs`
+    describe the owning resource's JSON Pointer root, O(1) identity token, and
+    pointer cache, not necessarily the selected node. Structural children
+    inherit that reference context during validation. `dynamic_anchor` retains
+    the selected node's own `$dynamicAnchor` name, independently of its owning
+    resource.
+
+    The `needs_*` boolean fields (`needs_evaluated_annotations` and
+    `needs_scope_update`) are compiler-computed runtime dispatch flags rather
+    than JSON Schema metadata: they indicate whether entering this node at
+    validation time must track evaluated annotations or update the active
+    validation scope (for example, when crossing a `$id` boundary).
     """
     @type t :: %__MODULE__{
             rules: list(JSONSchex.Types.Rule.t()),
@@ -21,6 +28,7 @@ defmodule JSONSchex.Types do
             # Used for error reporting context
             source_id: String.t() | nil,
             raw: map() | boolean() | nil,
+            owner_id: term() | nil,
             loader:
               (String.t() ->
                  {:ok, map() | boolean()}
@@ -30,20 +38,24 @@ defmodule JSONSchex.Types do
             format_assertion: boolean(),
             content_assertion: boolean(),
             draft: String.t(),
-            needs_evaluated_annotations: boolean()
+            # Compiler-computed runtime dispatch flags (not JSON Schema metadata)
+            needs_evaluated_annotations: boolean(),
+            needs_scope_update: boolean()
           }
     defstruct [
       :rules,
       :defs,
       :source_id,
       :raw,
+      :owner_id,
       :dynamic_anchor,
       :loader,
       local_refs: %{},
       format_assertion: false,
       content_assertion: false,
       draft: "draft2020_12",
-      needs_evaluated_annotations: false
+      needs_evaluated_annotations: false,
+      needs_scope_update: false
     ]
   end
 
@@ -52,20 +64,23 @@ defmodule JSONSchex.Types do
     Lightweight runtime context threaded through validation.
 
     Holds a reference to the immutable root `Schema` and carries per-scope
-    state (scope stack, current source ID, raw schema, and resource-local pointer
-    cache) that changes as validation descends through `$id` boundaries.
+    state (scope stack, current source ID, raw schema, owner identity token,
+    and resource-local pointer cache) that changes as validation descends
+    through `$id` boundaries.
     """
     @type t :: %__MODULE__{
             root_schema: JSONSchex.Types.Schema.t(),
             scope_stack: list(String.t()),
             source_id: String.t() | nil,
             raw: map() | nil,
+            owner_id: term() | nil,
             local_refs: map()
           }
     defstruct [
       :root_schema,
       :source_id,
       :raw,
+      :owner_id,
       local_refs: %{},
       scope_stack: []
     ]
@@ -78,6 +93,7 @@ defmodule JSONSchex.Types do
         scope_stack: if(id != nil, do: [id], else: []),
         source_id: id,
         raw: root_schema.raw,
+        owner_id: root_schema.owner_id,
         local_refs: root_schema.local_refs
       }
     end

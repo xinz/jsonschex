@@ -170,7 +170,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     id_base = URIUtil.base(id)
     uri = URIUtil.resolve(base_uri, id) || ""
     base = URIUtil.base(uri)
-    owner_base = URIUtil.base(resource_uri(owner))
+    owner_base = URIUtil.resource_base(resource_uri(owner))
 
     # Fragment IDs stay within the raw resource, even when URI resolution falls
     # back to the child ID for a relative parent base.

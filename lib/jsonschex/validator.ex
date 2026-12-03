@@ -120,12 +120,12 @@ defmodule JSONSchex.Validator do
     end
   end
 
-  def validate_entry(%Schema{rules: [], source_id: nil}, _data, _path, _context, evaluated) do
+  def validate_entry(%Schema{rules: [], needs_scope_update: false}, _data, _path, _context, evaluated) do
     {:ok, evaluated}
   end
 
   def validate_entry(
-        %Schema{rules: [%Rule{name: name, params: params}], source_id: nil},
+        %Schema{rules: [%Rule{name: name, params: params}], needs_scope_update: false},
         data,
         path,
         context,
@@ -155,7 +155,7 @@ defmodule JSONSchex.Validator do
             %Rule{name: :patternProperties} = first_rule,
             %Rule{name: :additionalProperties} = second_rule
           ] = rules,
-          source_id: nil
+          needs_scope_update: false
         },
         data,
         path,
@@ -171,7 +171,7 @@ defmodule JSONSchex.Validator do
             %Rule{name: :additionalProperties} = first_rule,
             %Rule{name: :patternProperties} = second_rule
           ] = rules,
-          source_id: nil
+          needs_scope_update: false
         },
         data,
         path,
@@ -182,7 +182,7 @@ defmodule JSONSchex.Validator do
   end
 
   def validate_entry(
-        %Schema{rules: [rule1, rule2], source_id: nil},
+        %Schema{rules: [rule1, rule2], needs_scope_update: false},
         data,
         path,
         context,
@@ -193,7 +193,7 @@ defmodule JSONSchex.Validator do
   end
 
   def validate_entry(
-        %Schema{rules: rules, source_id: nil},
+        %Schema{rules: rules, needs_scope_update: false},
         data,
         path,
         context,

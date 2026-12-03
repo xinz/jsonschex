@@ -61,14 +61,25 @@ defmodule JSONSchex.Validator.ShortCircuit do
     match?({:ok, _}, eval_entry(schema, data, ctx))
   end
 
-  def valid_entry?(%Schema{rules: []}, _data, _ctx), do: true
+  def valid_entry?(%Schema{rules: [], needs_scope_update: false}, _data, _ctx), do: true
 
-  def valid_entry?(%Schema{rules: rules, source_id: nil}, data, ctx) do
+  def valid_entry?(%Schema{rules: rules, needs_scope_update: false}, data, ctx) do
     run_rules(rules, data, ctx)
   end
 
-  def valid_entry?(%Schema{rules: rules} = schema, data, %Schema{} = root_schema)
-       when schema === root_schema do
+  def valid_entry?(
+        %Schema{rules: rules, source_id: id},
+        data,
+        %ValidationContext{source_id: id} = ctx
+      ) do
+    run_rules(rules, data, ctx)
+  end
+
+  def valid_entry?(
+        %Schema{rules: rules, source_id: id},
+        data,
+        %Schema{source_id: id} = root_schema
+      ) do
     run_rules(rules, data, root_schema)
   end
 
@@ -347,23 +358,38 @@ defmodule JSONSchex.Validator.ShortCircuit do
          :ref,
          %{ref: ref_string, resolved_uri: resolved_uri},
          data,
-         ctx
+         %ValidationContext{local_refs: local_refs, source_id: ctx_source_id} = ctx
        ) do
-    validation_ctx = ensure_context(ctx)
+    case local_refs do
+      %{^ref_string => %Schema{source_id: target_source_id} = target_schema}
+      when target_source_id === nil or target_source_id === ctx_source_id ->
+        valid_entry?(target_schema, data, ctx)
 
-    case Reference.resolve_ref(ref_string, resolved_uri, validation_ctx) do
-      {:ok, target_schema, target_ctx} ->
-        valid_entry?(target_schema, data, target_ctx)
-
-      {:error, _} ->
-        false
+      _ ->
+        check_ref_fallback(ref_string, resolved_uri, data, ctx)
     end
   end
 
-  defp check_rule(:dynamicRef, ref, data, ctx) do
+  defp check_rule(
+         :ref,
+         %{ref: ref_string, resolved_uri: resolved_uri},
+         data,
+         %Schema{local_refs: local_refs, source_id: ctx_source_id} = ctx
+       ) do
+    case local_refs do
+      %{^ref_string => %Schema{source_id: target_source_id} = target_schema}
+      when target_source_id === nil or target_source_id === ctx_source_id ->
+        valid_entry?(target_schema, data, ctx)
+
+      _ ->
+        check_ref_fallback(ref_string, resolved_uri, data, ValidationContext.from_root_schema(ctx))
+    end
+  end
+
+  defp check_rule(:dynamicRef, ref_or_params, data, ctx) do
     validation_ctx = ensure_context(ctx)
 
-    case Reference.resolve_dynamic_ref(ref, validation_ctx) do
+    case Reference.resolve_dynamic_ref(ref_or_params, validation_ctx) do
       {:ok, target_schema, target_ctx} ->
         valid_entry?(target_schema, data, target_ctx)
 
@@ -407,6 +433,16 @@ defmodule JSONSchex.Validator.ShortCircuit do
   end
 
   # --- Helper Loops ---
+
+  defp check_ref_fallback(ref_string, resolved_uri, data, validation_ctx) do
+    case Reference.resolve_ref(ref_string, resolved_uri, validation_ctx) do
+      {:ok, target_schema, target_ctx} ->
+        valid_entry?(target_schema, data, target_ctx)
+
+      {:error, _} ->
+        false
+    end
+  end
 
   defp all_keys_present?([], _data), do: true
 
@@ -609,14 +645,25 @@ defmodule JSONSchex.Validator.ShortCircuit do
   # Evaluated-Keys Short-Circuit Path (Draft 2020-12 `unevaluated*`)
   # ===========================================================================
 
-  defp eval_entry(%Schema{rules: []}, _data, _ctx), do: {:ok, %{}}
+  defp eval_entry(%Schema{rules: [], needs_scope_update: false}, _data, _ctx), do: {:ok, %{}}
 
-  defp eval_entry(%Schema{rules: rules, source_id: nil}, data, ctx) do
+  defp eval_entry(%Schema{rules: rules, needs_scope_update: false}, data, ctx) do
     run_eval_rules(rules, data, ctx, %{})
   end
 
-  defp eval_entry(%Schema{rules: rules} = schema, data, %Schema{} = root_schema)
-       when schema === root_schema do
+  defp eval_entry(
+         %Schema{rules: rules, source_id: id},
+         data,
+         %ValidationContext{source_id: id} = ctx
+       ) do
+    run_eval_rules(rules, data, ctx, %{})
+  end
+
+  defp eval_entry(
+         %Schema{rules: rules, source_id: id},
+         data,
+         %Schema{source_id: id} = root_schema
+       ) do
     run_eval_rules(rules, data, root_schema, %{})
   end
 
@@ -858,25 +905,50 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   # --- Same-Location References ---
 
-  defp eval_rule(:ref, %{ref: ref_string, resolved_uri: resolved_uri}, data, ctx, acc) do
-    validation_ctx = ensure_context(ctx)
-
-    case Reference.resolve_ref(ref_string, resolved_uri, validation_ctx) do
-      {:ok, target_schema, target_ctx} ->
-        case eval_entry(target_schema, data, target_ctx) do
+  defp eval_rule(
+         :ref,
+         %{ref: ref_string, resolved_uri: resolved_uri},
+         data,
+         %ValidationContext{local_refs: local_refs, source_id: ctx_source_id} = ctx,
+         acc
+       ) do
+    case local_refs do
+      %{^ref_string => %Schema{source_id: target_source_id} = target_schema}
+      when target_source_id === nil or target_source_id === ctx_source_id ->
+        case eval_entry(target_schema, data, ctx) do
           {:ok, ref_eval} -> {:ok, merge_eval(acc, ref_eval)}
           :error -> :error
         end
 
-      {:error, _} ->
-        :error
+      _ ->
+        eval_ref_fallback(ref_string, resolved_uri, data, ctx, acc)
     end
   end
 
-  defp eval_rule(:dynamicRef, ref, data, ctx, acc) do
+  defp eval_rule(
+         :ref,
+         %{ref: ref_string, resolved_uri: resolved_uri},
+         data,
+         %Schema{local_refs: local_refs, source_id: ctx_source_id} = ctx,
+         acc
+       ) do
+    case local_refs do
+      %{^ref_string => %Schema{source_id: target_source_id} = target_schema}
+      when target_source_id === nil or target_source_id === ctx_source_id ->
+        case eval_entry(target_schema, data, ctx) do
+          {:ok, ref_eval} -> {:ok, merge_eval(acc, ref_eval)}
+          :error -> :error
+        end
+
+      _ ->
+        eval_ref_fallback(ref_string, resolved_uri, data, ValidationContext.from_root_schema(ctx), acc)
+    end
+  end
+
+  defp eval_rule(:dynamicRef, ref_or_params, data, ctx, acc) do
     validation_ctx = ensure_context(ctx)
 
-    case Reference.resolve_dynamic_ref(ref, validation_ctx) do
+    case Reference.resolve_dynamic_ref(ref_or_params, validation_ctx) do
       {:ok, target_schema, target_ctx} ->
         case eval_entry(target_schema, data, target_ctx) do
           {:ok, ref_eval} -> {:ok, merge_eval(acc, ref_eval)}
@@ -924,6 +996,19 @@ defmodule JSONSchex.Validator.ShortCircuit do
   end
 
   # --- Evaluated-Keys Helper Loops ---
+
+  defp eval_ref_fallback(ref_string, resolved_uri, data, validation_ctx, acc) do
+    case Reference.resolve_ref(ref_string, resolved_uri, validation_ctx) do
+      {:ok, target_schema, target_ctx} ->
+        case eval_entry(target_schema, data, target_ctx) do
+          {:ok, ref_eval} -> {:ok, merge_eval(acc, ref_eval)}
+          :error -> :error
+        end
+
+      {:error, _} ->
+        :error
+    end
+  end
 
   defp merge_eval(acc, empty) when map_size(empty) == 0, do: acc
   defp merge_eval(empty, new) when map_size(empty) == 0, do: new

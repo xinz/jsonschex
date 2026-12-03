@@ -101,6 +101,31 @@ defmodule JSONSchex.Test.URIUtil do
     end
   end
 
+  test "resource_base normalizes nil and fragment-only references to empty string" do
+    for ref <- [nil, "", "#", "#named", "#/definitions/value"] do
+      assert URIUtil.resource_base(ref) == ""
+    end
+
+    assert URIUtil.resource_base("https://example.com/schema.json#meta") ==
+             "https://example.com/schema.json"
+
+    assert URIUtil.resource_base("https://example.com/schema.json") ==
+             "https://example.com/schema.json"
+  end
+
+  test "same_base? compares normalized resource bases including nil and fragments" do
+    assert URIUtil.same_base?(nil, nil)
+    assert URIUtil.same_base?(nil, "")
+    assert URIUtil.same_base?(nil, "#named")
+    assert URIUtil.same_base?("#a", "#b")
+    assert URIUtil.same_base?("https://example.com/schema.json", "https://example.com/schema.json")
+    assert URIUtil.same_base?("https://example.com/schema.json#a", "https://example.com/schema.json#b")
+    assert URIUtil.same_base?("https://example.com/schema.json", "https://example.com/schema.json#meta")
+
+    refute URIUtil.same_base?(nil, "https://example.com/schema.json")
+    refute URIUtil.same_base?("https://example.com/a.json", "https://example.com/b.json")
+  end
+
   test "external references require a nonempty base" do
     for ref <- [nil, "", "#", "#named", "#/definitions/value"] do
       refute URIUtil.external_ref?(ref)

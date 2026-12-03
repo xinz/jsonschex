@@ -81,7 +81,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     resource_uri = URIUtil.base(resolved_base)
 
     # An ID can change the reference base without establishing a new resource owner.
-    if URIUtil.base(id) != "" and resource_uri != URIUtil.base(parent_base || "") do
+    if URIUtil.base(id) != "" and resource_uri != URIUtil.resource_base(parent_base) do
       %{raw: schema, source_id: resource_uri}
     else
       owner
