@@ -4,6 +4,11 @@
 
 ### Bug Fixes and Improvements
 
+Extend `JSONSchex.PredefinedPattern` binary matchers and wire them into `patternProperties` and `additionalProperties` across both `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#24](https://github.com/xinz/jsonschex/pull/24))
+
+  * Extend `JSONSchex.PredefinedPattern` with head-matched exact literals, 1-byte/2-byte binary prefix fast paths, anchored literal alternations (`^(a|b)$` / `^(?:a|b)$`), and bounded anchored ASCII sequences (such as `^[1-5](?:[0-9]{2}|XX)$` and fixed-width date/UUID shapes), transparently falling back to PCRE `%Regex{}` outside supported shapes or bounds while preserving trailing-newline and non-binary guard semantics.
+  * Attach optional predefined matchers when compiling `patternProperties` and `additionalProperties` in `JSONSchex.Compiler` (sharing compiled regexes and matchers across siblings while keeping `%Regex{}` identity), dispatch them across `JSONSchex.valid?/2` and `JSONSchex.Validator.Keywords`, and safely skip predefined `true`- subschema `patternProperties` entries when annotations are unused while preserving `:indeterminate_pattern` aborts for PCRE regexes.
+
 Add an evaluated-keys short-circuit path for `JSONSchex.valid?/2`, fix Draft 2020-12 bottom-up annotation scoping, and fix `$id`-rooted `#/$defs/...` reference cache misses. ([#23](https://github.com/xinz/jsonschex/pull/23))
 
   * Implement an evaluated-keys short-circuit path for `JSONSchex.valid?/2` and `defvalidator` predicates so schemas using `unevaluatedProperties` / `unevaluatedItems` avoid falling back into error-allocating validation, with bare-map annotation tracking, a scalar fast path, O(1) pass/fail for `unevaluatedProperties: false`, generalized object-key saturation switching, and `:maps.iterator/1` map traversal.
