@@ -4,6 +4,11 @@
 
 ### Bug Fixes and Improvements
 
+Hoist shallow guards and direct local matchers ahead of `$ref` and combinators at compile time, and skip redundant `MapSet` evaluated-key merges in `JSONSchex.validate/2`. ([#26](https://github.com/xinz/jsonschex/pull/26))
+
+  * Order compiled rules per map schema node in `JSONSchex.Compiler` into four stable priority tiers — shallow non-recursive guards (`type`, `required`, `const`, `enum`, bounds, `dependentRequired`), direct local matchers (`properties`, `patternProperties`, `additionalProperties`, `items`, `pattern`, `format`, etc.), `$ref` followed by `$dynamicRef` and same-location combinators (`allOf`, `anyOf`, `oneOf`, `not`, `if`, `dependentSchemas`, `dependencies`), and finalizers (`unevaluatedProperties`, `unevaluatedItems`) — allowing invalid inputs to fail fast before `$ref` resolution and allowing `properties` to saturate evaluated-key tracking before entering extension `$ref`s and combinators in `JSONSchex.valid?/2`, while preserving relative order within each bucket and `:indeterminate_pattern` aborts.
+  * Short-circuit identical and empty `MapSet` evaluated-key merges across `JSONSchex.Validator` and `JSONSchex.Validator.Reference` so deferred `$ref` rules returning unchanged annotations avoid redundant `MapSet.union/2` and `MapSet.size/1` calls in `JSONSchex.validate/2`.
+
 Flatten local `$ref`/`$dynamicRef` resolution hot paths, add O(1) resource owner identity for copied schemas, and fix `$id`-rooted `local_refs` merge precedence. ([#25](https://github.com/xinz/jsonschex/pull/25))
 
   * Fix copied-schema deep-equality regressions by adding an O(1), `Macro.escape`-safe `owner_id` token to `JSONSchex.Types.Schema` and `JSONSchex.Types.ValidationContext` (propagated across `JSONSchex.Compiler`, remote loading, and JIT resolution), replacing deep `raw` map equality in `JSONSchex.Validator.Reference` with `owner_id` checks while retaining `raw` fallback when `owner_id` is `nil`.

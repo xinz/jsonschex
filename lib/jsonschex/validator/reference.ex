@@ -147,12 +147,14 @@ defmodule JSONSchex.Validator.Reference do
 
   defp validate_resolved_target(schema, data, path, target_context, evaluated) do
     case Validator.validate_entry(schema, data, path, target_context, @empty_mapset) do
+      {:ok, target_evaluated} when target_evaluated === @empty_mapset ->
+        {:ok, evaluated}
+
+      {:ok, target_evaluated} when evaluated === @empty_mapset ->
+        {:ok, target_evaluated}
+
       {:ok, target_evaluated} ->
-        cond do
-          MapSet.size(evaluated) == 0 -> {:ok, target_evaluated}
-          MapSet.size(target_evaluated) == 0 -> {:ok, evaluated}
-          true -> {:ok, MapSet.union(evaluated, target_evaluated)}
-        end
+        {:ok, MapSet.union(evaluated, target_evaluated)}
 
       {:error, _} = error ->
         error

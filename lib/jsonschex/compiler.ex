@@ -39,6 +39,53 @@ defmodule JSONSchex.Compiler do
 
   @default_vocabs_list Dialect.supported_vocabularies()
 
+  # Priority buckets for compiled rule ordering within a map schema node:
+  #   Tier 0 (`@guard_rules`): shallow, non-recursive guards (type, bounds,
+  #     required/dependentRequired, const/enum) for fast failure before
+  #     traversing child schemas or references.
+  #   Tier 1 (`@local_rules`): direct child/leaf matchers (properties,
+  #     patternProperties, items, pattern, format, etc.) so object keys can
+  #     saturate evaluated annotations before same-location references run.
+  #   Tier 2 (default fallback in `partition_rules/4`): `:ref` prepended ahead
+  #     of `:dynamicRef`, `:allOf`, `:anyOf`, `:oneOf`, `:not`, `:if`,
+  #     `:dependentSchemas`, and `:dependencies`.
+  #   Tier 3 (`finalizers`): `:unevaluatedProperties` and `:unevaluatedItems`.
+  # Relative order is preserved within each bucket.
+  @guard_rules [
+    :type,
+    :const,
+    :enum,
+    :required,
+    :minProperties,
+    :maxProperties,
+    :minItems,
+    :maxItems,
+    :minimum,
+    :maximum,
+    :exclusiveMinimum,
+    :exclusiveMaximum,
+    :multipleOf,
+    :minLength,
+    :maxLength,
+    :dependentRequired
+  ]
+
+  @local_rules [
+    :properties,
+    :patternProperties,
+    :additionalProperties,
+    :prefixItems,
+    :items,
+    :contains,
+    :propertyNames,
+    :pattern,
+    :format,
+    :uniqueItems,
+    :contentEncoding,
+    :contentMediaType,
+    :contentSchema
+  ]
+
   defp vocab_supported?(supported, uri) when is_list(supported), do: uri in supported
 
   @doc """
@@ -514,16 +561,16 @@ defmodule JSONSchex.Compiler do
         nil
       end
 
-    with {:ok, compiled_defs, local_refs} <- compile_local_defs(effective_schema, base, vocabs, ctx),
-         {:ok, standard_rules, needs_evaluated_annotations} <-
-           compile_standard_keywords(effective_schema, base, vocabs, ctx) do
-      rules =
-        if Map.has_key?(effective_schema, "$ref") do
-          [compile_ref(effective_schema["$ref"], base) | standard_rules]
-        else
-          standard_rules
-        end
+    ref_rule =
+      if Map.has_key?(effective_schema, "$ref") do
+        compile_ref(effective_schema["$ref"], base)
+      else
+        nil
+      end
 
+    with {:ok, compiled_defs, local_refs} <- compile_local_defs(effective_schema, base, vocabs, ctx),
+         {:ok, rules, needs_evaluated_annotations} <-
+           compile_standard_keywords(effective_schema, base, vocabs, ctx, ref_rule) do
       {:ok,
        %Schema{
          rules: rules,
@@ -592,7 +639,7 @@ defmodule JSONSchex.Compiler do
     end)
   end
 
-  defp compile_standard_keywords(schema, base, vocabs, ctx) do
+  defp compile_standard_keywords(schema, base, vocabs, ctx, ref_rule) do
     {uneval_props, rest} = Map.pop(schema, "unevaluatedProperties")
     {uneval_items, rest} = Map.pop(rest, "unevaluatedItems")
 
@@ -601,15 +648,48 @@ defmodule JSONSchex.Compiler do
            compile_unevaluted("unevaluatedProperties", uneval_props, base, vocabs, ctx),
          {:ok, items_rule} <-
            compile_unevaluted("unevaluatedItems", uneval_items, base, vocabs, ctx) do
-      finalizers = []
-      finalizers = if props_rule, do: [props_rule | finalizers], else: finalizers
-      finalizers = if items_rule, do: [items_rule | finalizers], else: finalizers
+      finalizers =
+        case {props_rule, items_rule} do
+          {nil, nil} -> []
+          {p, nil} -> [p]
+          {nil, i} -> [i]
+          {p, i} -> [p, i]
+        end
 
-      case finalizers do
-        [] -> {:ok, base_rules, false}
-        _ -> {:ok, base_rules ++ Enum.reverse(finalizers), true}
-      end
+      rules = order_rules(base_rules, ref_rule, finalizers)
+      {:ok, rules, finalizers != []}
     end
+  end
+
+  defp order_rules([], nil, finalizers), do: finalizers
+  defp order_rules([], ref_rule, finalizers), do: [ref_rule | finalizers]
+  defp order_rules([single], nil, []), do: [single]
+  defp order_rules([single], nil, finalizers), do: [single | finalizers]
+
+  defp order_rules(base_rules, ref_rule, finalizers) do
+    {guards_rev, locals_rev, deferred_rev} = partition_rules(base_rules, [], [], [])
+    tail = :lists.reverse(deferred_rev, finalizers)
+    tail = if ref_rule != nil, do: [ref_rule | tail], else: tail
+    tail = :lists.reverse(locals_rev, tail)
+    :lists.reverse(guards_rev, tail)
+  end
+
+  defp partition_rules([], guards_rev, locals_rev, deferred_rev) do
+    {guards_rev, locals_rev, deferred_rev}
+  end
+
+  defp partition_rules([%Rule{name: name} = rule | rest], guards_rev, locals_rev, deferred_rev)
+       when name in @guard_rules do
+    partition_rules(rest, [rule | guards_rev], locals_rev, deferred_rev)
+  end
+
+  defp partition_rules([%Rule{name: name} = rule | rest], guards_rev, locals_rev, deferred_rev)
+       when name in @local_rules do
+    partition_rules(rest, guards_rev, [rule | locals_rev], deferred_rev)
+  end
+
+  defp partition_rules([rule | rest], guards_rev, locals_rev, deferred_rev) do
+    partition_rules(rest, guards_rev, locals_rev, [rule | deferred_rev])
   end
 
   defp compile_keywords_list(%{"patternProperties" => _, "additionalProperties" => _} = keywords_map, base, vocabs, ctx) do
