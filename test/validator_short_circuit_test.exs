@@ -691,6 +691,127 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
         assert_parity(schema, invalid_info, false)
       end
     end
+
+    test "compile-time rule ordering hoists guards and local matchers ahead of $ref and combinators" do
+      {:ok, schema} =
+        JSONSchex.compile(%{
+          "$defs" => %{
+            "ext" => %{"patternProperties" => %{"^x-" => true}}
+          },
+          "$ref" => "#/$defs/ext",
+          "type" => "object",
+          "required" => ["id"],
+          "minProperties" => 1,
+          "properties" => %{"id" => %{"type" => "integer"}, "name" => %{"type" => "string"}},
+          "patternProperties" => %{"^meta_" => %{"type" => "string"}},
+          "allOf" => [%{"type" => "object"}],
+          "if" => %{"required" => ["name"]},
+          "then" => %{"minProperties" => 2},
+          "unevaluatedProperties" => false,
+          "unevaluatedItems" => false
+        })
+
+      rule_names = Enum.map(schema.rules, & &1.name)
+      idx = fn name -> Enum.find_index(rule_names, &(&1 == name)) end
+
+      # Tier 0 (shallow guards) precede Tier 1 (local child/leaf matchers)
+      for guard <- [:type, :required, :minProperties],
+          local <- [:properties, :patternProperties] do
+        assert idx.(guard) < idx.(local), "expected #{guard} before #{local}, got #{inspect(rule_names)}"
+      end
+
+      # Tier 1 precedes Tier 2 ($ref ahead of combinators)
+      for local <- [:properties, :patternProperties] do
+        assert idx.(local) < idx.(:ref), "expected #{local} before :ref, got #{inspect(rule_names)}"
+      end
+
+      for combinator <- [:allOf, :if] do
+        assert idx.(:ref) < idx.(combinator),
+               "expected :ref before #{combinator}, got #{inspect(rule_names)}"
+      end
+
+      # Tier 3 (finalizers) stay last in canonical order
+      assert Enum.take(rule_names, -2) == [:unevaluatedProperties, :unevaluatedItems]
+
+      assert_parity(schema, %{"id" => 1}, true)
+      assert_parity(schema, %{"id" => 1, "name" => "ok"}, true)
+      assert_parity(schema, %{"id" => 1, "x-ext" => true}, true)
+      assert_parity(schema, %{"id" => 1, "meta_tag" => "v1"}, true)
+      assert_parity(schema, %{"id" => 1, "unknown" => 2}, false)
+      assert_parity(schema, %{"name" => "missing-id"}, false)
+      assert_parity(schema, "not-an-object", false)
+    end
+
+    test "hoisted guards fail fast before $ref and properties saturate ahead of extension $ref" do
+      parent = self()
+
+      loader = fn uri ->
+        send(parent, {:loaded, uri})
+        {:ok, %{"patternProperties" => %{"^x-" => true}}}
+      end
+
+      {:ok, schema} =
+        JSONSchex.compile(
+          %{
+            "$ref" => "https://example.test/ext.json",
+            "type" => "object",
+            "required" => ["id"],
+            "properties" => %{"id" => %{"type" => "integer"}}
+          },
+          loader: loader
+        )
+
+      # Invalid type or missing required key must fail fast in valid?/2 without loading $ref.
+      refute JSONSchex.valid?(schema, "not-an-object")
+      refute_received {:loaded, _}
+
+      refute JSONSchex.valid?(schema, %{"other" => 1})
+      refute_received {:loaded, _}
+
+      # Valid input reaches $ref and loads the remote schema.
+      assert JSONSchex.valid?(schema, %{"id" => 1, "x-flag" => true})
+      assert_received {:loaded, "https://example.test/ext.json"}
+      drain_loaded_messages()
+    end
+
+    test "hoisted properties saturating acc ahead of $ref preserves :indeterminate_pattern aborts" do
+      pattern = "^(?:(a+)+b|a+!)$"
+      long_input = String.duplicate("a", 25) <> "!"
+
+      defs = %{
+        "evil_ext" => %{"patternProperties" => %{pattern => true}}
+      }
+
+      body = %{
+        "$ref" => "#/$defs/evil_ext",
+        "type" => "object",
+        "properties" => %{
+          "a" => %{"type" => "integer"},
+          long_input => true
+        },
+        "unevaluatedProperties" => false
+      }
+
+      {:ok, schema} = JSONSchex.compile(Map.put(body, "$defs", defs))
+      {:ok, negated} = JSONSchex.compile(%{"$defs" => defs, "not" => body})
+
+      # Even though `properties` saturates `acc` before deferred `$ref`, PCRE
+      # regexes are never skipped in boolean/saturated mode and must abort.
+      assert {:error, [%{rule: :indeterminate_pattern}]} =
+               JSONSchex.validate(schema, %{long_input => 1})
+
+      refute JSONSchex.valid?(schema, %{long_input => 1})
+
+      assert {:error, [%{rule: :indeterminate_pattern}]} =
+               JSONSchex.validate(negated, %{long_input => 1})
+
+      refute JSONSchex.valid?(negated, %{long_input => 1})
+
+      # In validate/2, an earlier hoisted failure (`properties`) still does not
+      # suppress `:indeterminate_pattern` from the deferred `$ref`.
+      assert {:error, [%{rule: :indeterminate_pattern}]} =
+               JSONSchex.validate(schema, %{"a" => "bad", long_input => 1})
+    end
   end
 
   defp drain_loaded_messages do

@@ -252,6 +252,12 @@ defmodule JSONSchex.Validator do
         {:ok, _new_keys} when evaluated == nil ->
           {nil, ctx, nil}
 
+        {:ok, new_keys} when new_keys === evaluated or new_keys === @empty_mapset ->
+          {evaluated, ctx, nil}
+
+        {:ok, new_keys} when evaluated === @empty_mapset ->
+          {new_keys, {path, new_keys, context}, nil}
+
         {:ok, new_keys} ->
           new_eval = MapSet.union(evaluated, new_keys)
           {new_eval, {path, new_eval, context}, nil}
@@ -267,6 +273,12 @@ defmodule JSONSchex.Validator do
 
         {:ok, _new_keys} when eval1 == nil ->
           {nil, nil}
+
+        {:ok, new_keys} when new_keys === eval1 or new_keys === @empty_mapset ->
+          {eval1, nil}
+
+        {:ok, new_keys} when eval1 === @empty_mapset ->
+          {new_keys, nil}
 
         {:ok, new_keys} ->
           {MapSet.union(eval1, new_keys), nil}
@@ -284,6 +296,14 @@ defmodule JSONSchex.Validator do
   end
 
   defp merge_evaluated(nil, _new_eval_keys), do: nil
+
+  defp merge_evaluated(evaluated, new_eval_keys)
+       when new_eval_keys === evaluated or new_eval_keys === @empty_mapset,
+       do: evaluated
+
+  defp merge_evaluated(evaluated, new_eval_keys) when evaluated === @empty_mapset,
+    do: new_eval_keys
+
   defp merge_evaluated(evaluated, new_eval_keys), do: MapSet.union(evaluated, new_eval_keys)
 
 
@@ -326,52 +346,49 @@ defmodule JSONSchex.Validator do
           updated_cache
         )
 
+      {:ok, new_eval_keys} when new_eval_keys === evaluated or new_eval_keys === @empty_mapset ->
+        continue_cached_rules(
+          complete?,
+          rest,
+          data,
+          path,
+          context,
+          evaluated,
+          ctx,
+          errors,
+          updated_cache
+        )
+
+      {:ok, new_eval_keys} when evaluated === @empty_mapset ->
+        new_ctx = {path, new_eval_keys, context}
+
+        continue_cached_rules(
+          complete?,
+          rest,
+          data,
+          path,
+          context,
+          new_eval_keys,
+          new_ctx,
+          errors,
+          updated_cache
+        )
+
       {:ok, new_eval_keys} ->
-        cond do
-          MapSet.size(new_eval_keys) == 0 ->
-            continue_cached_rules(
-              complete?,
-              rest,
-              data,
-              path,
-              context,
-              evaluated,
-              ctx,
-              errors,
-              updated_cache
-            )
+        new_evaluated = MapSet.union(evaluated, new_eval_keys)
+        new_ctx = {path, new_evaluated, context}
 
-          MapSet.size(evaluated) == 0 ->
-            new_ctx = {path, new_eval_keys, context}
-
-            continue_cached_rules(
-              complete?,
-              rest,
-              data,
-              path,
-              context,
-              new_eval_keys,
-              new_ctx,
-              errors,
-              updated_cache
-            )
-
-          true ->
-            new_evaluated = MapSet.union(evaluated, new_eval_keys)
-            new_ctx = {path, new_evaluated, context}
-
-            continue_cached_rules(
-              complete?,
-              rest,
-              data,
-              path,
-              context,
-              new_evaluated,
-              new_ctx,
-              errors,
-              updated_cache
-            )
-        end
+        continue_cached_rules(
+          complete?,
+          rest,
+          data,
+          path,
+          context,
+          new_evaluated,
+          new_ctx,
+          errors,
+          updated_cache
+        )
 
       {:error, new_errs} when is_list(new_errs) ->
         continue_cached_rules(
@@ -565,20 +582,17 @@ defmodule JSONSchex.Validator do
       {:ok, _new_eval_keys} when evaluated == nil ->
         run_rules(rest, data, path, context, nil, ctx, errors)
 
+      {:ok, new_eval_keys} when new_eval_keys === evaluated or new_eval_keys === @empty_mapset ->
+        run_rules(rest, data, path, context, evaluated, ctx, errors)
+
+      {:ok, new_eval_keys} when evaluated === @empty_mapset ->
+        new_ctx = {path, new_eval_keys, context}
+        run_rules(rest, data, path, context, new_eval_keys, new_ctx, errors)
+
       {:ok, new_eval_keys} ->
-        cond do
-          MapSet.size(new_eval_keys) == 0 ->
-            run_rules(rest, data, path, context, evaluated, ctx, errors)
-
-          MapSet.size(evaluated) == 0 ->
-            new_ctx = {path, new_eval_keys, context}
-            run_rules(rest, data, path, context, new_eval_keys, new_ctx, errors)
-
-          true ->
-            new_evaluated = MapSet.union(evaluated, new_eval_keys)
-            new_ctx = {path, new_evaluated, context}
-            run_rules(rest, data, path, context, new_evaluated, new_ctx, errors)
-        end
+        new_evaluated = MapSet.union(evaluated, new_eval_keys)
+        new_ctx = {path, new_evaluated, context}
+        run_rules(rest, data, path, context, new_evaluated, new_ctx, errors)
 
       {:error, new_errs} when is_list(new_errs) ->
         run_rules(rest, data, path, context, evaluated, ctx, [new_errs | errors])
@@ -621,38 +635,35 @@ defmodule JSONSchex.Validator do
       {:ok, _new_eval_keys} when evaluated == nil ->
         run_rules_without_pattern_match_cache(rest, data, path, context, nil, ctx, errors)
 
+      {:ok, new_eval_keys} when new_eval_keys === evaluated or new_eval_keys === @empty_mapset ->
+        run_rules_without_pattern_match_cache(rest, data, path, context, evaluated, ctx, errors)
+
+      {:ok, new_eval_keys} when evaluated === @empty_mapset ->
+        new_ctx = {path, new_eval_keys, context}
+
+        run_rules_without_pattern_match_cache(
+          rest,
+          data,
+          path,
+          context,
+          new_eval_keys,
+          new_ctx,
+          errors
+        )
+
       {:ok, new_eval_keys} ->
-        cond do
-          MapSet.size(new_eval_keys) == 0 ->
-            run_rules_without_pattern_match_cache(rest, data, path, context, evaluated, ctx, errors)
+        new_evaluated = MapSet.union(evaluated, new_eval_keys)
+        new_ctx = {path, new_evaluated, context}
 
-          MapSet.size(evaluated) == 0 ->
-            new_ctx = {path, new_eval_keys, context}
-
-            run_rules_without_pattern_match_cache(
-              rest,
-              data,
-              path,
-              context,
-              new_eval_keys,
-              new_ctx,
-              errors
-            )
-
-          true ->
-            new_evaluated = MapSet.union(evaluated, new_eval_keys)
-            new_ctx = {path, new_evaluated, context}
-
-            run_rules_without_pattern_match_cache(
-              rest,
-              data,
-              path,
-              context,
-              new_evaluated,
-              new_ctx,
-              errors
-            )
-        end
+        run_rules_without_pattern_match_cache(
+          rest,
+          data,
+          path,
+          context,
+          new_evaluated,
+          new_ctx,
+          errors
+        )
 
       {:error, new_errs} when is_list(new_errs) ->
         run_rules_without_pattern_match_cache(
