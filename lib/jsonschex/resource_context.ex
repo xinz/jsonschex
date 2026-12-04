@@ -91,10 +91,8 @@ defmodule JSONSchex.ResourceContext do
   defp enter_resource(value, id, base, resource, resource_base) do
     new_base = URIUtil.resolve(base, id)
     id_base = URIUtil.base(id)
-    parent_uri = URIUtil.base(base || "")
-    resource_uri = URIUtil.base(new_base)
 
-    if id_base == "" or resource_uri == parent_uri,
+    if id_base == "" or URIUtil.same_base?(new_base, base),
       do: {new_base, resource, resource_base},
       else: {new_base, value, base}
   end

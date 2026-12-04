@@ -4,6 +4,12 @@
 
 ### Bug Fixes and Improvements
 
+Flatten local `$ref`/`$dynamicRef` resolution hot paths, add O(1) resource owner identity for copied schemas, and fix `$id`-rooted `local_refs` merge precedence. ([#25](https://github.com/xinz/jsonschex/pull/25))
+
+  * Fix copied-schema deep-equality regressions by adding an O(1), `Macro.escape`-safe `owner_id` token to `JSONSchex.Types.Schema` and `JSONSchex.Types.ValidationContext` (propagated across `JSONSchex.Compiler`, remote loading, and JIT resolution), replacing deep `raw` map equality in `JSONSchex.Validator.Reference` with `owner_id` checks while retaining `raw` fallback when `owner_id` is `nil`.
+  * Fix Draft 2020-12 `$id`-rooted `local_refs` merge precedence in `JSONSchex.Compiler` so canonically compiled `#/$defs/...` targets preserve the root's effective `$id` base and pre-resolved relative `$ref`/`$dynamicRef` URIs even when a different `:base_uri` is supplied, while keeping non-`$defs` eager pointers intact.
+  * Flatten local `$ref` lookups in `JSONSchex.Validator.Reference` and `JSONSchex.valid?/2` (eliminating intermediate dispatch hops, stack-frame allocations, and per-ref context construction), pre-compile static `$dynamicRef` descriptors with allocation-free dynamic scope lookup, add the `needs_scope_update` runtime dispatch flag on `JSONSchex.Types.Schema` to keep `$id`-rooted subschemas on fast entry paths across `JSONSchex.Validator` and `JSONSchex.valid?/2`, and consolidate normalized URI-base helpers in `JSONSchex.URIUtil`.
+
 Extend `JSONSchex.PredefinedPattern` binary matchers and wire them into `patternProperties` and `additionalProperties` across both `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#24](https://github.com/xinz/jsonschex/pull/24))
 
   * Extend `JSONSchex.PredefinedPattern` with head-matched exact literals, 1-byte/2-byte binary prefix fast paths, anchored literal alternations (`^(a|b)$` / `^(?:a|b)$`), and bounded anchored ASCII sequences (such as `^[1-5](?:[0-9]{2}|XX)$` and fixed-width date/UUID shapes), transparently falling back to PCRE `%Regex{}` outside supported shapes or bounds while preserving trailing-newline and non-binary guard semantics.

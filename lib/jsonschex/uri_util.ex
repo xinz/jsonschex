@@ -211,6 +211,15 @@ defmodule JSONSchex.URIUtil do
   def remote_ref?(_), do: false
 
   @doc false
+  @spec resource_base(String.t() | nil) :: String.t()
+  def resource_base(uri), do: base(uri) || ""
+
+  @doc false
+  @spec same_base?(String.t() | nil, String.t() | nil) :: boolean()
+  def same_base?(base, base), do: true
+  def same_base?(left, right), do: resource_base(left) == resource_base(right)
+
+  @doc false
   def external_ref?(ref) when is_binary(ref), do: base(ref) != ""
 
   def external_ref?(_), do: false

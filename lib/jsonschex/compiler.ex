@@ -122,7 +122,14 @@ defmodule JSONSchex.Compiler do
       scope_cache = if map_size(global_scopes) == 0, do: %{}, else: Cache.build(root_compiled)
       local_defs = root_compiled.defs
       local_refs = if pointer_root === raw_schema, do: root_compiled.local_refs, else: %{}
-      root_compiled = %{root_compiled | raw: pointer_root, local_refs: local_refs}
+      root_owner_id = root_compiled.owner_id || new_owner_id()
+
+      root_compiled = %{
+        root_compiled
+        | raw: pointer_root,
+          owner_id: root_owner_id,
+          local_refs: local_refs
+      }
 
       full_defs =
         Enum.reduce_while(global_scopes, root_compiled.defs, fn {id, sub_raw}, acc_defs ->
@@ -142,7 +149,23 @@ defmodule JSONSchex.Compiler do
                       compile_scope(sub_raw, id, sub_vocabs, root_vocabs, ctx, scope_cache)
                       |> case do
                         {:ok, compiled_sub} ->
-                          compiled_sub = %{compiled_sub | raw: sub_raw}
+                          sub_owner_id =
+                            cond do
+                              compiled_sub.owner_id != nil and sub_raw === compiled_sub.raw ->
+                                compiled_sub.owner_id
+
+                              sub_raw === root_compiled.raw and
+                                  URIUtil.same_base?(id, root_compiled.source_id) ->
+                                root_owner_id
+
+                              URIUtil.fragment(id) == nil ->
+                                new_owner_id()
+
+                              true ->
+                                nil
+                            end
+
+                          compiled_sub = %{compiled_sub | raw: sub_raw, owner_id: sub_owner_id}
                           {:cont, Map.put(acc_defs, id, compiled_sub)}
 
                         {:error, error} ->
@@ -169,10 +192,12 @@ defmodule JSONSchex.Compiler do
 
         defs ->
           # Eager pointers were resolved against the containing document, which
-          # need not be the selected fragment's owning resource.
+          # need not be the selected fragment's owning resource. Prefer the
+          # root's canonically compiled `$defs` entries (which carry the root's
+          # effective `$id` base) over `init_base`-compiled duplicates.
           local_refs =
             if pointer_root === context_document,
-              do: Map.merge(root_compiled.local_refs, resolved_runtime_defs),
+              do: Map.merge(resolved_runtime_defs, root_compiled.local_refs),
               else: root_compiled.local_refs
 
           root_compiled = %{root_compiled | defs: defs, local_refs: local_refs, loader: loader}
@@ -187,27 +212,49 @@ defmodule JSONSchex.Compiler do
   defp bind_reference_roots(defs, resources, root_schema) do
     Map.new(defs, fn {id, schema} ->
       case Map.get(resources, id) do
-        %{raw: raw} = resource when raw !== schema.raw ->
-          refs = resource_local_refs(resource, root_schema, defs)
-          {id, %{schema | raw: raw, local_refs: refs}}
+        %{raw: raw} = resource ->
+          {refs, owner_id} = resource_owner_metadata(resource, schema, root_schema, defs)
+
+          cond do
+            raw !== schema.raw ->
+              {id, %{schema | raw: raw, local_refs: refs, owner_id: owner_id}}
+
+            schema.owner_id != owner_id and owner_id != nil ->
+              {id, %{schema | owner_id: owner_id}}
+
+            true ->
+              {id, schema}
+          end
 
         _ ->
-          {id, schema}
+          if schema.owner_id == nil and schema.raw === root_schema.raw and
+               URIUtil.same_base?(schema.source_id, root_schema.source_id) do
+            {id, %{schema | owner_id: root_schema.owner_id}}
+          else
+            {id, schema}
+          end
       end
     end)
   end
 
-  defp resource_local_refs(%{raw: raw, source_id: source_id}, root_schema, defs) do
-    base = URIUtil.base(source_id || "")
+  defp resource_owner_metadata(%{raw: raw, source_id: source_id}, schema, root_schema, defs) do
+    base = URIUtil.resource_base(source_id)
 
-    if raw === root_schema.raw and base == URIUtil.base(root_schema.source_id || "") do
-      root_schema.local_refs
+    if raw === root_schema.raw and base == URIUtil.resource_base(root_schema.source_id) do
+      {root_schema.local_refs, root_schema.owner_id}
     else
       case Map.get(defs, base) do
-        %{raw: ^raw, local_refs: refs} -> refs
-        _ -> %{}
+        %{raw: ^raw, local_refs: refs, owner_id: owner_id} -> {refs, owner_id}
+        _ -> {%{}, schema.owner_id}
       end
     end
+  end
+
+  # O(1) Macro.escape-safe resource owner token. Uses microsecond wall time
+  # (immediate 60-bit fixnum) paired with a VM-unique integer so compile-time
+  # embedded schemas and runtime-loaded schemas with the same $id never collide.
+  defp new_owner_id do
+    {System.system_time(:microsecond), :erlang.unique_integer([:positive])}
   end
 
   defp select_draft(schema, opts) do
@@ -281,7 +328,7 @@ defmodule JSONSchex.Compiler do
     # IDs without a base stay within the enclosing resource, even when URI
     # resolution falls back to the child ID for a relative parent base.
     resource =
-      if id_base == "" or URIUtil.base(new_base) == URIUtil.base(base || ""),
+      if id_base == "" or URIUtil.same_base?(new_base, base),
         do: resource,
         else: schema
 
@@ -457,8 +504,15 @@ defmodule JSONSchex.Compiler do
         schema
       end
 
-    base = resolve_uri(parent_base, Map.get(effective_schema, "$id"))
+    declared_id = Map.get(effective_schema, "$id")
+    base = resolve_uri(parent_base, declared_id)
     dynamic_anchor = Map.get(effective_schema, "$dynamicAnchor")
+    owner_id =
+      if is_binary(declared_id) and URIUtil.base(declared_id) != "" do
+        new_owner_id()
+      else
+        nil
+      end
 
     with {:ok, compiled_defs, local_refs} <- compile_local_defs(effective_schema, base, vocabs, ctx),
          {:ok, standard_rules, needs_evaluated_annotations} <-
@@ -477,12 +531,15 @@ defmodule JSONSchex.Compiler do
          local_refs: local_refs,
          source_id: base,
          raw: schema,
+         owner_id: owner_id,
          dynamic_anchor: if(ctx.draft == "draft2020_12" and is_binary(dynamic_anchor), do: dynamic_anchor),
          loader: ctx.loader,
          format_assertion: ctx.format_assertion,
          content_assertion: ctx.content_assertion,
          draft: ctx.draft,
-         needs_evaluated_annotations: needs_evaluated_annotations
+         needs_evaluated_annotations: needs_evaluated_annotations,
+         # Runtime dispatch flag: true only when entering this node alters the active URI scope.
+         needs_scope_update: base != parent_base
        }}
     end
   end
@@ -773,7 +830,19 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp compile_keyword({"$dynamicRef", ref}, _, _base, _vocabs, _loader) do
+  defp compile_keyword({"$dynamicRef", ref}, _, base, _vocabs, _ctx) when is_binary(ref) do
+    {:ok,
+     %Rule{
+       name: :dynamicRef,
+       params: %{
+         ref: ref,
+         anchor: URIUtil.fragment(ref),
+         resolved_uri: URIUtil.resolve(base, ref)
+       }
+     }}
+  end
+
+  defp compile_keyword({"$dynamicRef", ref}, _, _base, _vocabs, _ctx) do
     {:ok,
      %Rule{
        name: :dynamicRef,

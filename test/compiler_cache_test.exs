@@ -371,7 +371,11 @@ defmodule JSONSchex.Test.CompilerReuse do
       registered = Map.fetch!(compiled.defs, "https://example.test/nodes/node.json" <> suffix)
       assert registered.raw === node
       assert registered.source_id == "https://example.test/nodes/node.json"
-      assert rule(property(registered, "next"), :dynamicRef).params == "#node"
+      assert rule(property(registered, "next"), :dynamicRef).params == %{
+               ref: "#node",
+               anchor: "node",
+               resolved_uri: "https://example.test/nodes/node.json#node"
+             }
     end
     assert compiled.defs[@root].raw === raw
     assert Map.keys(compiled.defs[@root].defs) == ["#/$defs/Node"]
