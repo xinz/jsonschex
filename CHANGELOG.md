@@ -4,6 +4,11 @@
 
 ### Bug Fixes and Improvements
 
+Add array evaluated-item sentinels and branch saturation fast paths for Draft 2020-12 `unevaluated*` validation across `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#27](https://github.com/xinz/jsonschex/pull/27))
+
+  * Represent fully- and suffix-covered array annotations in `JSONSchex.valid?/2` with list-only `:all_items` and `{:items_from, start, map}` sentinels (keeping object accumulators as plain maps), eliminating per-element integer-key map writes and redundant second-pass `unevaluatedItems` scans across `items`, `prefixItems`, `contains`, and nested `unevaluatedItems`, short-circuiting always-true `items`/`contains` with bounded `minContains`/`maxContains` counting, and switching saturated arrays to boolean mode in rule loops, `allOf`, and `anyOf`.
+  * Short-circuit `if`/`then` in `JSONSchex.valid?/2` to boolean validation once `if` saturates the current object or array while preserving isolated `unevaluated*` scoping inside `then`, and skip caller evaluated-key tracking on remaining `oneOf` branches after the first match in `JSONSchex.Validator.Keywords` (`JSONSchex.validate/2`) while preserving nested `unevaluated*` constraints and `:indeterminate_pattern` aborts.
+
 Hoist shallow guards and direct local matchers ahead of `$ref` and combinators at compile time, and skip redundant `MapSet` evaluated-key merges in `JSONSchex.validate/2`. ([#26](https://github.com/xinz/jsonschex/pull/26))
 
   * Order compiled rules per map schema node in `JSONSchex.Compiler` into four stable priority tiers — shallow non-recursive guards (`type`, `required`, `const`, `enum`, bounds, `dependentRequired`), direct local matchers (`properties`, `patternProperties`, `additionalProperties`, `items`, `pattern`, `format`, etc.), `$ref` followed by `$dynamicRef` and same-location combinators (`allOf`, `anyOf`, `oneOf`, `not`, `if`, `dependentSchemas`, `dependencies`), and finalizers (`unevaluatedProperties`, `unevaluatedItems`) — allowing invalid inputs to fail fast before `$ref` resolution and allowing `properties` to saturate evaluated-key tracking before entering extension `$ref`s and combinators in `JSONSchex.valid?/2`, while preserving relative order within each bucket and `:indeterminate_pattern` aborts.

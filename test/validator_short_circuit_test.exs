@@ -812,6 +812,368 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       assert {:error, [%{rule: :indeterminate_pattern}]} =
                JSONSchex.validate(schema, %{"a" => "bad", long_input => 1})
     end
+
+    test "array :all_items and {:items_from, start, map} sentinels preserve parity across items, prefixItems, contains, and combinators" do
+      {:ok, uniform} =
+        JSONSchex.compile(%{
+          "items" => %{"type" => "integer"},
+          "unevaluatedItems" => false
+        })
+
+      large = Enum.to_list(1..500)
+      assert_parity(uniform, [], true)
+      assert_parity(uniform, large, true)
+      assert_parity(uniform, large ++ ["bad"], false)
+
+      {:ok, items_true} =
+        JSONSchex.compile(%{
+          "items" => true,
+          "allOf" => [%{"minItems" => 2}],
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(items_true, [1, "a", true], true)
+      assert_parity(items_true, [1], false)
+
+      # prefixItems + items + unevaluatedItems in BOTH rule orders, plus arrays
+      # shorter than prefixItems.
+      {:ok, tuple_rest} =
+        JSONSchex.compile(%{
+          "prefixItems" => [%{"type" => "string"}, %{"type" => "boolean"}],
+          "items" => %{"type" => "integer"},
+          "unevaluatedItems" => false
+        })
+
+      # Keep unevaluatedItems last while swapping items ahead of prefixItems.
+      {finalizers, non_finalizers} =
+        Enum.split_with(tuple_rest.rules, &(&1.name == :unevaluatedItems))
+
+      items_first_tuple = %{tuple_rest | rules: Enum.reverse(non_finalizers) ++ finalizers}
+
+      for candidate <- [tuple_rest, items_first_tuple] do
+        assert_parity(candidate, [], true)
+        assert_parity(candidate, ["ok"], true)
+        assert_parity(candidate, ["ok", true], true)
+        assert_parity(candidate, ["ok", true, 1, 2, 3], true)
+        assert_parity(candidate, ["ok", true, 1, "bad"], false)
+        assert_parity(candidate, ["ok", 123, 1], false)
+      end
+
+      # Sparse gap: prefixItems evaluates index 0 and contains evaluates index 2,
+      # leaving index 1 unevaluated for unevaluatedItems: false.
+      {:ok, sparse_gap} =
+        JSONSchex.compile(%{
+          "prefixItems" => [%{"type" => "string"}],
+          "contains" => %{"const" => "hit"},
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(sparse_gap, ["head", "hit"], true)
+      assert_parity(sparse_gap, ["head", "uncovered", "hit"], false)
+
+      # Synthetic sparse gap with {:items_from, 2, %{0 => true, 3 => true}} (map_size >= 2
+      # but index 1 is missing) must NOT falsely collapse to :all_items.
+      items_rule = Enum.find(tuple_rest.rules, &(&1.name == :items))
+
+      {:ok, gap_base} =
+        JSONSchex.compile(%{
+          "prefixItems" => [%{"type" => "string"}],
+          "contains" => %{"const" => 99},
+          "unevaluatedItems" => false
+        })
+
+      {gap_finalizers, gap_rest} =
+        Enum.split_with(gap_base.rules, &(&1.name == :unevaluatedItems))
+
+      gap_with_from = %{gap_base | rules: gap_rest ++ [items_rule] ++ gap_finalizers}
+      assert_parity(gap_with_from, ["head", "uncovered", 1, 99], false)
+      assert_parity(gap_with_from, ["head", 99, 1, 2], true)
+
+      # Nested unevaluatedItems subschema evaluates all remaining indices for outer.
+      {:ok, nested_uneval} =
+        JSONSchex.compile(%{
+          "allOf" => [
+            %{
+              "prefixItems" => [%{"type" => "string"}],
+              "unevaluatedItems" => %{"type" => "integer"}
+            }
+          ],
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(nested_uneval, ["head", 1, 2, 3], true)
+      assert_parity(nested_uneval, ["head", 1, "bad"], false)
+
+      # anyOf list saturation short-circuit when an earlier branch evaluates all items.
+      {:ok, any_of_list} =
+        JSONSchex.compile(%{
+          "anyOf" => [
+            %{"items" => %{"type" => "integer"}},
+            %{"prefixItems" => [%{"type" => "string"}]}
+          ],
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(any_of_list, [1, 2, 3], true)
+      assert_parity(any_of_list, ["only"], true)
+      assert_parity(any_of_list, ["only", "extra"], false)
+    end
+
+    test "if->then saturation fast path preserves isolated then unevaluated* constraints" do
+      # Map case: `if` saturates all keys of `data` (`type`, `scheme`), while
+      # `then` has its own isolated `unevaluatedProperties: false` that only
+      # declares `type` — so `then` MUST reject `scheme` in isolation!
+      {:ok, map_if_then} =
+        JSONSchex.compile(%{
+          "if" => %{
+            "properties" => %{"type" => %{"const" => "http"}, "scheme" => %{"type" => "string"}},
+            "required" => ["type", "scheme"]
+          },
+          "then" => %{
+            "properties" => %{"type" => true},
+            "unevaluatedProperties" => false
+          },
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(map_if_then, %{"type" => "http", "scheme" => "bearer"}, false)
+
+      # Map case where `if` saturates `acc` and `then` adds pure assertions.
+      {:ok, map_if_then_pass} =
+        JSONSchex.compile(%{
+          "if" => %{
+            "properties" => %{"type" => %{"const" => "http"}, "scheme" => %{"type" => "string"}},
+            "required" => ["type", "scheme"]
+          },
+          "then" => %{
+            "properties" => %{"scheme" => %{"pattern" => "^[Bb]earer$"}}
+          },
+          "unevaluatedProperties" => false
+        })
+
+      assert_parity(map_if_then_pass, %{"type" => "http", "scheme" => "Bearer"}, true)
+      assert_parity(map_if_then_pass, %{"type" => "http", "scheme" => "Basic"}, false)
+      assert_parity(map_if_then_pass, %{"type" => "http", "scheme" => "Bearer", "extra" => 1}, false)
+
+      # List case: `if` saturates array to `:all_items`, `then` enforces minItems.
+      {:ok, list_if_then} =
+        JSONSchex.compile(%{
+          "if" => %{"items" => %{"type" => "integer"}},
+          "then" => %{"minItems" => 2},
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(list_if_then, [1, 2, 3], true)
+      assert_parity(list_if_then, [1], false)
+
+      # List case with isolated `unevaluatedItems: false` inside `then`: even
+      # though `if` saturates the outer array to `:all_items`, `then` only
+      # evaluates index 0 and must reject index 1 in isolation.
+      {:ok, list_if_then_isolated} =
+        JSONSchex.compile(%{
+          "if" => %{"items" => %{"type" => "integer"}},
+          "then" => %{
+            "prefixItems" => [%{"type" => "integer"}],
+            "unevaluatedItems" => false
+          },
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(list_if_then_isolated, [1], true)
+      assert_parity(list_if_then_isolated, [1, 2], false)
+    end
+
+    test "prefixItems and contains saturate to :all_items and short-circuit later anyOf $ref branches" do
+      parent = self()
+
+      loader = fn uri ->
+        send(parent, {:loaded, uri})
+        {:ok, %{"items" => true}}
+      end
+
+      {:ok, prefix_any_of} =
+        JSONSchex.compile(
+          %{
+            "anyOf" => [
+              %{"prefixItems" => [true, true]},
+              %{"$ref" => "https://example.test/prefix-branch2.json"}
+            ],
+            "unevaluatedItems" => false
+          },
+          loader: loader
+        )
+
+      # Empty, shorter, and exact-length arrays are fully covered by prefixItems
+      # and must short-circuit anyOf without loading the second branch's $ref.
+      for covered <- [[], [1], [1, 2]] do
+        assert JSONSchex.valid?(prefix_any_of, covered)
+        refute_received {:loaded, _}
+      end
+
+      # Longer arrays still have unevaluated tail items, so branch 2 must run.
+      assert JSONSchex.valid?(prefix_any_of, [1, 2, 3])
+      assert_received {:loaded, "https://example.test/prefix-branch2.json"}
+      drain_loaded_messages()
+
+      {:ok, contains_true_any_of} =
+        JSONSchex.compile(
+          %{
+            "anyOf" => [
+              %{"contains" => true},
+              %{"$ref" => "https://example.test/contains-true-branch2.json"}
+            ],
+            "unevaluatedItems" => false
+          },
+          loader: loader
+        )
+
+      assert JSONSchex.valid?(contains_true_any_of, [1, "a", true])
+      refute_received {:loaded, _}
+
+      {:ok, contains_int_any_of} =
+        JSONSchex.compile(
+          %{
+            "anyOf" => [
+              %{"contains" => %{"type" => "integer"}},
+              %{"$ref" => "https://example.test/contains-int-branch2.json"}
+            ],
+            "unevaluatedItems" => false
+          },
+          loader: loader
+        )
+
+      # All items match `contains`, saturating to `:all_items` and skipping branch 2.
+      assert JSONSchex.valid?(contains_int_any_of, [1, 2, 3])
+      refute_received {:loaded, _}
+
+      # Partial match leaves index 1 unevaluated, so branch 2 must load to cover it.
+      assert JSONSchex.valid?(contains_int_any_of, [1, "x", 3])
+      assert_received {:loaded, "https://example.test/contains-int-branch2.json"}
+      drain_loaded_messages()
+
+      {:ok, combined_any_of} =
+        JSONSchex.compile(
+          %{
+            "anyOf" => [
+              %{"prefixItems" => [true], "contains" => %{"type" => "integer"}},
+              %{"$ref" => "https://example.test/combined-branch2.json"}
+            ],
+            "unevaluatedItems" => false
+          },
+          loader: loader
+        )
+
+      # prefixItems covers index 0 and contains covers indices 1..2; together
+      # map_size(acc) == length(data), saturating to :all_items without branch 2.
+      assert JSONSchex.valid?(combined_any_of, ["x", 2, 3])
+      refute_received {:loaded, _}
+
+      # Index 1 remains unevaluated, so branch 2 must still load.
+      assert JSONSchex.valid?(combined_any_of, ["x", "y", 3])
+      assert_received {:loaded, "https://example.test/combined-branch2.json"}
+      drain_loaded_messages()
+    end
+
+    test "contains full-match, partial-match, and minContains/maxContains bounds preserve parity" do
+      {:ok, contains_true} =
+        JSONSchex.compile(%{
+          "contains" => true,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_true, [], false)
+      assert_parity(contains_true, Enum.to_list(1..500), true)
+
+      {:ok, contains_true_bounds} =
+        JSONSchex.compile(%{
+          "contains" => true,
+          "minContains" => 2,
+          "maxContains" => 3,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_true_bounds, [1], false)
+      assert_parity(contains_true_bounds, [1, 2], true)
+      assert_parity(contains_true_bounds, [1, 2, 3], true)
+      assert_parity(contains_true_bounds, [1, 2, 3, 4], false)
+
+      {:ok, contains_true_zero} =
+        JSONSchex.compile(%{
+          "contains" => true,
+          "minContains" => 0,
+          "maxContains" => 0,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_true_zero, [], true)
+      assert_parity(contains_true_zero, [1], false)
+
+      {:ok, contains_true_min2_only} =
+        JSONSchex.compile(%{"contains" => true, "minContains" => 2})
+
+      assert_parity(contains_true_min2_only, [1], false)
+      assert_parity(contains_true_min2_only, [1, 2], true)
+      assert_parity(contains_true_min2_only, Enum.to_list(1..500), true)
+
+      {:ok, contains_true_impossible} =
+        JSONSchex.compile(%{
+          "contains" => true,
+          "minContains" => 3,
+          "maxContains" => 2,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_true_impossible, [], false)
+      assert_parity(contains_true_impossible, [1, 2, 3], false)
+
+      {:ok, contains_true_float_bounds} =
+        JSONSchex.compile(%{
+          "contains" => true,
+          "minContains" => 2.0,
+          "maxContains" => 3.0,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_true_float_bounds, [1], false)
+      assert_parity(contains_true_float_bounds, [1, 2], true)
+      assert_parity(contains_true_float_bounds, [1, 2, 3, 4], false)
+
+      {:ok, contains_int_min0} =
+        JSONSchex.compile(%{
+          "contains" => %{"type" => "integer"},
+          "minContains" => 0,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_int_min0, [], true)
+      assert_parity(contains_int_min0, [1, 2, 3], true)
+      assert_parity(contains_int_min0, ["a", "b"], false)
+      assert_parity(contains_int_min0, [1, 2, "x", 4], false)
+
+      {:ok, contains_int_bounded} =
+        JSONSchex.compile(%{
+          "contains" => %{"type" => "integer"},
+          "minContains" => 2,
+          "maxContains" => 3,
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(contains_int_bounded, [1, 2], true)
+      assert_parity(contains_int_bounded, [1, 2, 3], true)
+      assert_parity(contains_int_bounded, [1, 2, 3, 4], false)
+      assert_parity(contains_int_bounded, [1, "x", 2, 3], false)
+
+      # Prefix matches followed by non-match, where prefixItems covers the non-match.
+      {:ok, prefix_plus_contains} =
+        JSONSchex.compile(%{
+          "prefixItems" => [%{"type" => "integer"}, %{"type" => "integer"}, %{"type" => "string"}],
+          "contains" => %{"type" => "integer"},
+          "unevaluatedItems" => false
+        })
+
+      assert_parity(prefix_plus_contains, [1, 2, "mid", 4, 5], true)
+      assert_parity(prefix_plus_contains, [1, 2, "mid", "bad", 5], false)
+    end
   end
 
   defp drain_loaded_messages do
