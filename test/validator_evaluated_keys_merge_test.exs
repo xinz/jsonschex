@@ -338,6 +338,39 @@ defmodule JSONSchex.Test.ValidatorEvaluatedKeysMergeTest do
     assert Enum.any?(dependent_errors, &(&1.rule == :unevaluatedProperties and &1.path == ["a"]))
   end
 
+  test "oneOf post-first-match branches skip caller annotation tracking while preserving nested unevaluatedProperties" do
+    assert {:ok, schema} =
+             JSONSchex.compile(%{
+               "oneOf" => [
+                 %{"properties" => %{"a" => %{"type" => "integer"}, "b" => %{"type" => "string"}}},
+                 %{
+                   "properties" => %{"a" => %{"type" => "integer"}},
+                   "unevaluatedProperties" => false
+                 }
+               ],
+               "unevaluatedProperties" => false
+             })
+
+    # Branch 1 matches (evaluates "a" and "b"); Branch 2's nested
+    # unevaluatedProperties: false rejects "b" even when caller passes nil,
+    # so oneOf succeeds with Branch 1's keys.
+    assert :ok == JSONSchex.validate(schema, %{"a" => 1, "b" => "ok"})
+    assert JSONSchex.valid?(schema, %{"a" => 1, "b" => "ok"})
+
+    # Both branches match on %{"a" => 1}, so oneOf must fail and drop annotations.
+    assert {:error, errors} = JSONSchex.validate(schema, %{"a" => 1})
+    assert Enum.any?(errors, &(&1.rule == :oneOf))
+    assert Enum.any?(errors, &(&1.rule == :unevaluatedProperties and &1.path == ["a"]))
+    refute JSONSchex.valid?(schema, %{"a" => 1})
+
+    # Branch 1 matches on %{"a" => 1, "b" => "ok", "c" => 3}, Branch 2 fails on
+    # "b"/"c", and outer unevaluatedProperties: false rejects "c".
+    assert {:error, [%{rule: :unevaluatedProperties, path: ["c"]}]} =
+             JSONSchex.validate(schema, %{"a" => 1, "b" => "ok", "c" => 3})
+
+    refute JSONSchex.valid?(schema, %{"a" => 1, "b" => "ok", "c" => 3})
+  end
+
   defp validate_entry(schema, data, initial_evaluated_keys \\ MapSet.new())
 
   defp validate_entry(%Schema{} = schema, data, initial_evaluated_keys) do

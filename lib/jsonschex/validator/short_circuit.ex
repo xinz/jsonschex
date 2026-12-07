@@ -315,6 +315,16 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp check_rule(
          :contains,
+         %{schema: %Schema{rules: []}, min: min, max: max},
+         data,
+         _ctx
+       )
+       when is_list(data) do
+    true_contains_valid?(data, min, max)
+  end
+
+  defp check_rule(
+         :contains,
          %{schema: compiled_sub, min: min, max: max},
          data,
          ctx
@@ -597,13 +607,31 @@ defmodule JSONSchex.Validator.ShortCircuit do
       else: false
   end
 
-  defp check_items_list([], _sub_schema, _ctx), do: true
+  defp check_items_list(_items, %Schema{rules: []}, _ctx), do: true
+  defp check_items_list(items, sub_schema, ctx), do: do_check_items_list(items, sub_schema, ctx)
 
-  defp check_items_list([item | rest], sub_schema, ctx) do
+  defp do_check_items_list([], _sub_schema, _ctx), do: true
+
+  defp do_check_items_list([item | rest], sub_schema, ctx) do
     if valid_entry?(sub_schema, item, ctx),
-      do: check_items_list(rest, sub_schema, ctx),
+      do: do_check_items_list(rest, sub_schema, ctx),
       else: false
   end
+
+  defp true_contains_valid?(_data, 0, nil), do: true
+  defp true_contains_valid?([_ | _], 1, nil), do: true
+  defp true_contains_valid?([], 1, nil), do: false
+  defp true_contains_valid?(_data, min, max) when max != nil and min > max, do: false
+  defp true_contains_valid?(data, min, nil), do: list_length_at_least?(data, min, 0)
+  defp true_contains_valid?(data, min, max), do: list_length_between?(data, min, max, 0)
+
+  defp list_length_at_least?(_data, min, count) when count >= min, do: true
+  defp list_length_at_least?([], _min, _count), do: false
+  defp list_length_at_least?([_ | rest], min, count), do: list_length_at_least?(rest, min, count + 1)
+
+  defp list_length_between?(_data, _min, max, count) when count > max, do: false
+  defp list_length_between?([], min, _max, count), do: count >= min
+  defp list_length_between?([_ | rest], min, max, count), do: list_length_between?(rest, min, max, count + 1)
 
   defp check_contains(_data, _sub, _min, max, count, _ctx) when max != nil and count > max,
     do: false
@@ -643,6 +671,11 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   # ===========================================================================
   # Evaluated-Keys Short-Circuit Path (Draft 2020-12 `unevaluated*`)
+  #
+  # `acc` representation:
+  # - Objects (`is_map(data)`): always a plain `%{key => true}` map.
+  # - Arrays (`is_list(data)`): `%{idx => true}`, `{:items_from, start, map}`,
+  #   or `:all_items` when every item of the array is evaluated.
   # ===========================================================================
 
   defp eval_entry(%Schema{rules: [], needs_scope_update: false}, _data, _ctx), do: {:ok, %{}}
@@ -674,12 +707,17 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp run_eval_rules([], _data, _ctx, acc), do: {:ok, acc}
 
-  # Once every key of an object instance is already evaluated, no remaining
-  # rule can add a new property annotation and `unevaluatedProperties` cannot
-  # fail, so remaining assertions run in zero-allocation boolean mode.
+  # Once every key of an object or every index of an array is already evaluated,
+  # no remaining rule can add a new annotation and the corresponding
+  # `unevaluated*` finalizer cannot fail, so remaining assertions run in
+  # zero-allocation boolean mode.
   defp run_eval_rules(rules, data, ctx, acc)
        when is_map(data) and map_size(acc) == map_size(data) do
     if run_saturated_map_rules(rules, data, ctx), do: {:ok, acc}, else: :error
+  end
+
+  defp run_eval_rules(rules, data, ctx, :all_items) when is_list(data) do
+    if run_saturated_list_rules(rules, data, ctx), do: {:ok, :all_items}, else: :error
   end
 
   defp run_eval_rules([%Rule{name: name, params: params} | rest], data, ctx, acc) do
@@ -698,6 +736,20 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp run_saturated_map_rules([%Rule{name: name, params: params} | rest], data, ctx) do
     if check_rule(name, params, data, ctx) do
       run_saturated_map_rules(rest, data, ctx)
+    else
+      false
+    end
+  end
+
+  defp run_saturated_list_rules([], _data, _ctx), do: true
+
+  defp run_saturated_list_rules([%Rule{name: :unevaluatedItems} | rest], data, ctx) do
+    run_saturated_list_rules(rest, data, ctx)
+  end
+
+  defp run_saturated_list_rules([%Rule{name: name, params: params} | rest], data, ctx) do
+    if check_rule(name, params, data, ctx) do
+      run_saturated_list_rules(rest, data, ctx)
     else
       false
     end
@@ -826,29 +878,36 @@ defmodule JSONSchex.Validator.ShortCircuit do
     eval_tuple_items(schemas, data, additional, 0, ctx, acc)
   end
 
-  defp eval_rule(
-         :items,
-         %{start_index: start_index, schema: %Schema{rules: []}},
-         data,
-         _ctx,
-         acc
-       )
+  defp eval_rule(:items, %{start_index: 0, schema: compiled_sub}, data, ctx, _acc)
        when is_list(data) do
-    items = if start_index == 0, do: data, else: Enum.drop(data, start_index)
-    {:ok, mark_item_indices(items, start_index, acc)}
+    if check_items_list(data, compiled_sub, ctx), do: {:ok, :all_items}, else: :error
   end
 
   defp eval_rule(:items, %{start_index: start_index, schema: compiled_sub}, data, ctx, acc)
        when is_list(data) do
-    items = if start_index == 0, do: data, else: Enum.drop(data, start_index)
-    eval_items_list(items, compiled_sub, start_index, ctx, acc)
+    if check_items_list(Enum.drop(data, start_index), compiled_sub, ctx) do
+      {:ok, mark_eval_from(acc, start_index)}
+    else
+      :error
+    end
   end
 
   defp eval_rule(:items, _params, _data, _ctx, acc), do: {:ok, acc}
 
+  defp eval_rule(
+         :contains,
+         %{schema: %Schema{rules: []}, min: min, max: max},
+         data,
+         _ctx,
+         _acc
+       )
+       when is_list(data) do
+    if true_contains_valid?(data, min, max), do: {:ok, :all_items}, else: :error
+  end
+
   defp eval_rule(:contains, %{schema: compiled_sub, min: min, max: max}, data, ctx, acc)
        when is_list(data) do
-    eval_contains(data, compiled_sub, min, max, 0, 0, ctx, acc)
+    eval_contains_matched(data, compiled_sub, min, max, 0, ctx, acc)
   end
 
   defp eval_rule(:contains, _params, _data, _ctx, acc), do: {:ok, acc}
@@ -882,13 +941,18 @@ defmodule JSONSchex.Validator.ShortCircuit do
       {:ok, if_eval} ->
         next_acc = merge_eval(acc, if_eval)
 
-        if compiled_then != nil do
-          case eval_entry(compiled_then, data, ctx) do
-            {:ok, then_eval} -> {:ok, merge_eval(next_acc, then_eval)}
-            :error -> :error
-          end
-        else
-          {:ok, next_acc}
+        cond do
+          compiled_then == nil ->
+            {:ok, next_acc}
+
+          saturated?(data, next_acc) ->
+            if valid_entry?(compiled_then, data, ctx), do: {:ok, next_acc}, else: :error
+
+          true ->
+            case eval_entry(compiled_then, data, ctx) do
+              {:ok, then_eval} -> {:ok, merge_eval(next_acc, then_eval)}
+              :error -> :error
+            end
         end
 
       :error ->
@@ -978,6 +1042,21 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp eval_rule(:unevaluatedProperties, _params, _data, _ctx, acc), do: {:ok, acc}
 
+  defp eval_rule(:unevaluatedItems, _params, data, _ctx, :all_items) when is_list(data) do
+    {:ok, :all_items}
+  end
+
+  defp eval_rule(
+         :unevaluatedItems,
+         %{schema: sub_schema, false_schema?: false_schema?},
+         data,
+         ctx,
+         {:items_from, start, map}
+       )
+       when is_list(data) do
+    eval_unevaluated_items_until(data, sub_schema, false_schema?, 0, start, ctx, map)
+  end
+
   defp eval_rule(
          :unevaluatedItems,
          %{schema: sub_schema, false_schema?: false_schema?},
@@ -1010,9 +1089,59 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
-  defp merge_eval(acc, empty) when map_size(empty) == 0, do: acc
-  defp merge_eval(empty, new) when map_size(empty) == 0, do: new
-  defp merge_eval(acc, new), do: :maps.merge(acc, new)
+  defp saturated?(data, acc) when is_map(data) and map_size(acc) == map_size(data), do: true
+  defp saturated?(data, :all_items) when is_list(data), do: true
+  defp saturated?(_data, _acc), do: false
+
+  defp merge_eval(acc, empty) when is_map(empty) and map_size(empty) == 0, do: acc
+  defp merge_eval(empty, new) when is_map(empty) and map_size(empty) == 0, do: new
+  defp merge_eval(acc, new) when is_map(acc) and is_map(new), do: :maps.merge(acc, new)
+  defp merge_eval(:all_items, _other), do: :all_items
+  defp merge_eval(_other, :all_items), do: :all_items
+
+  defp merge_eval({:items_from, s1, m1}, {:items_from, s2, m2}),
+    do: mark_eval_from(merge_eval(m1, m2), min(s1, s2))
+
+  defp merge_eval({:items_from, s, m1}, m2), do: mark_eval_from(merge_eval(m1, m2), s)
+  defp merge_eval(m1, {:items_from, s, m2}), do: mark_eval_from(merge_eval(m1, m2), s)
+
+  defp mark_eval_index(acc, idx) when is_map(acc), do: :maps.put(idx, true, acc)
+  defp mark_eval_index(:all_items, _idx), do: :all_items
+  defp mark_eval_index({:items_from, start, _map} = acc, idx) when idx >= start, do: acc
+
+  defp mark_eval_index({:items_from, start, map}, idx),
+    do: {:items_from, start, :maps.put(idx, true, map)}
+
+  defp mark_eval_prefix(acc, idx) when idx < 0, do: acc
+  defp mark_eval_prefix(acc, idx) when is_map(acc), do: put_index_prefix(acc, idx)
+  defp mark_eval_prefix(:all_items, _idx), do: :all_items
+
+  defp mark_eval_prefix({:items_from, start, _map}, idx) when idx >= start - 1, do: :all_items
+
+  defp mark_eval_prefix({:items_from, start, map}, idx),
+    do: {:items_from, start, put_index_prefix(map, idx)}
+
+  defp put_index_prefix(map, idx) when idx < 0, do: map
+  defp put_index_prefix(map, idx), do: put_index_prefix(:maps.put(idx, true, map), idx - 1)
+
+  defp mark_eval_from(_acc, 0), do: :all_items
+  defp mark_eval_from(:all_items, _start), do: :all_items
+
+  defp mark_eval_from({:items_from, prev, map}, start) do
+    mark_eval_from(map, min(prev, start))
+  end
+
+  defp mark_eval_from(map, start) do
+    if map_size(map) >= start and prefix_covered?(map, start - 1) do
+      :all_items
+    else
+      {:items_from, start, map}
+    end
+  end
+
+  defp prefix_covered?(_map, idx) when idx < 0, do: true
+  defp prefix_covered?(map, idx) when is_map_key(map, idx), do: prefix_covered?(map, idx - 1)
+  defp prefix_covered?(_map, _idx), do: false
 
   defp mark_all_map_keys(:none, acc), do: acc
 
@@ -1022,12 +1151,6 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp mark_all_map_keys({key, _val, iter}, acc) do
     mark_all_map_keys(:maps.next(iter), :maps.put(key, true, acc))
-  end
-
-  defp mark_item_indices([], _idx, acc), do: acc
-
-  defp mark_item_indices([_ | rest], idx, acc) do
-    mark_item_indices(rest, idx + 1, :maps.put(idx, true, acc))
   end
 
   defp eval_properties([], _data, _ctx, acc), do: {:ok, acc}
@@ -1215,28 +1338,30 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
+  defp eval_prefix_items(_schemas, [], _idx, _ctx, _acc), do: {:ok, :all_items}
+
+  defp eval_prefix_items([], _data, _idx, _ctx, {:items_from, start, map}),
+    do: {:ok, mark_eval_from(map, start)}
+
   defp eval_prefix_items([], _data, _idx, _ctx, acc), do: {:ok, acc}
-  defp eval_prefix_items(_schemas, [], _idx, _ctx, acc), do: {:ok, acc}
 
   defp eval_prefix_items([schema | rest_schemas], [item | rest_data], idx, ctx, acc) do
     if valid_entry?(schema, item, ctx) do
-      eval_prefix_items(rest_schemas, rest_data, idx + 1, ctx, :maps.put(idx, true, acc))
+      eval_prefix_items(rest_schemas, rest_data, idx + 1, ctx, mark_eval_index(acc, idx))
     else
       :error
     end
   end
 
-  defp eval_tuple_items([], [], _additional, _idx, _ctx, acc), do: {:ok, acc}
-
-  defp eval_tuple_items([], rest_data, %Schema{rules: []}, idx, _ctx, acc) do
-    {:ok, mark_item_indices(rest_data, idx, acc)}
-  end
+  defp eval_tuple_items(_schemas, [], _additional, _idx, _ctx, _acc), do: {:ok, :all_items}
 
   defp eval_tuple_items([], rest_data, additional, idx, ctx, acc) do
-    eval_items_list(rest_data, additional, idx, ctx, acc)
+    if check_items_list(rest_data, additional, ctx) do
+      {:ok, mark_eval_from(acc, idx)}
+    else
+      :error
+    end
   end
-
-  defp eval_tuple_items(_schemas, [], _additional, _idx, _ctx, acc), do: {:ok, acc}
 
   defp eval_tuple_items([schema | rest_schemas], [item | rest_data], additional, idx, ctx, acc) do
     if valid_entry?(schema, item, ctx) do
@@ -1246,36 +1371,67 @@ defmodule JSONSchex.Validator.ShortCircuit do
         additional,
         idx + 1,
         ctx,
-        :maps.put(idx, true, acc)
+        mark_eval_index(acc, idx)
       )
     else
       :error
     end
   end
 
-  defp eval_items_list([], _sub_schema, _idx, _ctx, acc), do: {:ok, acc}
+  # Fast path while every visited element `0..(count - 1)` has matched `sub`:
+  # defers map writes until the first non-matching element; if all elements
+  # match, returns `:all_items` with zero map allocations.
+  defp eval_contains_matched(_data, _sub, _min, max, count, _ctx, _acc)
+       when max != nil and count > max,
+       do: :error
 
-  defp eval_items_list([item | rest], sub_schema, idx, ctx, acc) do
-    if valid_entry?(sub_schema, item, ctx) do
-      eval_items_list(rest, sub_schema, idx + 1, ctx, :maps.put(idx, true, acc))
+  defp eval_contains_matched([], _sub, min, max, count, _ctx, _acc) do
+    if count >= min and (max == nil or count <= max), do: {:ok, :all_items}, else: :error
+  end
+
+  defp eval_contains_matched([item | rest], sub, min, max, count, ctx, acc) do
+    if valid_entry?(sub, item, ctx) do
+      eval_contains_matched(rest, sub, min, max, count + 1, ctx, acc)
+    else
+      materialized = mark_eval_prefix(acc, count - 1)
+      eval_contains_partial(rest, sub, min, max, count + 1, count, ctx, materialized)
+    end
+  end
+
+  defp eval_contains_partial(_data, _sub, _min, max, _idx, count, _ctx, _acc)
+       when max != nil and count > max,
+       do: :error
+
+  defp eval_contains_partial([], _sub, min, max, idx, count, _ctx, {:items_from, start, map}) do
+    if count >= min and (max == nil or count <= max) do
+      {:ok, mark_eval_from(map, min(start, idx))}
     else
       :error
     end
   end
 
-  defp eval_contains(_data, _sub, _min, max, _idx, count, _ctx, _acc)
-       when max != nil and count > max,
-       do: :error
-
-  defp eval_contains([], _sub, min, max, _idx, count, _ctx, acc) do
-    if count >= min and (max == nil or count <= max), do: {:ok, acc}, else: :error
+  defp eval_contains_partial([], _sub, min, max, idx, count, _ctx, acc) do
+    if count >= min and (max == nil or count <= max) do
+      if is_map(acc) and map_size(acc) == idx, do: {:ok, :all_items}, else: {:ok, acc}
+    else
+      :error
+    end
   end
 
-  defp eval_contains([item | rest], sub, min, max, idx, count, ctx, acc) do
+  defp eval_contains_partial([item | rest], sub, min, max, idx, count, ctx, acc)
+       when is_map(acc) do
     if valid_entry?(sub, item, ctx) do
-      eval_contains(rest, sub, min, max, idx + 1, count + 1, ctx, :maps.put(idx, true, acc))
+      eval_contains_partial(rest, sub, min, max, idx + 1, count + 1, ctx, :maps.put(idx, true, acc))
     else
-      eval_contains(rest, sub, min, max, idx + 1, count, ctx, acc)
+      eval_contains_partial(rest, sub, min, max, idx + 1, count, ctx, acc)
+    end
+  end
+
+  defp eval_contains_partial([item | rest], sub, min, max, idx, count, ctx, acc) do
+    if valid_entry?(sub, item, ctx) do
+      eval_contains_partial(rest, sub, min, max, idx + 1, count + 1, ctx, mark_eval_index(acc, idx))
+    else
+      eval_contains_partial(rest, sub, min, max, idx + 1, count, ctx, acc)
     end
   end
 
@@ -1284,6 +1440,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp eval_all_of(schemas, data, ctx, acc)
        when is_map(data) and map_size(acc) == map_size(data) do
     if check_all_of(schemas, data, ctx), do: {:ok, acc}, else: :error
+  end
+
+  defp eval_all_of(schemas, data, ctx, :all_items) when is_list(data) do
+    if check_all_of(schemas, data, ctx), do: {:ok, :all_items}, else: :error
   end
 
   defp eval_all_of([schema | rest], data, ctx, acc) do
@@ -1299,6 +1459,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp eval_any_of(_schemas, data, _ctx, true, acc)
        when is_map(data) and map_size(acc) == map_size(data) do
     {:ok, acc}
+  end
+
+  defp eval_any_of(_schemas, data, _ctx, true, :all_items) when is_list(data) do
+    {:ok, :all_items}
   end
 
   defp eval_any_of([schema | rest], data, ctx, matched?, acc) do
@@ -1348,7 +1512,30 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
-  defp eval_unevaluated_items([], _sub_schema, _false?, _idx, _ctx, acc), do: {:ok, acc}
+  defp eval_unevaluated_items_until([], _sub_schema, _false?, _idx, _start, _ctx, _map),
+    do: {:ok, :all_items}
+
+  defp eval_unevaluated_items_until(_items, _sub_schema, _false?, idx, start, _ctx, _map)
+       when idx >= start,
+       do: {:ok, :all_items}
+
+  defp eval_unevaluated_items_until([_item | rest], sub_schema, false?, idx, start, ctx, map)
+       when is_map_key(map, idx) do
+    eval_unevaluated_items_until(rest, sub_schema, false?, idx + 1, start, ctx, map)
+  end
+
+  defp eval_unevaluated_items_until(_items, _sub_schema, true, _idx, _start, _ctx, _map),
+    do: :error
+
+  defp eval_unevaluated_items_until([item | rest], sub_schema, false, idx, start, ctx, map) do
+    if valid_entry?(sub_schema, item, ctx) do
+      eval_unevaluated_items_until(rest, sub_schema, false, idx + 1, start, ctx, map)
+    else
+      :error
+    end
+  end
+
+  defp eval_unevaluated_items([], _sub_schema, _false?, _idx, _ctx, _acc), do: {:ok, :all_items}
 
   defp eval_unevaluated_items([_item | rest], sub_schema, false?, idx, ctx, acc)
        when is_map_key(acc, idx) do
@@ -1359,14 +1546,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp eval_unevaluated_items([item | rest], sub_schema, false, idx, ctx, acc) do
     if valid_entry?(sub_schema, item, ctx) do
-      eval_unevaluated_items(
-        rest,
-        sub_schema,
-        false,
-        idx + 1,
-        ctx,
-        :maps.put(idx, true, acc)
-      )
+      eval_unevaluated_items(rest, sub_schema, false, idx + 1, ctx, acc)
     else
       :error
     end

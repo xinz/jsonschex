@@ -427,7 +427,9 @@ defmodule JSONSchex.Validator.Keywords do
     case Validator.validate_entry(schema, data, path, root, sub_eval) do
       {:ok, keys} ->
         if count == 0 do
-          reduce_oneOf(rest, data, path, root, sub_eval, 1, keys, acc_errs)
+          # After the first matching branch, remaining branches only check for a
+          # second match; their annotations are discarded, so skip tracking them.
+          reduce_oneOf(rest, data, path, root, nil, 1, keys, acc_errs)
         else
           error = %Error{
             path: path,
