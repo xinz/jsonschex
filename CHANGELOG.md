@@ -4,6 +4,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix Draft 2020-12 JSON Pointer targets and `JSONSchex.compile_fragment/2` entries to resolve against their lexical `$id` resource context at compile time across `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#28](https://github.com/xinz/jsonschex/pull/28))
+
 Add array evaluated-item sentinels and branch saturation fast paths for Draft 2020-12 `unevaluated*` validation across `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#27](https://github.com/xinz/jsonschex/pull/27))
 
   * Represent fully- and suffix-covered array annotations in `JSONSchex.valid?/2` with list-only `:all_items` and `{:items_from, start, map}` sentinels (keeping object accumulators as plain maps), eliminating per-element integer-key map writes and redundant second-pass `unevaluatedItems` scans across `items`, `prefixItems`, `contains`, and nested `unevaluatedItems`, short-circuiting always-true `items`/`contains` with bounded `minContains`/`maxContains` counting, and switching saturated arrays to boolean mode in rule loops, `allOf`, and `anyOf`.

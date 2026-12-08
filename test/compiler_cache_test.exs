@@ -79,33 +79,48 @@ defmodule JSONSchex.Test.CompilerReuse do
     end
     refute Map.has_key?(compiled.defs, "child.json")
 
-    # A containing-document scope can still differ from the structural candidate.
-    document = %{"container" => %{"$id" => "nested/container.json", "schema" => raw}}
+    # Enclosing `$id` resources establish the fragment's lexical base and root,
+    # while sibling scopes with different bases still reject structural reuse.
+    document = %{
+      "container" => %{"$id" => "nested/container.json", "schema" => raw},
+      "other_container" => %{"$id" => "other/container.json", "schema" => raw}
+    }
     assert {:ok, fragment} = JSONSchex.compile_fragment(document,
       entry: "#/container/schema", base_uri: "/api/document.json")
-    assert fragment.raw === document
-    assert property(fragment, "child").source_id == "/api/child.json"
+    assert fragment.raw === document["container"]
+    assert property(fragment, "child").source_id == "/api/nested/child.json"
     registered = Map.fetch!(fragment.defs, "/api/nested/child.json#target")
     assert registered.raw === child
     assert registered.source_id == "/api/nested/child.json"
     assert rule(registered, :ref).params.resolved_uri == "/api/nested/leaf.json"
+
+    other_registered = Map.fetch!(fragment.defs, "/api/other/child.json#target")
+    assert other_registered.raw === child
+    assert other_registered.source_id == "/api/other/child.json"
+    assert rule(other_registered, :ref).params.resolved_uri == "/api/other/leaf.json"
   end
 
-  test "explicit defs pointers use the initial base even when their raw schema matches a local definition" do
+  test "explicit defs pointers use the lexical resource base when root $id differs from retrieval base" do
+    root_base = URIUtil.resolve("/api/document.json", "nested/root.json")
+
     for id <- [nil, "value.json", "https://example.test/absolute/value.json"] do
       target = %{"$ref" => "leaf.json"}
       target = if id, do: Map.put(target, "$id", id), else: target
       raw = %{
         "$id" => "nested/root.json",
-        "$ref" => "#/$defs/Value",
+        "allOf" => [%{"$ref" => "#/$defs/Value"}, %{"$ref" => "#/$defs/%56alue"}],
         "$defs" => %{"Value" => target}
       }
       assert {:ok, compiled} = JSONSchex.compile(raw, base_uri: "/api/document.json")
-      resolved = Map.fetch!(compiled.defs, "#/$defs/Value")
-      expected_base = URIUtil.resolve("/api/document.json", id)
-      assert resolved.raw === target
-      assert resolved.source_id == expected_base
-      assert rule(resolved, :ref).params.resolved_uri == URIUtil.resolve(expected_base, "leaf.json")
+      expected_base = URIUtil.resolve(root_base, id)
+      expected_raw = if id, do: target, else: raw
+
+      for pointer <- ["#/$defs/Value", "#/$defs/%56alue"] do
+        resolved = Map.fetch!(compiled.defs, pointer)
+        assert resolved.raw === expected_raw
+        assert resolved.source_id == expected_base
+        assert rule(resolved, :ref).params.resolved_uri == URIUtil.resolve(expected_base, "leaf.json")
+      end
     end
   end
 
@@ -133,7 +148,8 @@ defmodule JSONSchex.Test.CompilerReuse do
 
       resolved = Map.fetch!(compiled.defs, "#/$defs/Value")
       expected = if target == :missing, do: local, else: target
-      assert resolved.raw === expected
+      expected_raw = if target == :missing, do: local, else: document
+      assert resolved.raw === expected_raw
       if is_boolean(expected) do
         assert resolved.source_id == nil
         assert (JSONSchex.validate(resolved, "anything") == :ok) == expected
@@ -155,9 +171,11 @@ defmodule JSONSchex.Test.CompilerReuse do
         "allOf" => [%{"$ref" => "#/$defs/a/b"}, %{"$ref" => "#/$defs/a~1b"}]
       }
       assert {:ok, compiled} = JSONSchex.compile(raw)
-      assert compiled.defs["#/$defs/a~1b"].raw === local
-      expected = if resolved?, do: other, else: local
-      assert compiled.defs["#/$defs/a/b"].raw === expected
+      assert compiled.defs["#/$defs/a~1b"].raw === raw
+      assert :ok == JSONSchex.validate(compiled.defs["#/$defs/a~1b"], 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled.defs["#/$defs/a~1b"], "s")
+      expected_raw = if resolved?, do: raw, else: local
+      assert compiled.defs["#/$defs/a/b"].raw === expected_raw
       assert :ok == JSONSchex.validate(compiled.defs["#/$defs/a/b"], if(resolved?, do: "s", else: 1))
     end
   end
