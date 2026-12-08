@@ -1028,6 +1028,161 @@ defmodule JSONSchex.Test.RefContextRegression do
     assert {:ok, _} = Reference.validate_dynamic_ref(%{"next" => %{}}, "#node", {[], nil, ctx})
   end
 
+  test "Draft 2020-12 equivalent JSON Pointers share the root $id base over retrieval base_uri" do
+    parent = self()
+
+    loader = fn uri ->
+      send(parent, {:loaded, uri})
+
+      case uri do
+        "https://example.test/canonical/leaf" -> {:ok, %{"const" => "canonical"}}
+        "https://example.test/retrieval/leaf" -> {:ok, %{"const" => "retrieval"}}
+        _ -> {:error, :not_found}
+      end
+    end
+
+    doc = %{
+      "$id" => "https://example.test/canonical/root",
+      "$defs" => %{
+        "item" => %{"$ref" => "leaf"},
+        "meta_target" => %{"$dynamicAnchor" => "meta", "const" => "canonical_meta"},
+        "caller" => %{"$dynamicRef" => "#meta"}
+      },
+      "properties" => %{
+        "norm" => %{"$ref" => "#/$defs/item"},
+        "pct" => %{"$ref" => "#/$defs/%69tem"},
+        "direct" => %{"$ref" => "leaf"},
+        "via_ptr" => %{"$ref" => "#/properties/direct"},
+        "dyn_norm" => %{"$ref" => "#/$defs/caller"},
+        "dyn_pct" => %{"$ref" => "#/$defs/c%61ller"},
+        "dyn_direct" => %{"$dynamicRef" => "#meta"},
+        "dyn_via_ptr" => %{"$ref" => "#/properties/dyn_direct"}
+      }
+    }
+
+    assert {:ok, compiled} =
+             JSONSchex.compile(doc,
+               base_uri: "https://example.test/retrieval/root",
+               loader: loader
+             )
+
+    for key <- ["norm", "pct", "direct", "via_ptr"] do
+      assert :ok == JSONSchex.validate(compiled, %{key => "canonical"})
+      assert JSONSchex.valid?(compiled, %{key => "canonical"})
+      assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, %{key => "retrieval"})
+      refute JSONSchex.valid?(compiled, %{key => "retrieval"})
+    end
+
+    refute_received {:loaded, "https://example.test/retrieval/leaf"}
+    assert_received {:loaded, "https://example.test/canonical/leaf"}
+
+    for key <- ["dyn_norm", "dyn_pct", "dyn_direct", "dyn_via_ptr"] do
+      assert :ok == JSONSchex.validate(compiled, %{key => "canonical_meta"})
+      assert JSONSchex.valid?(compiled, %{key => "canonical_meta"})
+      assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, %{key => "wrong"})
+      refute JSONSchex.valid?(compiled, %{key => "wrong"})
+    end
+  end
+
+  test "Draft 2020-12 JSON Pointers crossing into an embedded $id resource retain that resource's base and root" do
+    loader = fn
+      "https://example.test/canonical/nested/leaf" -> {:ok, %{"const" => "nested_leaf"}}
+      other -> {:error, {:unexpected_uri, other}}
+    end
+
+    doc = %{
+      "$id" => "https://example.test/canonical/root",
+      "$defs" => %{
+        "leaf_def" => %{"const" => "from_root"},
+        "sub" => %{
+          "$id" => "nested/sub",
+          "$defs" => %{
+            "inner" => %{"$ref" => "leaf"},
+            "leaf_def" => %{"const" => "from_sub"}
+          },
+          "to_local" => %{"$ref" => "#/$defs/leaf_def"}
+        }
+      },
+      "properties" => %{
+        "into_sub_leaf" => %{"$ref" => "#/$defs/sub/$defs/%69nner"},
+        "into_sub_local" => %{"$ref" => "#/$defs/sub/to_local"}
+      }
+    }
+
+    assert {:ok, compiled} =
+             JSONSchex.compile(doc,
+               base_uri: "https://example.test/retrieval/root",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(compiled, %{"into_sub_leaf" => "nested_leaf"})
+    assert JSONSchex.valid?(compiled, %{"into_sub_leaf" => "nested_leaf"})
+    refute JSONSchex.valid?(compiled, %{"into_sub_leaf" => "other"})
+
+    assert :ok == JSONSchex.validate(compiled, %{"into_sub_local" => "from_sub"})
+    assert JSONSchex.valid?(compiled, %{"into_sub_local" => "from_sub"})
+    assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, %{"into_sub_local" => "from_root"})
+    refute JSONSchex.valid?(compiled, %{"into_sub_local" => "from_root"})
+  end
+
+  test "Draft 2020-12 compile_fragment inherits ancestor $id base and enclosing resource root" do
+    loader = fn
+      "https://example.test/canonical/leaf" -> {:ok, %{"const" => "canonical"}}
+      other -> {:error, {:unexpected_uri, other}}
+    end
+
+    root_doc = %{
+      "$id" => "https://example.test/canonical/root",
+      "properties" => %{"direct" => %{"$ref" => "leaf"}}
+    }
+
+    assert {:ok, direct_frag} =
+             JSONSchex.compile_fragment(root_doc,
+               entry: "#/properties/direct",
+               base_uri: "https://example.test/retrieval/root",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(direct_frag, "canonical")
+    assert JSONSchex.valid?(direct_frag, "canonical")
+    refute JSONSchex.valid?(direct_frag, "retrieval")
+
+    # Nested `$id` container isolates local `#/$defs/...` from outer document `$defs`
+    # and resolves relative `$ref` against the container's `$id`.
+    nested_loader = fn
+      "https://example.test/canonical/nested/leaf" -> {:ok, %{"const" => "nested_leaf"}}
+      other -> {:error, {:unexpected_uri, other}}
+    end
+
+    nested_doc = %{
+      "$id" => "https://example.test/canonical/root",
+      "$defs" => %{"Value" => %{"const" => "from_outer"}},
+      "container" => %{
+        "$id" => "nested/container",
+        "$defs" => %{"Value" => %{"const" => "from_container"}},
+        "schema" => %{
+          "properties" => %{
+            "local" => %{"$ref" => "#/$defs/Value"},
+            "rel" => %{"$ref" => "leaf"}
+          }
+        }
+      }
+    }
+
+    assert {:ok, nested_frag} =
+             JSONSchex.compile_fragment(nested_doc,
+               entry: "#/container/schema",
+               base_uri: "https://example.test/retrieval/root",
+               loader: nested_loader
+             )
+
+    assert nested_frag.raw === nested_doc["container"]
+    assert :ok == JSONSchex.validate(nested_frag, %{"local" => "from_container", "rel" => "nested_leaf"})
+    assert JSONSchex.valid?(nested_frag, %{"local" => "from_container", "rel" => "nested_leaf"})
+    refute JSONSchex.valid?(nested_frag, %{"local" => "from_outer"})
+    assert {:error, [%{rule: :const}]} = JSONSchex.validate(nested_frag, %{"local" => "from_outer"})
+  end
+
   defp compile_alias_collision(draft, target \\ %{"const" => "remote"}) do
     remote_uri = "https://example.com/remote"
     remote = %{"definitions" => %{"x" => target}}
