@@ -184,9 +184,10 @@ defmodule JSONSchex.Compiler do
             {:cont, acc_defs}
           else
             # A selected entry can inherit an ancestor's URI without representing
-            # that resource. Only reuse it for the same raw schema in Draft 7.
+            # that resource. Only reuse root_compiled when compiling the whole
+            # schema or when the scope entry is the selected raw schema itself.
             if id == root_compiled.source_id and
-                 (ctx.draft != "draft7" or scope_mode == :schema or sub_raw === raw_schema) do
+                 (scope_mode == :schema or sub_raw === raw_schema) do
               {:cont, Map.put(acc_defs, id, root_compiled)}
             else
               case validate_required_vocabularies(sub_raw, ctx.draft) do
@@ -239,9 +240,9 @@ defmodule JSONSchex.Compiler do
 
         defs ->
           # Eager pointers were resolved against the containing document, which
-          # need not be the selected fragment's owning resource. Prefer the
-          # root's canonically compiled `$defs` entries (which carry the root's
-          # effective `$id` base) over `init_base`-compiled duplicates.
+          # need not be the selected fragment's owning resource. Retain the
+          # root's structurally compiled `$defs` entries alongside any alternate
+          # pointer spellings or non-`$defs` eager pointers.
           local_refs =
             if pointer_root === context_document,
               do: Map.merge(resolved_runtime_defs, root_compiled.local_refs),
@@ -345,7 +346,7 @@ defmodule JSONSchex.Compiler do
   end
 
 
-  defp entry_context(context_document, init_base, {:document, [_ | _] = path}, "draft7") do
+  defp entry_context(context_document, init_base, {:document, [_ | _] = path}, draft) do
     # Keep the inherited URI and its raw pointer root together while traversing
     # decoded tokens; document-wide discovery still uses the original document.
     {entry, {inherited_base, _resource} = context} =
@@ -354,21 +355,21 @@ defmodule JSONSchex.Compiler do
         path,
         {init_base, context_document},
         fn value, _token, {parent, context} ->
-          {:cont, {value, enter_entry_scope(parent, context)}}
+          {:cont, {value, enter_entry_scope(parent, context, draft)}}
         end
       )
 
     # The entry's own ID can establish a pointer root, but node compilation must
     # receive its parent base so compile_schema_node/4 applies that ID only once.
-    {_entry_base, resource} = enter_entry_scope(entry, context)
+    {_entry_base, resource} = enter_entry_scope(entry, context, draft)
     {inherited_base, resource}
   end
 
   defp entry_context(context_document, init_base, _scope_mode, _draft),
     do: {init_base, context_document}
 
-  defp enter_entry_scope(%{"$ref" => _}, context), do: context
-  defp enter_entry_scope(%{"$id" => id} = schema, {base, resource}) when is_binary(id) do
+  defp enter_entry_scope(%{"$ref" => _}, context, "draft7"), do: context
+  defp enter_entry_scope(%{"$id" => id} = schema, {base, resource}, _draft) when is_binary(id) do
     new_base = resolve_uri(base, id)
     id_base = URIUtil.base(id)
 
@@ -381,7 +382,7 @@ defmodule JSONSchex.Compiler do
 
     {new_base, resource}
   end
-  defp enter_entry_scope(_value, context), do: context
+  defp enter_entry_scope(_value, context, _draft), do: context
 
   # Modes describe the discovery scope: a schema tree or its containing document.
   # The document path marks the selected schema, not the limit of discovery.
@@ -452,27 +453,25 @@ defmodule JSONSchex.Compiler do
   end
 
   defp resolve_refs(raw_schema, refs, vocabs, ctx, base_uri, local_defs) do
-    ExJSONPointer.batch_resolve_reduce(raw_schema, refs, %{}, fn ref, result, acc ->
+    {pointers, ref_aliases} = normalize_ref_batch(refs)
+
+    ExJSONPointer.batch_resolve_reduce(raw_schema, pointers, %{}, fn pointer, result, acc ->
       case result do
         {:ok, fragment} ->
           {parent_base, resource} =
-            if ctx.draft == "draft7" do
-              case ResourceContext.resolve(raw_schema, base_uri, URIUtil.fragment(ref), draft: ctx.draft) do
-                {:ok, %{inherited_base: inherited_base, resource: resource}} -> {inherited_base, resource}
-                :error -> {base_uri, fragment}
-              end
-            else
-              {base_uri, fragment}
+            case ResourceContext.resolve(raw_schema, base_uri, URIUtil.fragment(pointer), draft: ctx.draft) do
+              {:ok, %{inherited_base: inherited_base, resource: resource}} -> {inherited_base, resource}
+              :error -> {base_uri, fragment}
             end
 
-          case compile_ref_target(fragment, ref, parent_base, vocabs, ctx, local_defs) do
+          case compile_ref_target(fragment, pointer, parent_base, vocabs, ctx, local_defs) do
             {:ok, compiled_sub} ->
               # Eager targets need the same URI/raw-root pairing as JIT targets;
               # entering a compiled leaf must not discard its owning resource.
               local_refs = if resource === fragment, do: compiled_sub.local_refs, else: %{}
               compiled_sub = %{compiled_sub | raw: resource, local_refs: local_refs}
 
-              Map.put(acc, ref, compiled_sub)
+              put_resolved_refs(acc, pointer, compiled_sub, ref_aliases)
 
             _ ->
               acc
@@ -481,6 +480,28 @@ defmodule JSONSchex.Compiler do
         {:error, _reason} ->
           acc
       end
+    end)
+  end
+
+  defp normalize_ref_batch(refs) do
+    if Enum.any?(refs, &(URIUtil.normalize_pointer_ref(&1) != &1)) do
+      aliases =
+        Enum.reduce(refs, %{}, fn ref, acc ->
+          pointer = URIUtil.normalize_pointer_ref(ref)
+          Map.update(acc, pointer, [ref], &[ref | &1])
+        end)
+
+      {Map.keys(aliases), aliases}
+    else
+      {refs, nil}
+    end
+  end
+
+  defp put_resolved_refs(acc, pointer, compiled_sub, nil), do: Map.put(acc, pointer, compiled_sub)
+
+  defp put_resolved_refs(acc, pointer, compiled_sub, aliases) do
+    Enum.reduce(Map.fetch!(aliases, pointer), acc, fn ref, inner_acc ->
+      Map.put(inner_acc, ref, compiled_sub)
     end)
   end
 

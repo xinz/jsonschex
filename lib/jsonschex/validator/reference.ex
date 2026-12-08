@@ -214,8 +214,39 @@ defmodule JSONSchex.Validator.Reference do
         end
 
       _ ->
-        resolve_ref(ref_string, validation_context)
+        resolve_dynamic_ref_fallback(ref_string, anchor, validation_context)
     end
+  end
+
+  # When a `$dynamicRef` misses the initial registry (for example, on first
+  # load of a remote or built-in resource, or when retrieval URI differs from
+  # the resource's canonical `$id`), resolve the static target first and, if it
+  # declares a matching `$dynamicAnchor`, re-run dynamic selection across the
+  # caller's scope stack against the updated `defs` registry.
+  defp resolve_dynamic_ref_fallback(ref_string, anchor, validation_context)
+       when is_binary(anchor) and anchor != "" do
+    case resolve_ref(ref_string, validation_context) do
+      {:ok, %Schema{dynamic_anchor: ^anchor} = static_schema, target_context} ->
+        case find_outermost_dynamic_match(
+               validation_context.scope_stack,
+               anchor,
+               target_context.root_schema.defs
+             ) do
+          %Schema{} = dynamic_match ->
+            caller_context = %{validation_context | root_schema: target_context.root_schema}
+            {:ok, dynamic_match, context_for_registered_target(dynamic_match, caller_context)}
+
+          nil ->
+            {:ok, static_schema, target_context}
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp resolve_dynamic_ref_fallback(ref_string, _anchor, validation_context) do
+    resolve_ref(ref_string, validation_context)
   end
 
   defp resolve_dynamic_anchor_target(
@@ -319,24 +350,22 @@ defmodule JSONSchex.Validator.Reference do
         end
 
       <<"#", fragment::binary>> ->
-        case URI.decode(fragment) do
-          <<"/", _::binary>> ->
-            case local_refs do
-              %{^resolved_uri => %Schema{} = schema} ->
-                {:ok, schema, context_for_local_target(schema, validation_context)}
+        if URIUtil.pointer_fragment?(fragment) do
+          case local_refs do
+            %{^resolved_uri => %Schema{} = schema} ->
+              {:ok, schema, context_for_local_target(schema, validation_context)}
 
-              _ ->
-                resolve_ref(ref_string, validation_context)
-            end
+            _ ->
+              resolve_ref(ref_string, validation_context)
+          end
+        else
+          case defs do
+            %{^resolved_uri => %Schema{} = schema} ->
+              {:ok, schema, context_for_registered_target(schema, validation_context)}
 
-          _ ->
-            case defs do
-              %{^resolved_uri => %Schema{} = schema} ->
-                {:ok, schema, context_for_registered_target(schema, validation_context)}
-
-              _ ->
-                resolve_ref(ref_string, validation_context)
-            end
+            _ ->
+              resolve_ref(ref_string, validation_context)
+          end
         end
     end
   end
@@ -517,8 +546,21 @@ defmodule JSONSchex.Validator.Reference do
   end
 
   defp resolve_registry_base_match(validation_context, base_schema, fragment) do
-    local_ref = URIUtil.local_ref(fragment)
+    case URIUtil.fragment_to_ref(fragment) do
+      "#/" <> _ = pointer ->
+        resolve_registry_pointer(validation_context, base_schema, pointer)
 
+      anchor ->
+        # Look up the name in the matched resource's snapshot (under its canonical
+        # ID), but enter the target from the caller to preserve dynamic scope.
+        case resolve_scoped_ref(anchor, ValidationContext.from_root_schema(base_schema)) do
+          nil -> {:error, %ErrorContext{contrast: "ref_not_found", input: anchor}}
+          entry -> resolve_target(entry, validation_context)
+        end
+    end
+  end
+
+  defp resolve_registry_pointer(validation_context, base_schema, local_ref) do
     if base_schema.source_id == validation_context.source_id do
       resolve_jit(validation_context.raw, local_ref, validation_context)
     else
@@ -544,17 +586,18 @@ defmodule JSONSchex.Validator.Reference do
   end
 
   defp check_registry_for_base(uri, registry) do
-    {base, fragment} = URIUtil.split_fragment(uri)
-
-    case {base, fragment, Map.get(registry, base)} do
-      {_, nil, _} ->
+    case URIUtil.split_fragment(uri) do
+      {"", _} ->
         nil
 
-      {_, _, nil} ->
+      {_base, nil} ->
         nil
 
-      {_, fragment, schema} ->
-        {:ok, schema, fragment}
+      {base, fragment} ->
+        case Map.get(registry, base) do
+          nil -> nil
+          schema -> {:ok, schema, fragment}
+        end
     end
   end
 
@@ -581,9 +624,10 @@ defmodule JSONSchex.Validator.Reference do
   defp lookup_ref("#/" <> _ = ref, context), do: lookup_entry(context.local_refs, ref, :local)
   defp lookup_ref("#", context), do: lookup_entry(context.local_refs, "#", :local)
   defp lookup_ref("#" <> fragment = ref, context) do
-    case URI.decode(fragment) do
-      "/" <> _ -> lookup_entry(context.local_refs, ref, :local)
-      _ -> lookup_entry(context.root_schema.defs, ref, :registry)
+    if URIUtil.pointer_fragment?(fragment) do
+      lookup_entry(context.local_refs, ref, :local)
+    else
+      lookup_entry(context.root_schema.defs, ref, :registry)
     end
   end
   defp lookup_ref(uri, context), do: lookup_entry(context.root_schema.defs, uri, :registry)
@@ -635,13 +679,13 @@ defmodule JSONSchex.Validator.Reference do
 
   defp resolve_relative_uri(nil, ref), do: ref
   defp resolve_relative_uri(base_uri, ref_string) do
-    cond do
-      String.starts_with?(ref_string, base_uri <> "#/") ->
-        String.replace(ref_string, base_uri, "")
+    case URIUtil.split_fragment(ref_string) do
+      {^base_uri, fragment} when is_binary(fragment) ->
+        if URIUtil.pointer_fragment?(fragment),
+          do: URIUtil.fragment_to_ref(fragment),
+          else: ref_string
 
-      String.starts_with?(ref_string, base_uri <> "#") ->
-        ref_string
-      true ->
+      _ ->
         case URI.parse(base_uri) do
           %{scheme: "urn"} ->
             ref_string
@@ -691,7 +735,7 @@ defmodule JSONSchex.Validator.Reference do
           local_refs: local_refs_for(loaded_schema, validation_context.root_schema)
         }
 
-        resolve_ref(URIUtil.local_ref(fragment), updated_context)
+        resolve_ref(URIUtil.fragment_to_ref(fragment), updated_context)
     end
   end
 
@@ -729,10 +773,13 @@ defmodule JSONSchex.Validator.Reference do
 
     case Compiler.compile(remote_raw, opts) do
       {:ok, compiled_remote} ->
-        merged_defs = Map.put(compiled_remote.defs || %{}, base, compiled_remote)
+        # A loader base override changes relative resolution, not the URI used to fetch the resource.
+        merged_defs =
+          (compiled_remote.defs || %{})
+          |> Map.put(URIUtil.base(uri), compiled_remote)
+          |> Map.put(base, compiled_remote)
 
-        # The canonical self-entry predates eager pointer compilation. Publish the
-        # finalized cache under both retrieval and canonical resource identities.
+        # The canonical self-entry predates eager pointer compilation.
         merged_defs =
           case URIUtil.base(compiled_remote.source_id) do
             canonical when is_binary(canonical) and canonical != "" ->
@@ -760,7 +807,7 @@ defmodule JSONSchex.Validator.Reference do
     updated_context = loaded_schema_context(validation_context, compiled_schema)
 
     if fragment != nil do
-      resolve_ref(URIUtil.local_ref(fragment), updated_context)
+      resolve_ref(URIUtil.fragment_to_ref(fragment), updated_context)
     else
       {:ok, compiled_schema, updated_context}
     end
@@ -790,11 +837,13 @@ defmodule JSONSchex.Validator.Reference do
          compile_base_uri \\ nil,
          raw_owner_id \\ :context_owner
        ) do
-    case ExJSONPointer.resolve(raw_root, pointer) do
+    normalized_pointer = URIUtil.normalize_pointer_ref(pointer)
+
+    case ExJSONPointer.resolve(raw_root, normalized_pointer) do
       {:ok, found_fragment} ->
         {base_uri, resource} = pointer_context(
           raw_root,
-          pointer,
+          normalized_pointer,
           compile_base_uri || validation_context.source_id,
           validation_context.root_schema.draft
         )

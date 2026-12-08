@@ -25,7 +25,7 @@ defmodule JSONSchex.ResourceContext do
 
   defp decode_tokens(nil), do: {:ok, []}
   defp decode_tokens(fragment) when is_binary(fragment) do
-    ExJSONPointer.decode_path("#" <> fragment)
+    ExJSONPointer.decode_path(URIUtil.fragment_to_ref(fragment))
   end
 
   defp walk(value, [], current_base, resource, resource_base, resources, draft) do

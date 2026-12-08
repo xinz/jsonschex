@@ -141,6 +141,54 @@ defmodule JSONSchex.Test.URIUtil do
     assert URIUtil.resolve("/tmp/schema.json#old", "child.json#value") == "/tmp/child.json#value"
   end
 
+  test "pointer_fragment? recognizes literal and percent-encoded leading slashes only" do
+    for fragment <- ["/", "/$defs/value", "%2F", "%2f", "%2F$defs/value", "%2f$defs%2F%252F"] do
+      assert URIUtil.pointer_fragment?(fragment)
+    end
+
+    for fragment <- [nil, "", "pick", "%252F", "%2", "%2G", "#/$defs/value"] do
+      refute URIUtil.pointer_fragment?(fragment)
+    end
+  end
+
+  test "fragment_to_ref and normalize_pointer_ref rewrite only a leading encoded slash" do
+    fragment_cases = [
+      {nil, "#"},
+      {"", "#"},
+      {"#", "##"},
+      {"#/$defs/value", "##/$defs/value"},
+      {"pick", "#pick"},
+      {"/$defs/value", "#/$defs/value"},
+      {"%2F", "#/"},
+      {"%2f", "#/"},
+      {"%2F$defs/value", "#/$defs/value"},
+      {"%2f$defs%2F%252F", "#/$defs%2F%252F"},
+      {"%252F", "#%252F"}
+    ]
+
+    for {fragment, expected} <- fragment_cases do
+      assert URIUtil.fragment_to_ref(fragment) === expected
+    end
+
+    pointer_cases = [
+      {"", ""},
+      {"#", "#"},
+      {"/$defs/value", "/$defs/value"},
+      {"#/$defs/value", "#/$defs/value"},
+      {"#pick", "#pick"},
+      {"#%2F", "#/"},
+      {"#%2f", "#/"},
+      {"#%2F$defs/value", "#/$defs/value"},
+      {"#%2f$defs%2F%252F", "#/$defs%2F%252F"},
+      {"#%252F", "#%252F"},
+      {"https://example.com/schema#%2f$defs/value", "https://example.com/schema#%2f$defs/value"}
+    ]
+
+    for {ref, expected} <- pointer_cases do
+      assert URIUtil.normalize_pointer_ref(ref) === expected
+    end
+  end
+
   defp legacy_split_fragment(uri) do
     case String.split(uri, "#", parts: 2) do
       [base, ""] -> {base, nil}

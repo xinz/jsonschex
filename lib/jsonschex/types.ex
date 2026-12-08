@@ -86,11 +86,16 @@ defmodule JSONSchex.Types do
     ]
 
     @doc false
+    # `scope_stack` tracks entered resource base URIs innermost-first for
+    # Draft 2020-12 `$dynamicRef` lookup (`base <> "#" <> anchor`). An anonymous
+    # root (`source_id: nil`) normalizes to `""` so root `$dynamicAnchor`
+    # entries registered under `"#<anchor>"` in `defs` participate as the
+    # outermost dynamic scope, matching explicit empty `""` bases.
     @spec from_root_schema(JSONSchex.Types.Schema.t()) :: t()
     def from_root_schema(%JSONSchex.Types.Schema{source_id: id} = root_schema) do
       %__MODULE__{
         root_schema: root_schema,
-        scope_stack: if(id != nil, do: [id], else: []),
+        scope_stack: [id || ""],
         source_id: id,
         raw: root_schema.raw,
         owner_id: root_schema.owner_id,

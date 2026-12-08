@@ -64,7 +64,7 @@ defmodule JSONSchex.Compiler.Fragment do
 
   defp entry_to_pointer(""), do: {:ok, "", nil}
   defp entry_to_pointer("#"), do: {:ok, "#", nil}
-  defp entry_to_pointer("#" <> _ = pointer), do: {:ok, pointer, nil}
+  defp entry_to_pointer("#" <> _ = pointer), do: {:ok, URIUtil.normalize_pointer_ref(pointer), nil}
   defp entry_to_pointer(entry) do
     entry
     |> URIUtil.split_fragment()
@@ -84,7 +84,7 @@ defmodule JSONSchex.Compiler.Fragment do
     invalid_entry(entry)
   end
   defp entry_to_pointer({base, fragment}, _entry) do
-    {:ok, "#" <> fragment, base}
+    {:ok, URIUtil.fragment_to_ref(fragment), base}
   end
 
   defp invalid_entry(entry) do

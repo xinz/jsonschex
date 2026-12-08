@@ -162,26 +162,6 @@ defmodule JSONSchex.URIUtil do
   defdelegate with_fragment(base, fragment), to: __MODULE__, as: :join_fragment
 
   @doc """
-  Converts a fragment into a local reference string.
-
-  The fragment should be provided without the leading `#`. Passing `nil` returns `"#"`.
-
-  ## Examples
-
-      iex> JSONSchex.URIUtil.local_ref("meta")
-      "#meta"
-
-      iex> JSONSchex.URIUtil.local_ref("/$defs/foo")
-      "#/$defs/foo"
-
-      iex> JSONSchex.URIUtil.local_ref(nil)
-      "#"
-  """
-  @spec local_ref(String.t() | nil) :: String.t()
-  def local_ref(nil), do: "#"
-  def local_ref(fragment) when is_binary(fragment), do: "#" <> fragment
-
-  @doc """
   Checks if a reference string represents a remote URI (http or https).
 
   ## Examples
@@ -223,6 +203,25 @@ defmodule JSONSchex.URIUtil do
   def external_ref?(ref) when is_binary(ref), do: base(ref) != ""
 
   def external_ref?(_), do: false
+
+  # ExJSONPointer expects a literal `#/` prefix for URI-fragment pointers.
+  # Rewrite only a leading `%2F`/`%2f` so remaining escapes are decoded once.
+  @doc false
+  @spec pointer_fragment?(String.t() | nil) :: boolean()
+  def pointer_fragment?(<<"/", _::binary>>), do: true
+  def pointer_fragment?(<<"%2", hex, _::binary>>) when hex in [?F, ?f], do: true
+  def pointer_fragment?(_), do: false
+
+  @doc false
+  @spec fragment_to_ref(String.t() | nil) :: String.t()
+  def fragment_to_ref(nil), do: "#"
+  def fragment_to_ref(<<"%2", hex, rest::binary>>) when hex in [?F, ?f], do: "#/" <> rest
+  def fragment_to_ref(fragment) when is_binary(fragment), do: "#" <> fragment
+
+  @doc false
+  @spec normalize_pointer_ref(String.t()) :: String.t()
+  def normalize_pointer_ref(<<"#", "%2", hex, rest::binary>>) when hex in [?F, ?f], do: "#/" <> rest
+  def normalize_pointer_ref(ref) when is_binary(ref), do: ref
 
   defp filesystem_path_uri?(uri) when is_binary(uri) do
     String.starts_with?(uri, "/") and URI.parse(uri).scheme == nil

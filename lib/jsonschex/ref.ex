@@ -427,7 +427,7 @@ defmodule JSONSchex.Ref do
   defp local_base?(base, current_base_uri) when is_binary(base), do: base == current_base_uri
 
   defp resolve_pointer(document, ref, uri, fragment, path) do
-    pointer = URIUtil.local_ref(fragment)
+    pointer = URIUtil.fragment_to_ref(fragment)
 
     case ExJSONPointer.resolve(document, pointer) do
       {:ok, target} ->

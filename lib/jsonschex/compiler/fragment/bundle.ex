@@ -375,7 +375,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       Map.has_key?(state.external_resources, base) ->
         state
 
-      is_binary(fragment) and not String.starts_with?(fragment, "/") ->
+      is_binary(fragment) and not URIUtil.pointer_fragment?(fragment) ->
         reachable_anchors = Map.put(state.reachable_anchors, canonical_uri, {base, target_base, target})
         %{state | reachable_anchors: reachable_anchors}
 
@@ -437,19 +437,19 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     {:ok, resource, inherited_base}
   end
 
-  defp find_resource_target(resource, inherited_base, _effective_base, "/" <> _ = fragment, _state) do
-    case ResourceContext.resolve(resource, inherited_base, fragment) do
-      {:ok, %{target: target, inherited_base: target_base}} -> {:ok, target, target_base}
-      :error -> nil
-    end
-  end
+  defp find_resource_target(resource, inherited_base, effective_base, fragment, state) do
+    if URIUtil.pointer_fragment?(fragment) do
+      case ResourceContext.resolve(resource, inherited_base, fragment) do
+        {:ok, %{target: target, inherited_base: target_base}} -> {:ok, target, target_base}
+        :error -> nil
+      end
+    else
+      anchor_uri = URIUtil.join_fragment(effective_base, fragment)
 
-  defp find_resource_target(_resource, _inherited_base, effective_base, fragment, state) do
-    anchor_uri = URIUtil.join_fragment(effective_base, fragment)
-
-    case Map.get(state.anchors, anchor_uri) do
-      nil -> find_fallback_anchor(anchor_uri, state)
-      {target, inherited_base} -> {:ok, target, inherited_base}
+      case Map.get(state.anchors, anchor_uri) do
+        nil -> find_fallback_anchor(anchor_uri, state)
+        {target, inherited_base} -> {:ok, target, inherited_base}
+      end
     end
   end
 
@@ -524,13 +524,10 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp entry_pointer_fragment(""), do: nil
   defp entry_pointer_fragment("#"), do: nil
-  defp entry_pointer_fragment("#/" <> rest), do: "/" <> rest
-  defp entry_pointer_fragment("/" <> rest), do: "/" <> rest
+  defp entry_pointer_fragment("/" <> _ = entry), do: entry
   defp entry_pointer_fragment(entry) when is_binary(entry) do
-    case URIUtil.split_fragment(entry) do
-      {_base, "/" <> rest} -> "/" <> rest
-      _ -> nil
-    end
+    fragment = URIUtil.fragment(entry)
+    if URIUtil.pointer_fragment?(fragment), do: fragment, else: nil
   end
   defp entry_pointer_fragment(_entry), do: nil
 
