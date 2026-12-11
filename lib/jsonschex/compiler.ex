@@ -589,6 +589,16 @@ defmodule JSONSchex.Compiler do
     end
   end
 
+  defp compile_schema_node(invalid, _parent_base, _vocabs, _ctx) do
+    {:error,
+     %Error{
+       rule: :invalid_keyword_value,
+       path: [],
+       value: invalid,
+       context: %ErrorContext{contrast: "schema", input: invalid}
+     }}
+  end
+
   defp resolve_uri(parent, id, "draft2020_12"),
     do: parent |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
 

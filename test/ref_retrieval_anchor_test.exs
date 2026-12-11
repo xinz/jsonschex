@@ -406,6 +406,9 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
 
     assert {:error, %{rule: :invalid_keyword_value, path: ["$defs"], value: false}} =
              JSONSchex.compile(%{"$defs" => false})
+
+    assert {:error, %{rule: :invalid_keyword_value, path: ["$defs", "bad"], value: 123}} =
+             JSONSchex.compile(%{"$defs" => %{"bad" => 123}})
   end
 
   test "instance annotations do not register anchors in compile_fragment while properties named examples still do" do
