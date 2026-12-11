@@ -133,7 +133,7 @@ defmodule JSONSchex.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:ex_json_pointer, "~> 0.9"},
+      {:ex_json_pointer, "~> 0.10"},
       {:jason, "~> 1.4", optional: true},
       {:decimal, "~> 3.2", optional: true},
       {:idna, "~> 8.0", optional: true},

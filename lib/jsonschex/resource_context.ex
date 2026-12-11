@@ -25,13 +25,13 @@ defmodule JSONSchex.ResourceContext do
 
   defp decode_tokens(nil), do: {:ok, []}
   defp decode_tokens(fragment) when is_binary(fragment) do
-    ExJSONPointer.decode_path("#" <> fragment)
+    ExJSONPointer.decode_path(URIUtil.fragment_to_ref(fragment))
   end
 
   defp walk(value, [], current_base, resource, resource_base, resources, draft) do
     case resource_id(value, draft) do
       id when is_binary(id) ->
-        {_base, resource, resource_base} = enter_resource(value, id, current_base, resource, resource_base)
+        {_base, resource, resource_base} = enter_resource(value, id, current_base, resource, resource_base, draft)
 
         {:ok,
          %{
@@ -58,7 +58,7 @@ defmodule JSONSchex.ResourceContext do
     {current_base, resource, resource_base, resources} =
       case resource_id(map, draft) do
         id when is_binary(id) ->
-          {base, resource, resource_base} = enter_resource(map, id, current_base, resource, resource_base)
+          {base, resource, resource_base} = enter_resource(map, id, current_base, resource, resource_base, draft)
           {base, resource, resource_base, [{map, current_base} | resources]}
 
         _ ->
@@ -88,8 +88,9 @@ defmodule JSONSchex.ResourceContext do
 
   # Fragment-only IDs still affect URI inheritance, but only a changed resource
   # URI establishes a new raw root for JSON Pointer lookup.
-  defp enter_resource(value, id, base, resource, resource_base) do
+  defp enter_resource(value, id, base, resource, resource_base, draft) do
     new_base = URIUtil.resolve(base, id)
+    new_base = if draft == "draft2020_12", do: URIUtil.strip_empty_fragment(new_base), else: new_base
     id_base = URIUtil.base(id)
 
     if id_base == "" or URIUtil.same_base?(new_base, base),

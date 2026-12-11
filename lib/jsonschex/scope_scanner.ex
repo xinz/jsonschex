@@ -79,8 +79,9 @@ defmodule JSONSchex.ScopeScanner do
   retaining the containing document or embedded resource as the pointer root.
   Ancestor resource identities on explicit pointer or selected-entry routes remain
   addressable without traversing unrelated ignored siblings.
-  Draft 2020-12 scans every map/list node without requiring roles or a selected
-  schema path. The compiler's `:with_resource_contexts` option has the same
+  Both drafts skip instance-data annotations (`const`, `default`, `enum`, and
+  `examples`) in schema context. Draft 2020-12 does not require a selected
+  `:schema_path`. The compiler's `:with_resource_contexts` option has the same
   three-element result as `scan_schema/2`.
   """
   @spec scan_document(term(), String.t() | nil, keyword()) :: scan_result() | contextual_scan_result()

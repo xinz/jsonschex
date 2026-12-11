@@ -84,7 +84,7 @@ defmodule JSONSchex.Compiler.Fragment do
     invalid_entry(entry)
   end
   defp entry_to_pointer({base, fragment}, _entry) do
-    {:ok, "#" <> fragment, base}
+    {:ok, URIUtil.fragment_to_ref(fragment), base}
   end
 
   defp invalid_entry(entry) do

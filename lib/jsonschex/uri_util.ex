@@ -162,26 +162,6 @@ defmodule JSONSchex.URIUtil do
   defdelegate with_fragment(base, fragment), to: __MODULE__, as: :join_fragment
 
   @doc """
-  Converts a fragment into a local reference string.
-
-  The fragment should be provided without the leading `#`. Passing `nil` returns `"#"`.
-
-  ## Examples
-
-      iex> JSONSchex.URIUtil.local_ref("meta")
-      "#meta"
-
-      iex> JSONSchex.URIUtil.local_ref("/$defs/foo")
-      "#/$defs/foo"
-
-      iex> JSONSchex.URIUtil.local_ref(nil)
-      "#"
-  """
-  @spec local_ref(String.t() | nil) :: String.t()
-  def local_ref(nil), do: "#"
-  def local_ref(fragment) when is_binary(fragment), do: "#" <> fragment
-
-  @doc """
   Checks if a reference string represents a remote URI (http or https).
 
   ## Examples
@@ -215,6 +195,17 @@ defmodule JSONSchex.URIUtil do
   def resource_base(uri), do: base(uri) || ""
 
   @doc false
+  @spec strip_empty_fragment(String.t() | nil) :: String.t() | nil
+  def strip_empty_fragment(uri) when is_binary(uri) do
+    case :binary.match(uri, "#") do
+      {offset, 1} when offset + 1 == byte_size(uri) -> binary_part(uri, 0, offset)
+      _ -> uri
+    end
+  end
+
+  def strip_empty_fragment(nil), do: nil
+
+  @doc false
   @spec same_base?(String.t() | nil, String.t() | nil) :: boolean()
   def same_base?(base, base), do: true
   def same_base?(left, right), do: resource_base(left) == resource_base(right)
@@ -223,6 +214,19 @@ defmodule JSONSchex.URIUtil do
   def external_ref?(ref) when is_binary(ref), do: base(ref) != ""
 
   def external_ref?(_), do: false
+
+  # Recognizes JSON Pointer fragments (literal leading `/` or percent-encoded `%2F`/`%2f`)
+  # so callers can distinguish pointer references from named anchor references.
+  @doc false
+  @spec pointer_fragment?(String.t() | nil) :: boolean()
+  def pointer_fragment?(<<"/", _::binary>>), do: true
+  def pointer_fragment?(<<"%2", hex, _::binary>>) when hex in [?F, ?f], do: true
+  def pointer_fragment?(_), do: false
+
+  @doc false
+  @spec fragment_to_ref(String.t() | nil) :: String.t()
+  def fragment_to_ref(nil), do: "#"
+  def fragment_to_ref(fragment) when is_binary(fragment), do: "#" <> fragment
 
   defp filesystem_path_uri?(uri) when is_binary(uri) do
     String.starts_with?(uri, "/") and URI.parse(uri).scheme == nil

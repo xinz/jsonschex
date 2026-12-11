@@ -98,8 +98,12 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     state = collect_refs(schema, %{state | resources: resources}, owner)
 
     state = Enum.reduce(schema, state, fn {key, value}, acc ->
-      child_role = if schema_context?, do: schema_child_role(key), else: :document
-      do_scan_document(value, new_base_uri, acc, child_role, child_path(path, key), owner)
+      if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
+        acc
+      else
+        child_role = if schema_context?, do: schema_child_role(key), else: :document
+        do_scan_document(value, new_base_uri, acc, child_role, child_path(path, key), owner)
+      end
     end)
 
     # Explicit entry selection may cross an ignored annotation. Follow only that

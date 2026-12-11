@@ -58,16 +58,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       |> put_entry_base_uri(entry_schema, entry_base)
 
     with :ok <- validate_generated_defs(bundle),
-         bundle <- put_context_document(bundle, document, entry_resource, base_uri),
          {:ok, {external_resources, reachable_anchors, base_aliases}} <-
            collect_external_resources(document, entry_schema, entry_base, entry_resources, base_uri, opts) do
       # Resolution retains every alias; rewriting only needs actual redirects.
       # An empty map lets identity-only bundles skip all deep rewrite passes.
       rewrite_aliases = Map.reject(base_aliases, fn {base, target} -> base == target end)
-      bundle = rewrite_external_refs(bundle, entry_base, rewrite_aliases)
 
       bundle =
         bundle
+        |> rewrite_external_refs(entry_base, rewrite_aliases, :schema)
+        |> put_context_document(document, entry_resource, base_uri, rewrite_aliases)
         |> put_external_resources(external_resources, rewrite_aliases)
         |> put_reachable_anchors(reachable_anchors, rewrite_aliases)
 
@@ -87,8 +87,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp put_bundle_base_uri(bundle, _base_uri), do: bundle
 
-  defp resolve_base_from_id(%{"$id" => id}, base), do: URIUtil.resolve(base, id)
-  defp resolve_base_from_id(_schema, base), do: base
+  defp resolve_base_from_id(%{"$id" => id}, base),
+    do: base |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
+  defp resolve_base_from_id(_schema, base), do: URIUtil.strip_empty_fragment(base)
 
   defp put_entry_base_uri(bundle, entry_schema, inherited_base) do
     case resolve_base_from_id(entry_schema, inherited_base) do
@@ -108,12 +109,18 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp validate_generated_defs(_bundle), do: :ok
 
-  defp put_context_document(bundle, document, entry_resource, _base_uri) when document == entry_resource do
+  defp put_context_document(bundle, document, entry_resource, _base_uri, _base_aliases)
+       when document == entry_resource do
     bundle
   end
 
-  defp put_context_document(bundle, document, _entry_resource, base_uri) when is_map(document) do
-    context_document = put_effective_base_uri(document, base_uri)
+  defp put_context_document(bundle, document, _entry_resource, base_uri, base_aliases)
+       when is_map(document) do
+    context_document =
+      document
+      |> rewrite_external_refs(base_uri, base_aliases, :document)
+      |> put_effective_base_uri(base_uri)
+
     put_generated_defs(bundle, %{@context_definition_key => context_document})
   end
 
@@ -375,7 +382,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       Map.has_key?(state.external_resources, base) ->
         state
 
-      is_binary(fragment) and not String.starts_with?(fragment, "/") ->
+      is_binary(fragment) and not URIUtil.pointer_fragment?(fragment) ->
         reachable_anchors = Map.put(state.reachable_anchors, canonical_uri, {base, target_base, target})
         %{state | reachable_anchors: reachable_anchors}
 
@@ -437,19 +444,19 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     {:ok, resource, inherited_base}
   end
 
-  defp find_resource_target(resource, inherited_base, _effective_base, "/" <> _ = fragment, _state) do
-    case ResourceContext.resolve(resource, inherited_base, fragment) do
-      {:ok, %{target: target, inherited_base: target_base}} -> {:ok, target, target_base}
-      :error -> nil
-    end
-  end
+  defp find_resource_target(resource, inherited_base, effective_base, fragment, state) do
+    if URIUtil.pointer_fragment?(fragment) do
+      case ResourceContext.resolve(resource, inherited_base, fragment) do
+        {:ok, %{target: target, inherited_base: target_base}} -> {:ok, target, target_base}
+        :error -> nil
+      end
+    else
+      anchor_uri = URIUtil.join_fragment(effective_base, fragment)
 
-  defp find_resource_target(_resource, _inherited_base, effective_base, fragment, state) do
-    anchor_uri = URIUtil.join_fragment(effective_base, fragment)
-
-    case Map.get(state.anchors, anchor_uri) do
-      nil -> find_fallback_anchor(anchor_uri, state)
-      {target, inherited_base} -> {:ok, target, inherited_base}
+      case Map.get(state.anchors, anchor_uri) do
+        nil -> find_fallback_anchor(anchor_uri, state)
+        {target, inherited_base} -> {:ok, target, inherited_base}
+      end
     end
   end
 
@@ -524,13 +531,10 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp entry_pointer_fragment(""), do: nil
   defp entry_pointer_fragment("#"), do: nil
-  defp entry_pointer_fragment("#/" <> rest), do: "/" <> rest
-  defp entry_pointer_fragment("/" <> rest), do: "/" <> rest
+  defp entry_pointer_fragment("/" <> _ = entry), do: entry
   defp entry_pointer_fragment(entry) when is_binary(entry) do
-    case URIUtil.split_fragment(entry) do
-      {_base, "/" <> rest} -> "/" <> rest
-      _ -> nil
-    end
+    fragment = URIUtil.fragment(entry)
+    if URIUtil.pointer_fragment?(fragment), do: fragment, else: nil
   end
   defp entry_pointer_fragment(_entry), do: nil
 
@@ -555,12 +559,30 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp base_uri_or_original(base_uri, _original_base) when is_binary(base_uri), do: base_uri
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
-  defp rewrite_external_refs(value, _current_base, base_aliases) when map_size(base_aliases) == 0 do
+  defp rewrite_external_refs(value, _current_base, base_aliases, _role) when map_size(base_aliases) == 0 do
     value
   end
 
-  defp rewrite_external_refs(schema, current_base, base_aliases) when is_map(schema) do
-    new_base = URIUtil.resolve(current_base, Map.get(schema, "$id"))
+  defp rewrite_external_refs(schemas, current_base, base_aliases, :schema_map) when is_map(schemas) do
+    Map.new(schemas, fn {name, value} ->
+      {name, rewrite_external_refs(value, current_base, base_aliases, :schema)}
+    end)
+  end
+
+  defp rewrite_external_refs(dependencies, current_base, base_aliases, :dependencies_map)
+       when is_map(dependencies) do
+    Map.new(dependencies, fn
+      {name, value} when is_map(value) ->
+        {name, rewrite_external_refs(value, current_base, base_aliases, :schema)}
+
+      {name, value} ->
+        {name, value}
+    end)
+  end
+
+  defp rewrite_external_refs(schema, current_base, base_aliases, role) when is_map(schema) do
+    schema_context? = role == :schema or SchemaTraversal.schema_candidate?(schema)
+    new_base = resolve_base_from_id(schema, current_base)
 
     schema
     |> Enum.map(fn
@@ -568,16 +590,21 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         {keyword, rewrite_external_ref(ref, new_base, base_aliases)}
 
       {key, value} ->
-        {key, rewrite_external_refs(value, new_base, base_aliases)}
+        if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
+          {key, value}
+        else
+          child_role = if schema_context?, do: SchemaTraversal.document_child_role(key), else: :document
+          {key, rewrite_external_refs(value, new_base, base_aliases, child_role)}
+        end
     end)
     |> Map.new()
   end
 
-  defp rewrite_external_refs(list, current_base, base_aliases) when is_list(list) do
-    Enum.map(list, &rewrite_external_refs(&1, current_base, base_aliases))
+  defp rewrite_external_refs(list, current_base, base_aliases, role) when is_list(list) do
+    Enum.map(list, &rewrite_external_refs(&1, current_base, base_aliases, role))
   end
 
-  defp rewrite_external_refs(value, _current_base, _base_aliases), do: value
+  defp rewrite_external_refs(value, _current_base, _base_aliases, _role), do: value
 
   defp rewrite_external_ref(ref, current_base, base_aliases) do
     resolved = URIUtil.resolve(current_base, ref)
@@ -602,7 +629,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       |> Map.new(fn {{base, document}, index} ->
         document =
           document
-          |> rewrite_external_refs(base, base_aliases)
+          |> rewrite_external_refs(base, base_aliases, :document)
           |> mount_resource_document(base)
 
         {"#{@external_definition_prefix}_#{index}", document}
@@ -635,7 +662,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       |> Enum.sort_by(fn {uri, _target} -> uri end)
       |> Enum.with_index(1)
       |> Map.new(fn {{_uri, {base, target_base, target}}, index} ->
-        target = rewrite_external_refs(target, target_base, base_aliases)
+        target = rewrite_external_refs(target, target_base, base_aliases, :schema)
         {"#{@anchor_definition_prefix}_#{index}", put_anchor_base_uri(target, base, bundle_base)}
       end)
 

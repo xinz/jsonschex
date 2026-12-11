@@ -129,6 +129,11 @@ At a high level:
 4. Compile the remote schema and merge its registry into the root context.
 5. Continue validation from the referenced fragment, if any.
 
+A loader asked for `https://fetch.example/tree.json` may return a schema whose `$id` is `https://schemas.example/tree.json`.
+If a nested reference uses `https://fetch.example/tree.json#pick` again, JSONSchex reuses the loaded resource and looks up `#pick` under its canonical `$id`.
+In Draft 2020-12, if that name was declared with `$dynamicAnchor`, `$dynamicRef` selects the outermost matching dynamic anchor in the caller's scope. A plain `$anchor` stays static.
+This reuse is local to the reference traversal; separate `validate/2` or `valid?/2` calls do not share this cache.
+
 ## :base_uri option and $id interaction
 
 Understanding how `:base_uri` and `$id` interact is crucial for correct reference resolution:
