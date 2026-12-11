@@ -180,35 +180,32 @@ defmodule JSONSchex.Validator.Reference do
   end
 
   def resolve_dynamic_ref(
-        %{ref: ref_string, anchor: anchor, resolved_uri: resolved_uri},
+        %{ref: ref_string, anchor: anchor, resolved_uri: <<"#", _::binary>> = resolved_uri},
         %ValidationContext{
           source_id: source_id,
           resource_defs: resource_defs,
           root_schema: %Schema{defs: defs}
         } = validation_context
       )
+      when is_binary(anchor) and (is_nil(source_id) or source_id == "") do
+    lookup_defs = if is_map(resource_defs), do: resource_defs, else: defs
+    resolve_compiled_dynamic_ref(ref_string, anchor, resolved_uri, lookup_defs, validation_context)
+  end
+
+  def resolve_dynamic_ref(
+        %{ref: ref_string, anchor: anchor, resolved_uri: <<"#", _::binary>>},
+        validation_context
+      )
+      when is_binary(anchor) do
+    resolve_dynamic_ref(ref_string, validation_context)
+  end
+
+  def resolve_dynamic_ref(
+        %{ref: ref_string, anchor: anchor, resolved_uri: resolved_uri},
+        %ValidationContext{root_schema: %Schema{defs: defs}} = validation_context
+      )
       when is_binary(anchor) and is_binary(resolved_uri) do
-    bare_fragment? = String.starts_with?(resolved_uri, "#")
-
-    if bare_fragment? and not empty_base?(source_id) do
-      resolve_dynamic_ref(ref_string, validation_context)
-    else
-      lookup_defs = if is_map(resource_defs) and bare_fragment?, do: resource_defs, else: defs
-
-      case lookup_defs do
-        %{^resolved_uri => %Schema{dynamic_anchor: ^anchor} = static_schema} ->
-          resolve_dynamic_anchor_target(
-            ref_string,
-            anchor,
-            resolved_uri,
-            static_schema,
-            validation_context
-          )
-
-        _ ->
-          resolve_dynamic_ref(ref_string, validation_context)
-      end
-    end
+    resolve_compiled_dynamic_ref(ref_string, anchor, resolved_uri, defs, validation_context)
   end
 
   def resolve_dynamic_ref(%{ref: ref_string}, validation_context) do
@@ -235,6 +232,28 @@ defmodule JSONSchex.Validator.Reference do
 
       _ ->
         resolve_dynamic_ref_fallback(ref_string, anchor, validation_context)
+    end
+  end
+
+  defp resolve_compiled_dynamic_ref(
+         ref_string,
+         anchor,
+         resolved_uri,
+         lookup_defs,
+         validation_context
+       ) do
+    case lookup_defs do
+      %{^resolved_uri => %Schema{dynamic_anchor: ^anchor} = static_schema} ->
+        resolve_dynamic_anchor_target(
+          ref_string,
+          anchor,
+          resolved_uri,
+          static_schema,
+          validation_context
+        )
+
+      _ ->
+        resolve_dynamic_ref(ref_string, validation_context)
     end
   end
 
