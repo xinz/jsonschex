@@ -151,7 +151,7 @@ defmodule JSONSchex.Test.URIUtil do
     end
   end
 
-  test "fragment_to_ref and normalize_pointer_ref rewrite only a leading encoded slash" do
+  test "fragment_to_ref prefixes a fragment with # without rewriting percent-encoding" do
     fragment_cases = [
       {nil, "#"},
       {"", "#"},
@@ -159,33 +159,34 @@ defmodule JSONSchex.Test.URIUtil do
       {"#/$defs/value", "##/$defs/value"},
       {"pick", "#pick"},
       {"/$defs/value", "#/$defs/value"},
-      {"%2F", "#/"},
-      {"%2f", "#/"},
-      {"%2F$defs/value", "#/$defs/value"},
-      {"%2f$defs%2F%252F", "#/$defs%2F%252F"},
+      {"%2F", "#%2F"},
+      {"%2f", "#%2f"},
+      {"%2F$defs/value", "#%2F$defs/value"},
+      {"%2f$defs%2F%252F", "#%2f$defs%2F%252F"},
       {"%252F", "#%252F"}
     ]
 
     for {fragment, expected} <- fragment_cases do
       assert URIUtil.fragment_to_ref(fragment) === expected
     end
+  end
 
-    pointer_cases = [
+  test "strip_empty_fragment removes only a trailing empty fragment delimiter" do
+    cases = [
+      {nil, nil},
       {"", ""},
-      {"#", "#"},
-      {"/$defs/value", "/$defs/value"},
-      {"#/$defs/value", "#/$defs/value"},
-      {"#pick", "#pick"},
-      {"#%2F", "#/"},
-      {"#%2f", "#/"},
-      {"#%2F$defs/value", "#/$defs/value"},
-      {"#%2f$defs%2F%252F", "#/$defs%2F%252F"},
-      {"#%252F", "#%252F"},
-      {"https://example.com/schema#%2f$defs/value", "https://example.com/schema#%2f$defs/value"}
+      {"#", ""},
+      {"##", "##"},
+      {"#meta", "#meta"},
+      {"https://schemas.example/r", "https://schemas.example/r"},
+      {"https://schemas.example/r#", "https://schemas.example/r"},
+      {"https://schemas.example/r#meta", "https://schemas.example/r#meta"},
+      {"https://schemas.example/r##", "https://schemas.example/r##"},
+      {"https://schemas.example/r?x=1#", "https://schemas.example/r?x=1"}
     ]
 
-    for {ref, expected} <- pointer_cases do
-      assert URIUtil.normalize_pointer_ref(ref) === expected
+    for {uri, expected} <- cases do
+      assert URIUtil.strip_empty_fragment(uri) === expected
     end
   end
 

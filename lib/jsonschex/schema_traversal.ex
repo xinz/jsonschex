@@ -16,6 +16,83 @@ defmodule JSONSchex.SchemaTraversal do
   @definition_keywords ["$defs", "definitions"]
   @conditional_keywords ["if", "then", "else"]
 
+  @document_schema_map_keywords @schema_map_keywords ++ @definition_keywords
+  @document_single_schema_keywords @single_schema_keywords ++ @conditional_keywords ++ ["additionalItems"]
+  @string_value_keywords ~w(
+    $id $schema $ref $dynamicRef $anchor $dynamicAnchor $comment
+    type title description format pattern contentEncoding contentMediaType
+  )
+  @numeric_value_keywords ~w(
+    minimum maximum exclusiveMinimum exclusiveMaximum multipleOf
+    minLength maxLength minItems maxItems minContains maxContains
+    minProperties maxProperties
+  )
+  @list_value_keywords ~w(required enum examples)
+  @boolean_value_keywords ~w(uniqueItems readOnly writeOnly deprecated)
+  @unrestricted_value_keywords ~w(const default)
+
+  @doc false
+  def instance_annotation?("const", _value), do: true
+  def instance_annotation?("default", _value), do: true
+  def instance_annotation?("examples", value), do: is_list(value)
+  def instance_annotation?("enum", value), do: is_list(value)
+  def instance_annotation?(_key, _value), do: false
+
+  @doc false
+  def document_child_role("dependencies"), do: :dependencies_map
+  def document_child_role(key) when key in @document_schema_map_keywords, do: :schema_map
+
+  def document_child_role(key)
+      when key in @schema_list_keywords or key in @document_single_schema_keywords,
+      do: :schema
+
+  def document_child_role(_key), do: :document
+
+  @doc false
+  def schema_candidate?(map) when is_map(map) do
+    Enum.any?(map, fn
+      {key, value} when key in @string_value_keywords ->
+        is_binary(value) or (key == "type" and is_list(value))
+
+      {key, value} when key in @document_schema_map_keywords or key == "dependencies" ->
+        schema_map_candidate?(key, value)
+
+      {"dependentRequired", value} ->
+        is_map(value) and Enum.all?(value, fn {_k, v} -> is_list(v) end)
+
+      {"$vocabulary", value} ->
+        is_map(value) and Enum.all?(value, fn {_k, v} -> is_boolean(v) end)
+
+      {key, value} when key in @schema_list_keywords or key in @list_value_keywords ->
+        is_list(value)
+
+      {key, value} when key in @document_single_schema_keywords ->
+        is_map(value) or is_boolean(value) or (key == "items" and is_list(value))
+
+      {key, value} when key in @numeric_value_keywords ->
+        is_number(value)
+
+      {key, value} when key in @boolean_value_keywords ->
+        is_boolean(value)
+
+      {key, _value} when key in @unrestricted_value_keywords ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
+  def schema_candidate?(_), do: false
+
+  defp schema_map_candidate?(keyword, value) when is_map(value) do
+    Enum.all?(value, fn {_name, child} ->
+      is_map(child) or is_boolean(child) or (keyword == "dependencies" and is_list(child))
+    end)
+  end
+
+  defp schema_map_candidate?(_keyword, _value), do: false
+
   @doc false
   def active_subschemas(schema) when is_map(schema) do
     single_subschemas = schemas_at_keys(schema, @single_schema_keywords)

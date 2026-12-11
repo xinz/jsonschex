@@ -369,8 +369,8 @@ defmodule JSONSchex.Compiler do
     do: {init_base, context_document}
 
   defp enter_entry_scope(%{"$ref" => _}, context, "draft7"), do: context
-  defp enter_entry_scope(%{"$id" => id} = schema, {base, resource}, _draft) when is_binary(id) do
-    new_base = resolve_uri(base, id)
+  defp enter_entry_scope(%{"$id" => id} = schema, {base, resource}, draft) when is_binary(id) do
+    new_base = resolve_uri(base, id, draft)
     id_base = URIUtil.base(id)
 
     # IDs without a base stay within the enclosing resource, even when URI
@@ -453,11 +453,9 @@ defmodule JSONSchex.Compiler do
   end
 
   defp resolve_refs(raw_schema, refs, vocabs, ctx, base_uri, local_defs) do
-    {pointers, ref_aliases} = normalize_ref_batch(refs)
-
-    ExJSONPointer.batch_resolve_reduce(raw_schema, pointers, %{}, fn pointer, result, acc ->
+    ExJSONPointer.batch_resolve_reduce(raw_schema, refs, %{}, fn pointer, result, acc ->
       case result do
-        {:ok, fragment} ->
+        {:ok, fragment} when is_map(fragment) or is_boolean(fragment) ->
           {parent_base, resource} =
             case ResourceContext.resolve(raw_schema, base_uri, URIUtil.fragment(pointer), draft: ctx.draft) do
               {:ok, %{inherited_base: inherited_base, resource: resource}} -> {inherited_base, resource}
@@ -471,37 +469,15 @@ defmodule JSONSchex.Compiler do
               local_refs = if resource === fragment, do: compiled_sub.local_refs, else: %{}
               compiled_sub = %{compiled_sub | raw: resource, local_refs: local_refs}
 
-              put_resolved_refs(acc, pointer, compiled_sub, ref_aliases)
+              Map.put(acc, pointer, compiled_sub)
 
             _ ->
               acc
           end
 
-        {:error, _reason} ->
+        _ ->
           acc
       end
-    end)
-  end
-
-  defp normalize_ref_batch(refs) do
-    if Enum.any?(refs, &(URIUtil.normalize_pointer_ref(&1) != &1)) do
-      aliases =
-        Enum.reduce(refs, %{}, fn ref, acc ->
-          pointer = URIUtil.normalize_pointer_ref(ref)
-          Map.update(acc, pointer, [ref], &[ref | &1])
-        end)
-
-      {Map.keys(aliases), aliases}
-    else
-      {refs, nil}
-    end
-  end
-
-  defp put_resolved_refs(acc, pointer, compiled_sub, nil), do: Map.put(acc, pointer, compiled_sub)
-
-  defp put_resolved_refs(acc, pointer, compiled_sub, aliases) do
-    Enum.reduce(Map.fetch!(aliases, pointer), acc, fn ref, inner_acc ->
-      Map.put(inner_acc, ref, compiled_sub)
     end)
   end
 
@@ -509,7 +485,7 @@ defmodule JSONSchex.Compiler do
   # Resolve the pointer first: escaped keys or containing-document definitions
   # may select a different target than the local registry's spelling suggests.
   defp compile_ref_target(fragment, ref, base_uri, vocabs, ctx, local_defs) when is_map(fragment) do
-    base = resolve_uri(base_uri, Map.get(fragment, "$id"))
+    base = resolve_uri(base_uri, Map.get(fragment, "$id"), ctx.draft)
 
     case Map.get(local_defs, ref) do
       %Schema{source_id: ^base, raw: raw} = compiled when raw === fragment ->
@@ -520,8 +496,9 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp compile_ref_target(fragment, _ref, base_uri, vocabs, ctx, _local_defs),
-    do: compile_schema_node(fragment, base_uri, vocabs, ctx)
+  defp compile_ref_target(fragment, _ref, base_uri, vocabs, ctx, _local_defs)
+       when is_boolean(fragment),
+       do: compile_schema_node(fragment, base_uri, vocabs, ctx)
 
   defp compile_schema_node(true, _id, _vocabs, ctx) do
     {:ok,
@@ -573,7 +550,7 @@ defmodule JSONSchex.Compiler do
       end
 
     declared_id = Map.get(effective_schema, "$id")
-    base = resolve_uri(parent_base, declared_id)
+    base = resolve_uri(parent_base, declared_id, ctx.draft)
     dynamic_anchor = Map.get(effective_schema, "$dynamicAnchor")
     owner_id =
       if is_binary(declared_id) and URIUtil.base(declared_id) != "" do
@@ -612,11 +589,14 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp resolve_uri(parent, id), do: URIUtil.resolve(parent, id)
+  defp resolve_uri(parent, id, "draft2020_12"),
+    do: parent |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
+
+  defp resolve_uri(parent, id, _draft), do: URIUtil.resolve(parent, id)
 
   defp compile_local_defs(_schema, _base, _vocabs, %{draft: "draft7"}), do: {:ok, %{}, %{}}
 
-  defp compile_local_defs(%{"$defs" => raw_defs}, base, vocabs, ctx) do
+  defp compile_local_defs(%{"$defs" => raw_defs}, base, vocabs, ctx) when is_map(raw_defs) do
     Enum.reduce_while(raw_defs, {:ok, %{}, []}, fn {key, sub}, {:ok, acc, aliases} ->
       case compile_schema_node(sub, base, vocabs, ctx) do
         {:ok, compiled_sub} ->
@@ -637,6 +617,16 @@ defmodule JSONSchex.Compiler do
       {:ok, defs, aliases} -> {:ok, defs, canonical_local_refs(defs, aliases)}
       {:error, _} = error -> error
     end
+  end
+
+  defp compile_local_defs(%{"$defs" => invalid}, _base, _vocabs, _ctx) do
+    {:error,
+     %Error{
+       rule: :invalid_keyword_value,
+       path: ["$defs"],
+       value: invalid,
+       context: %ErrorContext{contrast: "object", input: invalid}
+     }}
   end
 
   defp compile_local_defs(_schema, _base, _vocabs, _ctx), do: {:ok, %{}, %{}}

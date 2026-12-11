@@ -68,26 +68,32 @@ defmodule JSONSchex.Types do
     and resource-local pointer cache) that changes as validation descends
     through `$id` boundaries.
     """
+    @type scope_entry :: String.t() | {String.t(), map()}
     @type t :: %__MODULE__{
             root_schema: JSONSchex.Types.Schema.t(),
-            scope_stack: list(String.t()),
+            scope_stack: list(scope_entry()),
             source_id: String.t() | nil,
             raw: map() | nil,
             owner_id: term() | nil,
-            local_refs: map()
+            local_refs: map(),
+            resource_defs: map() | nil
           }
     defstruct [
       :root_schema,
       :source_id,
       :raw,
       :owner_id,
+      :resource_defs,
       local_refs: %{},
       scope_stack: []
     ]
 
     @doc false
-    # `scope_stack` tracks entered resource base URIs innermost-first for
-    # Draft 2020-12 `$dynamicRef` lookup (`base <> "#" <> anchor`). An anonymous
+    # `scope_stack` tracks entered resource scopes innermost-first for
+    # Draft 2020-12 `$dynamicRef` lookup (`base <> "#" <> anchor`). Normal
+    # named scopes store their base URI string; isolated loaded resources
+    # with empty bases store `{base_uri, defs}` so their anchors never
+    # collide with an anonymous root in the shared registry. An anonymous
     # root (`source_id: nil`) normalizes to `""` so root `$dynamicAnchor`
     # entries registered under `"#<anchor>"` in `defs` participate as the
     # outermost dynamic scope, matching explicit empty `""` bases.

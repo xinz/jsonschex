@@ -7,20 +7,22 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     base_uri = Keyword.get(opts, :base_uri)
     {owner, registry} = initial_registry(schema, base_uri, opts)
 
-    do_scan_schema(schema, base_uri, owner, {registry, MapSet.new()})
-    |> finish()
+    schema
+    |> do_scan_schema(base_uri, owner, {registry, MapSet.new()})
+    |> to_scan_result()
   end
 
   def scan_document(document, base_uri, opts) do
     {owner, registry} = initial_registry(document, base_uri, opts)
 
-    do_scan_document(document, base_uri, owner, {registry, MapSet.new()})
-    |> finish()
+    document
+    |> do_scan_document(base_uri, owner, {registry, MapSet.new()}, :document)
+    |> to_scan_result()
   end
 
   defp do_scan_schema(schema, base_uri, owner, {registry, refs}) when is_map(schema) do
     current_id = Map.get(schema, "$id")
-    new_base_uri = URIUtil.resolve(base_uri, current_id) || ""
+    new_base_uri = base_uri |> URIUtil.resolve(current_id) |> URIUtil.strip_empty_fragment() || ""
     owner = update_resource_owner(schema, current_id, base_uri, new_base_uri, owner)
 
     registry =
@@ -44,10 +46,28 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp do_scan_schema(_value, _base_uri, _owner, acc), do: acc
 
-  defp do_scan_document(schema, base_uri, owner, {registry, refs}) when is_map(schema) do
+  defp do_scan_document(schemas, base_uri, owner, acc, :schema_map) when is_map(schemas) do
+    # Keys in `$defs`, `properties`, etc. are arbitrary names rather than schema keywords.
+    Enum.reduce(schemas, acc, fn {_name, schema}, inner_acc ->
+      do_scan_document(schema, base_uri, owner, inner_acc, :schema)
+    end)
+  end
+
+  defp do_scan_document(dependencies, base_uri, owner, acc, :dependencies_map) when is_map(dependencies) do
+    Enum.reduce(dependencies, acc, fn
+      {_name, dep}, inner_acc when is_map(dep) ->
+        do_scan_document(dep, base_uri, owner, inner_acc, :schema)
+
+      _entry, inner_acc ->
+        inner_acc
+    end)
+  end
+
+  defp do_scan_document(schema, base_uri, owner, {registry, refs}, role) when is_map(schema) do
+    schema_context? = role == :schema or SchemaTraversal.schema_candidate?(schema)
     current_id = Map.get(schema, "$id")
     new_base_uri = if is_binary(current_id), do: URIUtil.resolve(base_uri, current_id), else: base_uri
-    new_base_uri = new_base_uri || ""
+    new_base_uri = URIUtil.strip_empty_fragment(new_base_uri) || ""
     owner = update_resource_owner(schema, current_id, base_uri, new_base_uri, owner)
 
     registry =
@@ -64,16 +84,23 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
     refs = collect_refs(schema, refs)
 
-    Enum.reduce(schema, {registry, refs}, fn {_key, value}, acc ->
-      do_scan_document(value, new_base_uri, owner, acc)
+    Enum.reduce(schema, {registry, refs}, fn {key, value}, acc ->
+      if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
+        acc
+      else
+        child_role = if schema_context?, do: SchemaTraversal.document_child_role(key), else: :document
+        do_scan_document(value, new_base_uri, owner, acc, child_role)
+      end
     end)
   end
 
-  defp do_scan_document(list, base_uri, owner, acc) when is_list(list) do
-    Enum.reduce(list, acc, fn item, inner_acc -> do_scan_document(item, base_uri, owner, inner_acc) end)
+  defp do_scan_document(list, base_uri, owner, acc, role) when is_list(list) do
+    Enum.reduce(list, acc, fn item, inner_acc ->
+      do_scan_document(item, base_uri, owner, inner_acc, role)
+    end)
   end
 
-  defp do_scan_document(_value, _base_uri, _owner, acc), do: acc
+  defp do_scan_document(_value, _base_uri, _owner, acc, _role), do: acc
 
   defp update_resource_owner(_schema, _id, _parent_base, _resolved_base, nil), do: nil
 
@@ -101,11 +128,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   # Store raw entries directly; callers requesting provenance get a parallel
   # registry updated at the same point, with the same duplicate precedence.
   defp put_scope(registry, id, schema, nil), do: Map.put(registry, id, schema)
+
   defp put_scope({registry, contexts}, id, schema, owner),
     do: {Map.put(registry, id, schema), Map.put(contexts, id, owner)}
 
-  defp finish({registry, refs}) when is_map(registry), do: {registry, refs}
-  defp finish({{registry, contexts}, refs}), do: {registry, refs, contexts}
+  defp to_scan_result({registry, refs}) when is_map(registry), do: {registry, refs}
+  defp to_scan_result({{registry, contexts}, refs}), do: {registry, refs, contexts}
 
   defp collect_refs(schema, refs) do
     refs = collect_ref(Map.get(schema, "$ref"), refs)
@@ -117,8 +145,11 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp register_anchor(acc, schema, owner, keyword, base_uri) do
     case Map.get(schema, keyword) do
-      anchor when is_binary(anchor) -> put_scope(acc, base_uri <> "#" <> anchor, schema, owner)
-      _ -> acc
+      anchor when is_binary(anchor) ->
+        put_scope(acc, URIUtil.resource_base(base_uri) <> "#" <> anchor, schema, owner)
+
+      _ ->
+        acc
     end
   end
 end

@@ -183,6 +183,511 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
     assert get_in(resolved, ["components", "schemas", "Entry"]) == %{"const" => "percent"}
   end
 
+  test "cold and cached remote $dynamicRef with relative loader base_uri cannot borrow caller anchors" do
+    remote = %{
+      document: %{"properties" => %{"child" => %{"$dynamicRef" => @retrieval <> "#pick"}}},
+      base_uri: "relative/remote.json"
+    }
+
+    cold_root = %{
+      "$dynamicRef" => @retrieval <> "#pick",
+      "$defs" => %{"outer" => %{"$dynamicAnchor" => "pick", "const" => "outer"}}
+    }
+
+    cold = compile_with_loader(cold_root, remote)
+
+    assert {:error, [%{rule: :dynamicRef, path: [], context: %{contrast: "ref_not_found", input: "#pick"}}]} =
+             validate_both(cold, "outer")
+
+    cached_root = %{
+      "$ref" => @retrieval,
+      "$defs" => %{"outer" => %{"$dynamicAnchor" => "pick", "const" => "outer"}}
+    }
+
+    cached = compile_with_loader(cached_root, remote)
+
+    assert {:error, [%{rule: :dynamicRef, path: ["child"], context: %{contrast: "ref_not_found", input: "#pick"}}]} =
+             validate_both(cached, %{"child" => "outer"})
+  end
+
+  test "a relative-base remote cannot borrow bare anchors from an anonymous caller or a sibling retrieval URI" do
+    r1 = "https://fetch.example/r1"
+    r2 = "https://fetch.example/r2"
+
+    root = %{
+      "$defs" => %{"outer" => %{"$dynamicAnchor" => "pick", "const" => "outer"}},
+      "properties" => %{
+        "first" => %{"$ref" => r1},
+        "second" => %{"$dynamicRef" => r2 <> "#pick"},
+        "local_missing" => %{"$ref" => r2}
+      }
+    }
+
+    loader = fn
+      ^r1 ->
+        {:ok,
+         %{
+           document: %{
+             "$defs" => %{"a" => %{"$dynamicAnchor" => "pick", "const" => "from-r1"}},
+             "$ref" => "#pick"
+           },
+           base_uri: "relative/shared.json"
+         }}
+
+      ^r2 ->
+        {:ok,
+         %{
+           document: %{"$ref" => "#pick"},
+           base_uri: "relative/other.json"
+         }}
+
+      uri ->
+        flunk("Unexpected loader URI: #{uri}")
+    end
+
+    assert {:ok, compiled} = JSONSchex.compile(root, draft: "draft2020_12", loader: loader)
+    assert :ok = validate_local(compiled, %{"first" => "from-r1"})
+
+    assert {:error, [%{rule: :dynamicRef, path: ["second"], context: %{contrast: "ref_not_found", input: "#pick"}}]} =
+             validate_local(compiled, %{"first" => "from-r1", "second" => "outer"})
+
+    assert {:error, [%{rule: :ref, path: ["local_missing"], context: %{contrast: "ref_not_found", input: "#pick"}}]} =
+             validate_local(compiled, %{"local_missing" => "outer"})
+  end
+
+  test "explicit empty loader base_uri remains distinct from an anonymous caller in dynamic and static lookups" do
+    outer_defs = %{
+      "outer" => %{"$dynamicAnchor" => "pick", "$ref" => "#/$defs/outer_val"},
+      "outer_val" => %{"const" => "outer"},
+      "value" => %{"const" => "caller"},
+      "%2F" => %{"const" => "caller-pct"}
+    }
+
+    # Direct cold $dynamicRef to empty-base remote
+    cold =
+      compile_with_loader(
+        %{"$dynamicRef" => @retrieval <> "#pick", "$defs" => outer_defs},
+        %{document: %{"$dynamicAnchor" => "pick", "const" => "remote"}, base_uri: ""}
+      )
+
+    assert :ok = validate_both(cold, "outer")
+
+    assert {:error, [%{rule: :const, path: [], context: %{contrast: "outer"}}]} =
+             validate_both(cold, "remote")
+
+    # Multi-hop from inside empty-base remote (local #pick, retrieval R#pick, and conflicting $defs)
+    multi_hop_remote = %{
+      document: %{
+        "$defs" => %{
+          "inner" => %{"$dynamicAnchor" => "pick", "const" => "remote"},
+          "outer_val" => %{"const" => "remote-shadow"},
+          "value" => %{"const" => "remote-val"},
+          "%2F" => %{"const" => "remote-pct"}
+        },
+        "properties" => %{
+          "local_dyn" => %{"$dynamicRef" => "#pick"},
+          "uri_dyn" => %{"$dynamicRef" => @retrieval <> "#pick"},
+          "plain_ptr" => %{"$ref" => @retrieval <> "#/$defs/value"},
+          "pct_ptr" => %{"$ref" => @retrieval <> "#%2f$defs%2F%252F"}
+        }
+      },
+      base_uri: ""
+    }
+
+    multi_hop = compile_with_loader(%{"$ref" => @retrieval, "$defs" => outer_defs}, multi_hop_remote)
+
+    for {key, expected} <- [
+          {"local_dyn", "outer"},
+          {"uri_dyn", "outer"},
+          {"plain_ptr", "remote-val"},
+          {"pct_ptr", "remote-pct"}
+        ] do
+      assert :ok = validate_both(multi_hop, %{key => expected})
+
+      assert {:error, [%{rule: :const, path: [^key], context: %{contrast: ^expected}}]} =
+               validate_both(multi_hop, %{key => "wrong"})
+    end
+
+    # Static plain $anchor inside empty-base remote must not be hijacked by anonymous caller
+    static_remote = %{
+      document: %{
+        "$defs" => %{"target" => %{"$anchor" => "pick", "const" => "remote"}},
+        "properties" => %{
+          "local_ref" => %{"$ref" => "#pick"},
+          "local_dyn" => %{"$dynamicRef" => "#pick"},
+          "uri_dyn" => %{"$dynamicRef" => @retrieval <> "#pick"}
+        }
+      },
+      base_uri: ""
+    }
+
+    static_compiled = compile_with_loader(%{"$ref" => @retrieval, "$defs" => outer_defs}, static_remote)
+
+    for key <- ["local_ref", "local_dyn", "uri_dyn"] do
+      assert :ok = validate_both(static_compiled, %{key => "remote"})
+
+      assert {:error, [%{rule: :const, path: [^key], context: %{contrast: "remote"}}]} =
+               validate_both(static_compiled, %{key => "outer"})
+    end
+  end
+
+  test "empty-base remote $dynamicAnchor wins over inner named resource when anonymous root has none" do
+    r1 = "https://fetch.example/r1"
+    r2 = "https://fetch.example/r2"
+
+    root = %{"$ref" => r1}
+
+    loader = fn
+      ^r1 ->
+        {:ok,
+         %{
+           document: %{
+             "$defs" => %{
+               "mid" => %{"$dynamicAnchor" => "pick", "$ref" => "#other"},
+               "other" => %{"$anchor" => "other", "const" => "from-r1"}
+             },
+             "$ref" => r2
+           },
+           base_uri: ""
+         }}
+
+      ^r2 ->
+        {:ok,
+         %{
+           "$id" => "https://schemas.example/r2",
+           "$defs" => %{"inner" => %{"$dynamicAnchor" => "pick", "const" => "from-r2"}},
+           "$dynamicRef" => "#pick"
+         }}
+
+      uri ->
+        flunk("Unexpected loader URI: #{uri}")
+    end
+
+    assert {:ok, compiled} = JSONSchex.compile(root, draft: "draft2020_12", loader: loader)
+    assert :ok = validate_local(compiled, "from-r1")
+
+    assert {:error, [%{rule: :const, path: [], context: %{contrast: "from-r1"}}]} =
+             validate_local(compiled, "from-r2")
+  end
+
+  test "non-schema $ref targets in examples do not crash compile_fragment and return invalid_schema at runtime" do
+    for pointer <- ["#/title", "#%2Ftitle"] do
+      doc = %{"type" => "object", "title" => "sample", "examples" => [%{"$ref" => pointer}]}
+
+      assert {:ok, direct} = JSONSchex.compile(doc)
+      assert :ok = validate_local(direct, %{})
+
+      assert {:ok, fragment} = JSONSchex.compile_fragment(doc, entry: "#")
+      assert :ok = validate_local(fragment, %{})
+      assert {:error, [%{rule: :type}]} = validate_local(fragment, "sample")
+
+      runtime_doc = %{"title" => "sample", "$ref" => pointer}
+      assert {:ok, compiled_runtime} = JSONSchex.compile(runtime_doc)
+
+      assert {:error, [%{rule: :ref, context: %{contrast: "invalid_schema", input: ^pointer}}]} =
+               validate_local(compiled_runtime, %{})
+    end
+
+    for pointer <- ["#/default", "#%2Fdefault"] do
+      object_doc = %{
+        "type" => "object",
+        "default" => %{"$defs" => false},
+        "examples" => [%{"$ref" => pointer}]
+      }
+
+      assert {:ok, direct_obj} = JSONSchex.compile(object_doc)
+      assert :ok = validate_local(direct_obj, %{"name" => "Ada"})
+      assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(direct_obj, "wrong")
+
+      assert {:ok, fragment_obj} = JSONSchex.compile_fragment(object_doc, entry: "#")
+      assert :ok = validate_local(fragment_obj, %{"name" => "Ada"})
+      assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(fragment_obj, "wrong")
+    end
+
+    assert {:error, %{rule: :invalid_keyword_value, path: ["$defs"], value: false}} =
+             JSONSchex.compile(%{"$defs" => false})
+  end
+
+  test "instance annotations do not register anchors in compile_fragment while properties named examples still do" do
+    doc = %{
+      "$schema" => "https://json-schema.org/draft/2020-12/schema",
+      "$defs" => %{"real" => %{"$anchor" => "ok", "type" => "object"}},
+      "properties" => %{"examples" => %{"$anchor" => "prop_ok", "type" => "integer"}},
+      "$ref" => "#ok",
+      "examples" => [%{"$anchor" => "ok"}, %{"$anchor" => "prop_ok"}],
+      "default" => %{"$anchor" => "ok"},
+      "const" => %{"name" => "Ada", "$anchor" => "ok"}
+    }
+
+    for compiled <- [
+          elem(JSONSchex.compile(Map.delete(doc, "const")), 1),
+          elem(JSONSchex.compile_fragment(Map.delete(doc, "const"), entry: "#"), 1)
+        ] do
+      assert :ok = validate_local(compiled, %{"name" => "Ada", "examples" => 7})
+      assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(compiled, "wrong")
+    end
+
+    prop_ref_doc = Map.put(Map.delete(doc, "const"), "$ref", "#prop_ok")
+    assert {:ok, prop_compiled} = JSONSchex.compile_fragment(prop_ref_doc, entry: "#")
+    assert :ok = validate_local(prop_compiled, 42)
+    assert {:error, [%{rule: :type, context: %{contrast: "integer"}}]} = validate_local(prop_compiled, "wrong")
+
+    draft7_doc = %{
+      "definitions" => %{"real" => %{"$id" => "#ok", "type" => "object"}},
+      "allOf" => [%{"$ref" => "#ok"}],
+      "examples" => [%{"$id" => "#ok", "type" => "string"}]
+    }
+
+    assert {:ok, draft7_fragment} = JSONSchex.compile_fragment(draft7_doc, entry: "#", draft: "draft7")
+    assert :ok = validate_local(draft7_fragment, %{"name" => "Ada"})
+    assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(draft7_fragment, "wrong")
+  end
+
+  test "empty and root-fragment references inside an empty-base remote target the remote itself" do
+    root = %{"$id" => "", "properties" => %{"start" => %{"$ref" => @retrieval}}}
+
+    for {draft, keyword} <- [
+          {"draft7", "$ref"},
+          {"draft2020_12", "$ref"},
+          {"draft2020_12", "$dynamicRef"}
+        ],
+        ref <- ["", "#"] do
+      remote = %{
+        document: %{
+          "type" => "object",
+          "properties" => %{"child" => %{keyword => ref}}
+        },
+        base_uri: ""
+      }
+
+      loader = fn
+        @retrieval -> {:ok, remote}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert {:ok, compiled} = JSONSchex.compile(root, draft: draft, loader: loader)
+      assert :ok = validate_local(compiled, %{"start" => %{"child" => %{}}})
+
+      assert {:error, [%{rule: :type, path: ["child", "start"], context: %{contrast: "object"}}]} =
+               validate_local(compiled, %{"start" => %{"child" => 42}})
+    end
+  end
+
+  test "Draft 7 relative $id subresource inside an empty-base remote resolves its own fragment ID" do
+    remote = %{
+      document: %{
+        "allOf" => [
+          %{
+            "$id" => "child.json",
+            "definitions" => %{"b" => %{"$id" => "#n", "const" => "remote"}},
+            "allOf" => [%{"$ref" => "#n"}]
+          }
+        ]
+      },
+      base_uri: ""
+    }
+
+    loader = fn
+      @retrieval -> {:ok, remote}
+      uri -> flunk("Unexpected loader URI: #{uri}")
+    end
+
+    for root <- [
+          %{
+            "definitions" => %{"a" => %{"$id" => "#n", "const" => "caller"}},
+            "allOf" => [%{"$ref" => @retrieval}]
+          },
+          %{"allOf" => [%{"$ref" => @retrieval}]}
+        ] do
+      assert {:ok, compiled} = JSONSchex.compile(root, draft: "draft7", loader: loader)
+      assert :ok = validate_local(compiled, "remote")
+
+      assert {:error, [%{rule: :const, context: %{contrast: "remote"}}]} =
+               validate_local(compiled, "caller")
+    end
+  end
+
+  test "remote pointer directly targeting a $id subresource preserves the remote $schema dialect" do
+    dialect_uri = "https://schemas.example/core-applicator"
+
+    meta_schema = %{
+      "$id" => dialect_uri,
+      "$schema" => "https://json-schema.org/draft/2020-12/schema",
+      "$vocabulary" => %{
+        "https://json-schema.org/draft/2020-12/vocab/core" => true,
+        "https://json-schema.org/draft/2020-12/vocab/applicator" => true
+      }
+    }
+
+    remote = %{
+      "$schema" => dialect_uri,
+      "$defs" => %{"t" => %{"$id" => "child.json", "const" => "x"}},
+      "properties" => %{"p" => %{"$id" => "prop.json", "const" => "x"}},
+      "$ref" => "#/$defs/t"
+    }
+
+    for with_dialect? <- [true, false],
+        entry_ref <- [@retrieval, @retrieval <> "#/$defs/t", @retrieval <> "#/properties/p"] do
+      remote_doc = if with_dialect?, do: remote, else: Map.delete(remote, "$schema")
+
+      loader = fn
+        @retrieval -> {:ok, remote_doc}
+        ^dialect_uri -> {:ok, meta_schema}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert {:ok, compiled} =
+               JSONSchex.compile(%{"$ref" => entry_ref}, draft: "draft2020_12", loader: loader)
+
+      assert :ok = validate_local(compiled, "x")
+
+      if with_dialect? do
+        assert :ok = validate_local(compiled, "y")
+      else
+        assert {:error, [%{rule: :const, context: %{contrast: "x"}}]} =
+                 validate_local(compiled, "y")
+      end
+    end
+  end
+
+  test "Draft 2020-12 $id with trailing empty fragment normalizes identically for remote and local anchors" do
+    for suffix <- ["", "#"] do
+      remote_dynamic = %{
+        "$id" => @canonical <> suffix,
+        "$dynamicAnchor" => "pick",
+        "const" => "remote"
+      }
+
+      root_dynamic = %{
+        "$defs" => %{
+          "outer" => %{"$dynamicAnchor" => "pick", "const" => "outer"}
+        },
+        "$dynamicRef" => @retrieval <> "#pick"
+      }
+
+      compiled_dynamic = compile_with_loader(root_dynamic, remote_dynamic)
+      assert :ok = validate_both(compiled_dynamic, "outer")
+
+      assert {:error, [%{rule: :const, context: %{contrast: "outer"}}]} =
+               validate_both(compiled_dynamic, "remote")
+
+      remote_static = %{
+        "$id" => @canonical <> suffix,
+        "$defs" => %{
+          "leaf" => %{"$anchor" => "leaf", "const" => "remote"}
+        }
+      }
+
+      compiled_static = compile_with_loader(%{"$ref" => @retrieval <> "#leaf"}, remote_static)
+      assert :ok = validate_both(compiled_static, "remote")
+
+      assert {:error, [%{rule: :const, context: %{contrast: "remote"}}]} =
+               validate_both(compiled_static, "other")
+
+      local_embedded = %{
+        "$defs" => %{
+          "sub" => %{
+            "$id" => "https://schemas.example/sub" <> suffix,
+            "$anchor" => "item",
+            "const" => "local"
+          }
+        },
+        "$ref" => "https://schemas.example/sub#item"
+      }
+
+      assert {:ok, compiled_local} = JSONSchex.compile(local_embedded, draft: "draft2020_12")
+      assert :ok = validate_local(compiled_local, "local")
+
+      assert {:error, [%{rule: :const, context: %{contrast: "local"}}]} =
+               validate_local(compiled_local, "other")
+    end
+  end
+
+  test "bundle_fragment redirects schema references without rewriting instance annotations or property names" do
+    literal = %{"$ref" => "a.json"}
+    rewritten = %{"$ref" => "/mirror/a.json"}
+
+    doc = %{
+      "const" => literal,
+      "default" => literal,
+      "enum" => [literal],
+      "examples" => [literal],
+      "properties" => %{
+        "maybe" => %{"$ref" => "#%2F$defs/T"},
+        "$ref" => %{"$ref" => "a.json"}
+      },
+      "$defs" => %{
+        "T" => %{"$ref" => "a.json"}
+      }
+    }
+
+    loader = fn
+      "/api/a.json" -> {:ok, %{document: %{"type" => "string"}, base_uri: "/mirror/a.json"}}
+      uri -> flunk("Unexpected loader URI: #{uri}")
+    end
+
+    opts = [entry: "#", base_uri: "/api/root.json", loader: loader]
+
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+    assert :ok = validate_local(direct, literal)
+    assert {:error, direct_errors} = validate_local(direct, rewritten)
+    assert Enum.any?(direct_errors, &match?(%{rule: :const}, &1))
+    assert Enum.any?(direct_errors, &match?(%{rule: :enum}, &1))
+
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    assert bundle["const"] == literal
+    assert bundle["default"] == literal
+    assert bundle["enum"] == [literal]
+    assert bundle["examples"] == [literal]
+    assert bundle["$defs"]["T"] == %{"$ref" => "/mirror/a.json"}
+    assert bundle["properties"]["$ref"] == %{"$ref" => "/mirror/a.json"}
+
+    assert {:ok, bundled} = JSONSchex.compile(bundle, draft: "draft2020_12")
+    assert :ok = validate_local(bundled, literal)
+    assert {:error, bundled_errors} = validate_local(bundled, rewritten)
+    assert Enum.any?(bundled_errors, &match?(%{rule: :const}, &1))
+    assert Enum.any?(bundled_errors, &match?(%{rule: :enum}, &1))
+
+    assert {:error, type_errors} = validate_local(bundled, %{"$ref" => 123})
+    assert Enum.any?(type_errors, &match?(%{path: ["$ref"], rule: :type}, &1))
+  end
+
+  test "JSON Pointer trailing literal # resolves keys consistently across literal and percent-encoded leading slashes" do
+    for keyword <- ["$ref", "$dynamicRef"],
+        ref <- ["#/$defs/x%23", "#%2F$defs/x%23", "#%2f$defs%2Fx%23"] do
+      schema = %{"$defs" => %{"x#" => %{"type" => "integer"}}, keyword => ref}
+      assert {:ok, compiled} = JSONSchex.compile(schema, draft: "draft2020_12")
+      assert :ok = validate_local(compiled, 1)
+      assert {:error, [%{rule: :type}]} = validate_local(compiled, "not-an-int")
+    end
+
+    select = fn _path, %{"$ref" => ref} -> {:ref, ref}; _path, _node -> false end
+
+    for ref <- ["#/k%23", "#%2Fk%23", "#%2fk%23"] do
+      doc = %{"k#" => 7, "$ref" => ref}
+      assert {:ok, 7} = JSONSchex.Ref.resolve_selected(doc, select: select)
+    end
+  end
+
+  test "loader base_uri with trailing empty fragment caches under its fragment-free base" do
+    loader_base = "https://mirror.example/tree.json"
+
+    remote = %{
+      document: %{
+        "$id" => @canonical,
+        "$defs" => %{"leaf" => %{"$anchor" => "leaf", "const" => "remote"}},
+        "properties" => %{"child" => %{"$ref" => loader_base <> "#leaf"}}
+      },
+      base_uri: loader_base <> "#"
+    }
+
+    compiled = compile_with_loader(%{"$ref" => @retrieval}, remote)
+    assert :ok = validate_both(compiled, %{"child" => "remote"})
+
+    assert {:error, [%{rule: :const, path: ["child"], context: %{contrast: "remote"}}]} =
+             validate_both(compiled, %{"child" => "other"})
+  end
+
   defp compile_tree(remote_id, child_uri, loader_base) do
     root = %{
       "$id" => "https://outer.example/root",
