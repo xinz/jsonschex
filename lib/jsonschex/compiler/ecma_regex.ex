@@ -60,95 +60,108 @@ defmodule JSONSchex.Compiler.ECMARegex do
     {"Space_Separator", "Zs"}
   ])
 
-  @doc """
+  @doc ~S"""
   Compiles a regex string with ECMA-262 compatibility adjustments.
 
   Returns `{:ok, Regex.t()}` or `{:error, term}`.
 
   ## Examples
 
-      iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile("\\p{Letter}")
+      iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile(~S"\p{Letter}")
       iex> Regex.match?(regex, "a")
       true
 
-      iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile("\\p{Script=Latin}")
+      iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile(~S"\p{Script=Latin}")
       iex> Regex.match?(regex, "a")
       true
 
       iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile("[^]")
-      iex> Regex.match?(regex, "\\n")
+      iex> Regex.match?(regex, "\n")
+      true
+
+      iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile(~S"a\/b")
+      iex> Regex.match?(regex, "a/b")
       true
 
       iex> {:ok, regex} = JSONSchex.Compiler.ECMARegex.compile(~S"a\\/b")
-      iex> Regex.match?(regex, "a/b")
-      true
+      iex> {Regex.match?(regex, ~S"a\/b"), Regex.match?(regex, "a/b")}
+      {true, false}
   """
+  # ECMA-262 whitespace (\s) includes Unicode separators (Zs), \t, \n, \r, \v (\x0B), \f, \uFEFF,
+  # \u2028, and \u2029. PCRE \s (without (*UCP)) only matches ASCII whitespace, and we avoid (*UCP)
+  # because it would make \w match Unicode letters (violating ECMA-262 ASCII \w semantics).
+  @ecma_whitespace_class_body "\\p{Zs}\\t\\n\\r\\x0B\\f\\x{FEFF}\\x{2028}\\x{2029}"
+  @ecma_whitespace "[" <> @ecma_whitespace_class_body <> "]"
+  @ecma_non_whitespace "[^" <> @ecma_whitespace_class_body <> "]"
+
   def compile(pattern) do
-    pattern = transform_ecma_pattern(pattern)
-
-    # ECMA-262 whitespace (\s) includes Unicode separators (Zs), \t, \n, \r, \v (\x0B), \f, and \uFEFF.
-    # PCRE \s (without (*UCP)) only matches ASCII whitespace.
-    # We avoid (*UCP) because it makes \w match Unicode letters, which violates ECMA-262 (where \w is ASCII).
-    # So we manually expand \s and \S.
-    expanded_pattern = expand_ecma_whitespace(pattern, false, <<>>)
-
-    Regex.compile(expanded_pattern, [:unicode])
+    pattern
+    |> translate_ecma_pattern(false, <<>>)
+    |> Regex.compile([:unicode])
   end
 
-  defp transform_ecma_pattern(pattern) do
-    Regex.replace(~r/\\\/|\[\^\]|\\([pP])\{([^}]+)\}/, pattern, fn
-      "\\/", _, _ ->
-        "/"
+  defp translate_ecma_pattern(<<>>, _in_class, acc), do: acc
 
-      "[^]", _, _ ->
-        "[\\s\\S]"
-
-      _, p_flag, content ->
-        content =
-          case content do
-            "Script=" <> name -> name
-            "sc=" <> name -> name
-            _ -> content
-          end
-
-        short_code = Map.get(@property_map, content, content)
-        "\\#{p_flag}{#{short_code}}"
-    end)
+  # Consume escaped backslash pairs first so `\\/`, `\\p{...}`, `\\s`, `\\[`, etc.
+  # keep their literal backslash rather than triggering escape transforms on the next token.
+  defp translate_ecma_pattern(<<?\\, ?\\, rest::binary>>, in_class, acc) do
+    translate_ecma_pattern(rest, in_class, <<acc::binary, "\\\\">>)
   end
 
-  defp expand_ecma_whitespace("", _, acc), do: acc
-
-  defp expand_ecma_whitespace(<<?\\, ?s, rest::binary>>, true, acc) do
-    r = "\\p{Zs}\\t\\n\\r\\x0B\\f\\x{FEFF}\\x{2028}\\x{2029}"
-    expand_ecma_whitespace(rest, true, acc <> r)
-  end
-  defp expand_ecma_whitespace(<<?\\, ?s, rest::binary>>, false, acc) do
-    r = "[\\p{Zs}\\t\\n\\r\\x0B\\f\\x{FEFF}\\x{2028}\\x{2029}]"
-    expand_ecma_whitespace(rest, false, acc <> r)
-  end
-  defp expand_ecma_whitespace(<<?\\, ?S, rest::binary>>, true, acc) do
-    expand_ecma_whitespace(rest, true, acc <> "\\S")
-  end
-  defp expand_ecma_whitespace(<<?\\, ?S, rest::binary>>, false, acc) do
-    r = "[^\\p{Zs}\\t\\n\\r\\x0B\\f\\x{FEFF}\\x{2028}\\x{2029}]"
-    expand_ecma_whitespace(rest, false, acc <> r)
-  end
-  defp expand_ecma_whitespace(<<?\\, ?\\, rest::binary>>, in_class, acc) do
-    expand_ecma_whitespace(rest, in_class, acc <> "\\\\")
-  end
-  defp expand_ecma_whitespace(<<?\\, c, rest::binary>>, in_class, acc) do
-    expand_ecma_whitespace(rest, in_class, acc <> <<?\\, c>>)
+  defp translate_ecma_pattern(<<?\\, ?/, rest::binary>>, in_class, acc) do
+    translate_ecma_pattern(rest, in_class, <<acc::binary, ?/>>)
   end
 
-  defp expand_ecma_whitespace(<<?\[, rest::binary>>, _in_class, acc) do
-    expand_ecma_whitespace(rest, true, acc <> "[")
+  defp translate_ecma_pattern(<<?\\, p, ?{, rest::binary>>, in_class, acc) when p in [?p, ?P] do
+    case :binary.match(rest, "}") do
+      {offset, 1} when offset > 0 ->
+        content = binary_part(rest, 0, offset)
+        tail = binary_part(rest, offset + 1, byte_size(rest) - offset - 1)
+        short_code = normalize_property(content)
+        translate_ecma_pattern(tail, in_class, <<acc::binary, ?\\, p, ?{, short_code::binary, ?}>>)
+
+      _ ->
+        translate_ecma_pattern(rest, in_class, <<acc::binary, ?\\, p, ?{>>)
+    end
   end
 
-  defp expand_ecma_whitespace(<<?], rest::binary>>, _in_class, acc) do
-    expand_ecma_whitespace(rest, false, acc <> "]")
+  defp translate_ecma_pattern(<<?\\, ?s, rest::binary>>, true, acc) do
+    translate_ecma_pattern(rest, true, <<acc::binary, @ecma_whitespace_class_body>>)
   end
 
-  defp expand_ecma_whitespace(<<c, rest::binary>>, in_class, acc) do
-    expand_ecma_whitespace(rest, in_class, acc <> <<c>>)
+  defp translate_ecma_pattern(<<?\\, ?s, rest::binary>>, false, acc) do
+    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_whitespace>>)
   end
+
+  defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, true, acc) do
+    translate_ecma_pattern(rest, true, <<acc::binary, "\\S">>)
+  end
+
+  defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, false, acc) do
+    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_non_whitespace>>)
+  end
+
+  defp translate_ecma_pattern(<<?\\, c, rest::binary>>, in_class, acc) do
+    translate_ecma_pattern(rest, in_class, <<acc::binary, ?\\, c>>)
+  end
+
+  defp translate_ecma_pattern(<<"[^]", rest::binary>>, false, acc) do
+    translate_ecma_pattern(rest, false, <<acc::binary, "[\\s\\S]">>)
+  end
+
+  defp translate_ecma_pattern(<<?[, rest::binary>>, _in_class, acc) do
+    translate_ecma_pattern(rest, true, <<acc::binary, ?[>>)
+  end
+
+  defp translate_ecma_pattern(<<?], rest::binary>>, _in_class, acc) do
+    translate_ecma_pattern(rest, false, <<acc::binary, ?]>>)
+  end
+
+  defp translate_ecma_pattern(<<c, rest::binary>>, in_class, acc) do
+    translate_ecma_pattern(rest, in_class, <<acc::binary, c>>)
+  end
+
+  defp normalize_property("Script=" <> name), do: Map.get(@property_map, name, name)
+  defp normalize_property("sc=" <> name), do: Map.get(@property_map, name, name)
+  defp normalize_property(content), do: Map.get(@property_map, content, content)
 end
