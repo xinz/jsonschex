@@ -112,7 +112,9 @@ defmodule JSONSchex.PredefinedPatternTest do
           "^[a-z]?$",
           "^(schemas|responses|parameters|examples|requestBodies|headers|securitySchemes|links|callbacks|pathItems)$",
           "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
-          "^[a-z]{2}(?:_|-)\\d{2}$"
+          "^[a-z]{2}(?:_|-)\\d{2}$",
+          ~S"^\\/$",
+          ~S"^\/$"
         ]
 
     subjects = [
@@ -142,6 +144,7 @@ defmodule JSONSchex.PredefinedPatternTest do
       "pathItems",
       "unknownSection",
       "/",
+      "\\/",
       "/pets",
       "pets",
       "x",
