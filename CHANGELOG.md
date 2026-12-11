@@ -4,6 +4,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.Compiler.ECMARegex` preprocessing to respect escape sequences and character class boundaries when translating ECMA-262 regular expressions. ([#30](https://github.com/xinz/jsonschex/pull/30))
+
 Fix Draft 2020-12 remote `$dynamicRef` resolution and resource scope isolation, preserve remote dialects and trailing-`#` `$id` anchors, skip instance annotations during fragment scanning/bundling, and upgrade `ex_json_pointer` to `~> 0.10` for `%2F` and literal `#` JSON Pointers. ([#29](https://github.com/xinz/jsonschex/pull/29))
 
 Fix Draft 2020-12 JSON Pointer targets and `JSONSchex.compile_fragment/2` entries to resolve against their lexical `$id` resource context at compile time across `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#28](https://github.com/xinz/jsonschex/pull/28))
