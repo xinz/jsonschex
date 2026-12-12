@@ -7,6 +7,7 @@ defmodule JSONSchex.ResourceContext do
           target: term(),
           resource: term(),
           resource_base: String.t() | nil,
+          path_in_resource: [String.t()],
           inherited_base: String.t() | nil,
           resources: [{map(), String.t() | nil}]
         }
@@ -14,13 +15,18 @@ defmodule JSONSchex.ResourceContext do
   @doc false
   @spec resolve(term(), String.t() | nil, String.t() | nil, keyword()) :: {:ok, t()} | :error
   def resolve(document, initial_base, fragment, opts \\ []) do
-    draft = Keyword.get(opts, :draft, "draft2020_12")
-
     with {:ok, tokens} <- decode_tokens(fragment) do
-      walk(document, tokens, initial_base, document, initial_base, [], draft)
+      resolve_path(document, initial_base, tokens, opts)
     else
       _ -> :error
     end
+  end
+
+  @doc false
+  @spec resolve_path(term(), String.t() | nil, [String.t()], keyword()) :: {:ok, t()} | :error
+  def resolve_path(document, initial_base, tokens, opts \\ []) do
+    root = {document, initial_base, tokens}
+    walk(document, tokens, initial_base, root, [], Keyword.get(opts, :draft, "draft2020_12"))
   end
 
   defp decode_tokens(nil), do: {:ok, []}
@@ -28,54 +34,35 @@ defmodule JSONSchex.ResourceContext do
     ExJSONPointer.decode_path(URIUtil.fragment_to_ref(fragment))
   end
 
-  defp walk(value, [], current_base, resource, resource_base, resources, draft) do
-    case resource_id(value, draft) do
-      id when is_binary(id) ->
-        {_base, resource, resource_base} = enter_resource(value, id, current_base, resource, resource_base, draft)
+  defp walk(value, [], current_base, root, resources, draft) do
+    {_, {resource, resource_base, path}, resources} =
+      enter_resource(value, [], current_base, root, resources, draft)
 
-        {:ok,
-         %{
-           target: value,
-           resource: resource,
-           resource_base: resource_base,
-           inherited_base: current_base,
-           resources: Enum.reverse([{value, current_base} | resources])
-         }}
-
-      _ ->
-        {:ok,
-         %{
-           target: value,
-           resource: resource,
-           resource_base: resource_base,
-           inherited_base: current_base,
-           resources: Enum.reverse(resources)
-         }}
-    end
+    {:ok,
+     %{
+       target: value,
+       resource: resource,
+       resource_base: resource_base,
+       path_in_resource: path,
+       inherited_base: current_base,
+       resources: Enum.reverse(resources)
+     }}
   end
 
-  defp walk(map, [token | rest], current_base, resource, resource_base, resources, draft) when is_map(map) do
-    {current_base, resource, resource_base, resources} =
-      case resource_id(map, draft) do
-        id when is_binary(id) ->
-          {base, resource, resource_base} = enter_resource(map, id, current_base, resource, resource_base, draft)
-          {base, resource, resource_base, [{map, current_base} | resources]}
-
-        _ ->
-          {current_base, resource, resource_base, resources}
-      end
+  defp walk(map, [token | rest] = path, current_base, root, resources, draft) when is_map(map) do
+    {base, root, resources} = enter_resource(map, path, current_base, root, resources, draft)
 
     case Map.fetch(map, token) do
-      {:ok, value} -> walk(value, rest, current_base, resource, resource_base, resources, draft)
+      {:ok, value} -> walk(value, rest, base, root, resources, draft)
       :error -> :error
     end
   end
 
-  defp walk(list, [token | rest], current_base, resource, resource_base, resources, draft) when is_list(list) do
+  defp walk(list, [token | rest], current_base, root, resources, draft) when is_list(list) do
     case Integer.parse(token) do
       {index, ""} when index >= 0 ->
         case Enum.fetch(list, index) do
-          {:ok, value} -> walk(value, rest, current_base, resource, resource_base, resources, draft)
+          {:ok, value} -> walk(value, rest, current_base, root, resources, draft)
           :error -> :error
         end
 
@@ -84,18 +71,26 @@ defmodule JSONSchex.ResourceContext do
     end
   end
 
-  defp walk(_value, _tokens, _current_base, _resource, _resource_base, _resources, _draft), do: :error
+  defp walk(_value, _tokens, _current_base, _root, _resources, _draft), do: :error
 
-  # Fragment-only IDs still affect URI inheritance, but only a changed resource
-  # URI establishes a new raw root for JSON Pointer lookup.
-  defp enter_resource(value, id, base, resource, resource_base, draft) do
-    new_base = URIUtil.resolve(base, id)
-    new_base = if draft == "draft2020_12", do: URIUtil.strip_empty_fragment(new_base), else: new_base
-    id_base = URIUtil.base(id)
+  # Keep the remaining pointer with its resource root. Fragment-only IDs can
+  # change URI inheritance without moving the root or shortening that pointer.
+  defp enter_resource(value, path, base, root, resources, draft) do
+    case resource_id(value, draft) do
+      id when is_binary(id) ->
+        new_base = URIUtil.resolve(base, id)
+        new_base = if draft == "draft2020_12", do: URIUtil.strip_empty_fragment(new_base), else: new_base
 
-    if id_base == "" or URIUtil.same_base?(new_base, base),
-      do: {new_base, resource, resource_base},
-      else: {new_base, value, base}
+        root =
+          if URIUtil.base(id) == "" or URIUtil.same_base?(new_base, base),
+            do: root,
+            else: {value, base, path}
+
+        {new_base, root, [{value, base} | resources]}
+
+      _ ->
+        {base, root, resources}
+    end
   end
 
   defp resource_id(%{"$ref" => _}, "draft7"), do: nil

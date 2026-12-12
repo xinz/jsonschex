@@ -12,6 +12,7 @@ defmodule JSONSchex.Test.ResourceContext do
 
     assert context.target == target
     assert context.resource == document
+    assert context.path_in_resource == ["a/b", "m~n"]
     assert context.resource_base == "/api/root.json"
     assert context.inherited_base == "/api/root.json"
   end
@@ -38,6 +39,7 @@ defmodule JSONSchex.Test.ResourceContext do
 
     assert context.target == %{"type" => "integer"}
     assert context.resource == target_resource
+    assert context.path_in_resource == ["value"]
     assert context.resource_base == "/api/nested/"
     assert context.inherited_base == "/api/nested/child.json"
 
@@ -56,6 +58,7 @@ defmodule JSONSchex.Test.ResourceContext do
 
     assert context.target == target
     assert context.resource == target
+    assert context.path_in_resource == []
     assert context.resource_base == "/api/root.json"
     assert context.inherited_base == "/api/root.json"
     assert context.resources == [{target, "/api/root.json"}]

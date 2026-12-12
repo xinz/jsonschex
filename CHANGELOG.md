@@ -4,6 +4,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix schema-context detection in `JSONSchex.compile_fragment/2` and `JSONSchex.bundle_fragment/2` to distinguish document containers (such as OpenAPI `responses.default`) from schema instance annotations, preserve resource boundaries when rewriting bundled entries, and align Draft 7 and Draft 2020-12 traversal roles. ([#31](https://github.com/xinz/jsonschex/pull/31))
+
 Fix `JSONSchex.Compiler.ECMARegex` preprocessing to respect escape sequences and character class boundaries when translating ECMA-262 regular expressions. ([#30](https://github.com/xinz/jsonschex/pull/30))
 
 Fix Draft 2020-12 remote `$dynamicRef` resolution and resource scope isolation, preserve remote dialects and trailing-`#` `$id` anchors, skip instance annotations during fragment scanning/bundling, and upgrade `ex_json_pointer` to `~> 0.10` for `%2F` and literal `#` JSON Pointers. ([#29](https://github.com/xinz/jsonschex/pull/29))
