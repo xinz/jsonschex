@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking Changes
+
+- Removed `JSONSchex.URIUtil.local_ref/1`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
+
 ### Bug Fixes and Improvements
 
 Fix schema-context detection in `JSONSchex.compile_fragment/2` and `JSONSchex.bundle_fragment/2` to distinguish document containers (such as OpenAPI `responses.default`) from schema instance annotations, preserve resource boundaries when rewriting bundled entries, and align Draft 7 and Draft 2020-12 traversal roles. ([#31](https://github.com/xinz/jsonschex/pull/31))
