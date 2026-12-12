@@ -2,6 +2,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
   @moduledoc false
 
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
+  require SchemaTraversal
 
   @schema_map_keywords ~w(properties patternProperties definitions dependencies)
   @schema_list_keywords ~w(allOf anyOf oneOf)
@@ -18,7 +19,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   @list_value_keywords ~w(required enum examples)
   @boolean_value_keywords ~w(uniqueItems readOnly writeOnly)
-  @unrestricted_value_keywords ~w(const default)
+
 
   # These newer-draft names are only used to prune ignored schema annotations,
   # not to register anchors or execute their reference semantics.
@@ -73,16 +74,22 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   defp do_scan_schema(_value, _base_uri, acc, _owner), do: acc
 
-  defp do_scan_document(schemas, base_uri, acc, :schema_map, path, owner)
-       when is_map(schemas) and path != [] do
-    # These keys are names, even when they happen to spell a schema keyword.
-    Enum.reduce(schemas, acc, fn {name, schema}, inner_acc ->
-      do_scan_document(schema, base_uri, inner_acc, :schema, child_path(path, name), owner)
+  defp do_scan_document(entries, base_uri, acc, role, path, owner)
+       when SchemaTraversal.is_named_map(role, entries, path) do
+    child_role = SchemaTraversal.named_child_role(role)
+
+    Enum.reduce(entries, acc, fn
+      {name, child}, inner_acc when SchemaTraversal.is_traversable_entry(role, child) ->
+        do_scan_document(child, base_uri, inner_acc, child_role, SchemaTraversal.child_path(path, name), owner)
+
+      _entry, inner_acc ->
+        inner_acc
     end)
   end
 
   defp do_scan_document(raw_schema, base_uri, state, role, path, owner) when is_map(raw_schema) do
-    schema_context? = role == :schema or path == [] or schema_candidate?(raw_schema)
+    role = if path == [], do: :schema, else: role
+    schema_context? = role == :schema or schema_candidate?(raw_schema)
     schema = if schema_context?, do: scope_schema(raw_schema), else: raw_schema
     current_id = Map.get(schema, "$id")
     new_base_uri = if is_binary(current_id), do: URIUtil.resolve(base_uri, current_id), else: base_uri
@@ -101,8 +108,8 @@ defmodule JSONSchex.Draft7.ScopeScanner do
       if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
         acc
       else
-        child_role = if schema_context?, do: schema_child_role(key), else: :document
-        do_scan_document(value, new_base_uri, acc, child_role, child_path(path, key), owner)
+        child_role = SchemaTraversal.document_child_role(role, schema_context?, key, value)
+        do_scan_document(value, new_base_uri, acc, child_role, SchemaTraversal.child_path(path, key), owner)
       end
     end)
 
@@ -116,36 +123,13 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     end
   end
 
-  defp do_scan_document(list, base_uri, acc, role, nil, owner) when is_list(list) do
-    Enum.reduce(list, acc, fn item, inner_acc ->
-      do_scan_document(item, base_uri, inner_acc, role, nil, owner)
-    end)
-  end
-
   defp do_scan_document(list, base_uri, acc, role, path, owner) when is_list(list) do
-    path = canonical_list_path(path, list)
-
-    list
-    |> Enum.with_index()
-    |> Enum.reduce(acc, fn {item, index}, inner_acc ->
-      do_scan_document(item, base_uri, inner_acc, role, child_path(path, Integer.to_string(index)), owner)
+    SchemaTraversal.reduce_document_list(list, path, acc, fn item, item_path, inner_acc ->
+      do_scan_document(item, base_uri, inner_acc, role, item_path, owner)
     end)
   end
 
   defp do_scan_document(_value, _base_uri, acc, _role, _path, _owner), do: acc
-
-  defp child_path([key | rest], key), do: rest
-  defp child_path(_path, _key), do: nil
-
-  defp canonical_list_path([token | rest], list) do
-    case Integer.parse(token) do
-      {index, ""} ->
-        index = if index < 0, do: length(list) + index, else: index
-        [Integer.to_string(index) | rest]
-      _ -> nil
-    end
-  end
-  defp canonical_list_path(path, _list), do: path
 
   defp scan_selected_route(value, base_uri, acc, [], owner) do
     do_scan_document(value, base_uri, acc, :schema, [], owner)
@@ -327,11 +311,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     end
   end
 
-  defp schema_child_role(key) when key in @schema_map_keywords, do: :schema_map
-  defp schema_child_role(key)
-       when key in @schema_list_keywords or key in @single_schema_keywords or key == "additionalItems",
-       do: :schema
-  defp schema_child_role(_key), do: :document
 
   # Infer schema context only when no schema slot or selected-entry boundary applies.
   # This is a best-effort shape heuristic, not schema validation: ordinary document
@@ -351,8 +330,9 @@ defmodule JSONSchex.Draft7.ScopeScanner do
         is_number(value)
       {key, value} when key in @boolean_value_keywords ->
         is_boolean(value)
-      {key, _value} when key in @unrestricted_value_keywords ->
+      {"const", _value} ->
         true
+
       _ ->
         false
     end)

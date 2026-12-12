@@ -29,7 +29,7 @@ defmodule JSONSchex.SchemaTraversal do
   )
   @list_value_keywords ~w(required enum examples)
   @boolean_value_keywords ~w(uniqueItems readOnly writeOnly deprecated)
-  @unrestricted_value_keywords ~w(const default)
+
 
   @doc false
   def instance_annotation?("const", _value), do: true
@@ -38,15 +38,79 @@ defmodule JSONSchex.SchemaTraversal do
   def instance_annotation?("enum", value), do: is_list(value)
   def instance_annotation?(_key, _value), do: false
 
+  # A response's `description` can look schema-like, but only a document node
+  # starts an OpenAPI path. In a known schema these names are extensions.
   @doc false
-  def document_child_role("dependencies"), do: :dependencies_map
-  def document_child_role(key) when key in @document_schema_map_keywords, do: :schema_map
+  def document_child_role(role, schema_context?, key, value \\ nil)
+  def document_child_role(:document, _, "components", _), do: :components
+  def document_child_role(:components, _, "schemas", _), do: :schema_map
 
-  def document_child_role(key)
+  # Lists propagate their role to each element. Named collections instead have
+  # an extra level whose keys are arbitrary parameter or header names.
+  def document_child_role(:document, _, "parameters", value) when is_list(value), do: :parameter_or_header
+  def document_child_role(:components, _, "parameters", value) when is_map(value),
+    do: :named_parameters_or_headers
+  def document_child_role(role, _, "headers", value) when role in [:document, :components] and is_map(value),
+    do: :named_parameters_or_headers
+
+  def document_child_role(role, _, "content", _) when role in [:document, :parameter_or_header], do: :content
+  def document_child_role(:content, _, _media_type, _), do: :media_type
+  def document_child_role(role, _, "schema", _) when role in [:media_type, :parameter_or_header], do: :schema
+  def document_child_role(_, true, "dependencies", _), do: :dependencies_map
+  def document_child_role(_, true, key, _) when key in @document_schema_map_keywords, do: :schema_map
+
+  def document_child_role(_, true, key, _)
       when key in @schema_list_keywords or key in @document_single_schema_keywords,
       do: :schema
 
-  def document_child_role(_key), do: :document
+  def document_child_role(_, _, _key, _value), do: :document
+
+  # Explicit entry selection takes precedence over the enclosing collection.
+  @doc false
+  defguard is_named_map(role, entries, path)
+           when role in [:schema_map, :dependencies_map, :named_parameters_or_headers] and
+                  is_map(entries) and path != []
+
+  # Property dependencies are lists of names, not schemas.
+  @doc false
+  defguard is_traversable_entry(role, child) when role != :dependencies_map or is_map(child)
+
+  @doc false
+  def named_child_role(:named_parameters_or_headers), do: :parameter_or_header
+  def named_child_role(role) when role in [:schema_map, :dependencies_map], do: :schema
+
+  # An empty path marks the selected schema; nil means this branch is off route.
+  @doc false
+  def child_path([key | rest], key), do: rest
+  def child_path(_path, _key), do: nil
+
+  @doc false
+  def list_path(list, [token | rest]) do
+    case Integer.parse(token) do
+      {index, ""} ->
+        index = if index < 0, do: length(list) + index, else: index
+        [index | rest]
+
+      _ -> nil
+    end
+  end
+
+  def list_path(_list, _path), do: nil
+
+  @doc false
+  def reduce_document_list(list, path, acc, reducer) do
+    case list_path(list, path) do
+      nil ->
+        Enum.reduce(list, acc, fn item, inner_acc -> reducer.(item, nil, inner_acc) end)
+
+      indexed_path ->
+        list
+        |> Enum.with_index()
+        |> Enum.reduce(acc, fn {item, i}, inner_acc ->
+          reducer.(item, child_path(indexed_path, i), inner_acc)
+        end)
+    end
+  end
 
   @doc false
   def schema_candidate?(map) when is_map(map) do
@@ -75,7 +139,8 @@ defmodule JSONSchex.SchemaTraversal do
       {key, value} when key in @boolean_value_keywords ->
         is_boolean(value)
 
-      {key, _value} when key in @unrestricted_value_keywords ->
+      # Unlike `const`, `default` alone may name an OpenAPI response.
+      {"const", _value} ->
         true
 
       _ ->

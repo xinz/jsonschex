@@ -442,6 +442,29 @@ defmodule JSONSchex.Test.CompileFragment do
     assert {:error, _} = JSONSchex.validate(compiled, "123")
   end
 
+  test "rewrites an embedded resource and its entry without applying the relative resource ID twice" do
+    ref = %{"$ref" => "child.json"}
+    resource = %{
+      "$id" => "schemas/container.json",
+      "components" => %{"schemas" => %{"X" => %{"default" => ref}}},
+      "$defs" => %{"Value" => ref},
+      "entry" => ref
+    }
+    loader = fn "/api/schemas/child.json" ->
+      {:ok, %{document: %{"type" => "integer"}, base_uri: "/mirror/child.json"}}
+    end
+
+    opts = [entry: "#/container/entry", base_uri: @base_uri, loader: loader]
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(%{"container" => resource}, opts)
+    assert bundle["$id"] == "/api/schemas/container.json"
+    assert bundle["$ref"] == "/mirror/child.json"
+    assert bundle["$defs"]["Value"]["$ref"] == "/mirror/child.json"
+    assert get_in(bundle, ~w(components schemas X default $ref)) == "/mirror/child.json"
+    assert {:ok, compiled} = JSONSchex.compile(bundle)
+    assert :ok = JSONSchex.validate(compiled, 1)
+    assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, "1")
+  end
+
   test "preserves the nested resource root for local refs from the entry" do
     document = %{
       "container" => %{

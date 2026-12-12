@@ -2,6 +2,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   @moduledoc false
 
   alias JSONSchex.{SchemaTraversal, URIUtil}
+  require SchemaTraversal
 
   def scan_schema(schema, opts \\ []) do
     base_uri = Keyword.get(opts, :base_uri)
@@ -14,9 +15,10 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   def scan_document(document, base_uri, opts) do
     {owner, registry} = initial_registry(document, base_uri, opts)
+    path = Keyword.get(opts, :schema_path)
 
     document
-    |> do_scan_document(base_uri, owner, {registry, MapSet.new()}, :document)
+    |> do_scan_document(base_uri, owner, {registry, MapSet.new()}, :document, path)
     |> to_scan_result()
   end
 
@@ -46,24 +48,21 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp do_scan_schema(_value, _base_uri, _owner, acc), do: acc
 
-  defp do_scan_document(schemas, base_uri, owner, acc, :schema_map) when is_map(schemas) do
-    # Keys in `$defs`, `properties`, etc. are arbitrary names rather than schema keywords.
-    Enum.reduce(schemas, acc, fn {_name, schema}, inner_acc ->
-      do_scan_document(schema, base_uri, owner, inner_acc, :schema)
-    end)
-  end
+  defp do_scan_document(entries, base_uri, owner, acc, role, path)
+       when SchemaTraversal.is_named_map(role, entries, path) do
+    child_role = SchemaTraversal.named_child_role(role)
 
-  defp do_scan_document(dependencies, base_uri, owner, acc, :dependencies_map) when is_map(dependencies) do
-    Enum.reduce(dependencies, acc, fn
-      {_name, dep}, inner_acc when is_map(dep) ->
-        do_scan_document(dep, base_uri, owner, inner_acc, :schema)
+    Enum.reduce(entries, acc, fn
+      {name, child}, inner_acc when SchemaTraversal.is_traversable_entry(role, child) ->
+        do_scan_document(child, base_uri, owner, inner_acc, child_role, SchemaTraversal.child_path(path, name))
 
       _entry, inner_acc ->
         inner_acc
     end)
   end
 
-  defp do_scan_document(schema, base_uri, owner, {registry, refs}, role) when is_map(schema) do
+  defp do_scan_document(schema, base_uri, owner, {registry, refs}, role, path) when is_map(schema) do
+    role = if path == [], do: :schema, else: role
     schema_context? = role == :schema or SchemaTraversal.schema_candidate?(schema)
     current_id = Map.get(schema, "$id")
     new_base_uri = if is_binary(current_id), do: URIUtil.resolve(base_uri, current_id), else: base_uri
@@ -88,19 +87,19 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
       if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
         acc
       else
-        child_role = if schema_context?, do: SchemaTraversal.document_child_role(key), else: :document
-        do_scan_document(value, new_base_uri, owner, acc, child_role)
+        child_role = SchemaTraversal.document_child_role(role, schema_context?, key, value)
+        do_scan_document(value, new_base_uri, owner, acc, child_role, SchemaTraversal.child_path(path, key))
       end
     end)
   end
 
-  defp do_scan_document(list, base_uri, owner, acc, role) when is_list(list) do
-    Enum.reduce(list, acc, fn item, inner_acc ->
-      do_scan_document(item, base_uri, owner, inner_acc, role)
+  defp do_scan_document(list, base_uri, owner, acc, role, path) when is_list(list) do
+    SchemaTraversal.reduce_document_list(list, path, acc, fn item, item_path, inner_acc ->
+      do_scan_document(item, base_uri, owner, inner_acc, role, item_path)
     end)
   end
 
-  defp do_scan_document(_value, _base_uri, _owner, acc, _role), do: acc
+  defp do_scan_document(_value, _base_uri, _owner, acc, _role, _path), do: acc
 
   defp update_resource_owner(_schema, _id, _parent_base, _resolved_base, nil), do: nil
 

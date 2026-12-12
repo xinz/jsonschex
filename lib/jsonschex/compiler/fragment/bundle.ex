@@ -4,6 +4,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   alias JSONSchex.Compiler.Fragment
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   alias JSONSchex.Types.{Error, ErrorContext}
+  require SchemaTraversal
 
   # Generated `$defs` keys are storage slots, not reference identities. Resources
   # retain their identity through `$id` and anchors, and no generated reference
@@ -29,9 +30,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   @doc false
   def bundle(document, opts) when (is_map(document) or is_boolean(document)) and is_list(opts) do
-    with {:ok, entry_schema, base_uri} <- Fragment.entry(document, opts),
-         {:ok, bundle} <- build(document, entry_schema, base_uri, opts) do
-      {:ok, bundle}
+    with {:ok, entry_schema, base_uri, path} <- Fragment.entry_with_path(document, opts) do
+      build(document, entry_schema, base_uri, path, opts)
     end
   end
 
@@ -44,30 +44,27 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
      )}
   end
 
-  defp build(_document, entry_schema, _base_uri, _opts) when is_boolean(entry_schema) do
+  defp build(_document, entry_schema, _base_uri, _path, _opts) when is_boolean(entry_schema) do
     {:ok, entry_schema}
   end
 
-  defp build(document, entry_schema, base_uri, opts) when is_map(entry_schema) do
-    {entry_resource, entry_base, entry_resources} =
-      entry_resource_context(document, Keyword.get(opts, :entry), base_uri)
+  defp build(document, entry_schema, base_uri, path, opts) when is_map(entry_schema) do
+    context = entry_resource_context(document, base_uri, path)
 
-    bundle =
-      entry_resource
-      |> merge_entry_schema(entry_schema)
-      |> put_entry_base_uri(entry_schema, entry_base)
+    # Validate the winning $defs before invoking the loader, just as Map.merge/2 would select it.
+    defs_owner = if Map.has_key?(entry_schema, "$defs"), do: entry_schema, else: context.resource
 
-    with :ok <- validate_generated_defs(bundle),
+    with :ok <- validate_generated_defs(defs_owner),
          {:ok, {external_resources, reachable_anchors, base_aliases}} <-
-           collect_external_resources(document, entry_schema, entry_base, entry_resources, base_uri, opts) do
+           collect_external_resources(document, entry_schema, context, base_uri, path, opts) do
       # Resolution retains every alias; rewriting only needs actual redirects.
       # An empty map lets identity-only bundles skip all deep rewrite passes.
       rewrite_aliases = Map.reject(base_aliases, fn {base, target} -> base == target end)
 
       bundle =
-        bundle
-        |> rewrite_external_refs(entry_base, rewrite_aliases, :schema)
-        |> put_context_document(document, entry_resource, base_uri, rewrite_aliases)
+        document
+        |> build_bundle_root(entry_schema, context, rewrite_aliases)
+        |> put_context_document(document, context.resource, base_uri, rewrite_aliases, path)
         |> put_external_resources(external_resources, rewrite_aliases)
         |> put_reachable_anchors(reachable_anchors, rewrite_aliases)
 
@@ -75,11 +72,29 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
-  defp merge_entry_schema(document, entry_schema) when is_map(document) do
-    Map.merge(document, entry_schema)
-  end
+  # Rewrite before merging: the containing document may have OpenAPI slots that
+  # are just extension names in the entry. Each base precedes its own root's $id.
+  defp build_bundle_root(document, entry_schema, context, aliases) do
+    entry = rewrite_external_refs(entry_schema, context.inherited_base, aliases, :schema)
 
-  defp merge_entry_schema(_document, entry_schema), do: entry_schema
+    root =
+      cond do
+        context.path_in_resource == [] ->
+          entry
+
+        map_size(aliases) == 0 ->
+          Map.merge(context.resource, entry)
+
+        true ->
+          role = if context.resource === document, do: :document, else: :schema
+
+          context.resource
+          |> rewrite_object_refs(context.resource_base, aliases, role, context.path_in_resource, Map.keys(entry))
+          |> Map.merge(entry)
+      end
+
+    put_entry_base_uri(root, entry_schema, context.inherited_base)
+  end
 
   defp put_bundle_base_uri(bundle, base_uri) when is_map(bundle) and is_binary(base_uri) do
     Map.put_new(bundle, "$id", base_uri)
@@ -109,16 +124,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp validate_generated_defs(_bundle), do: :ok
 
-  defp put_context_document(bundle, document, entry_resource, _base_uri, _base_aliases)
+  defp put_context_document(bundle, document, entry_resource, _base_uri, _base_aliases, _path)
        when document == entry_resource do
     bundle
   end
 
-  defp put_context_document(bundle, document, _entry_resource, base_uri, base_aliases)
+  defp put_context_document(bundle, document, _entry_resource, base_uri, base_aliases, path)
        when is_map(document) do
     context_document =
       document
-      |> rewrite_external_refs(base_uri, base_aliases, :document)
+      |> rewrite_external_refs(base_uri, base_aliases, :document, path)
       |> put_effective_base_uri(base_uri)
 
     put_generated_defs(bundle, %{@context_definition_key => context_document})
@@ -133,19 +148,19 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp put_effective_base_uri(document, _retrieval_base), do: document
 
-  defp collect_external_resources(document, entry_schema, entry_base, entry_resources, base_uri, opts) do
+  defp collect_external_resources(document, entry_schema, context, base_uri, path, opts) do
     state = %State{loader: Keyword.get(opts, :loader)}
 
     state = put_resource_root(state, base_uri, document, base_uri)
 
     state =
-      Enum.reduce(entry_resources, state, fn {resource, resource_base}, acc ->
+      Enum.reduce(context.resources, state, fn {resource, resource_base}, acc ->
         index_schema_tree(acc, resource, resource_base)
       end)
 
-    state = index_fallback_anchors(state, document, base_uri)
+    state = index_fallback_anchors(state, document, base_uri, path)
 
-    case walk_reachable(entry_schema, entry_base, {[], %{}}, state) do
+    case walk_reachable(entry_schema, context.inherited_base, {[], %{}}, state) do
       {:ok, state} ->
         {:ok, {state.external_resources, state.reachable_anchors, state.base_aliases}}
 
@@ -190,11 +205,28 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   # Anchors have no URI that can be loaded, so a containing non-schema document
   # needs a discovery fallback. These candidates never register `$id` resources
   # or dynamic scope and are consulted only after authoritative schema metadata.
-  defp index_fallback_anchors(state, value, base_uri) do
-    do_index_fallback_anchors(state, value, base_uri, [])
+  defp index_fallback_anchors(state, value, base_uri, entry_path \\ nil) do
+    do_index_fallback_anchors(state, value, base_uri, [], :document, entry_path)
   end
 
-  defp do_index_fallback_anchors(state, value, base_uri, path) when is_map(value) do
+  defp do_index_fallback_anchors(state, entries, base_uri, path, role, entry_path)
+       when SchemaTraversal.is_named_map(role, entries, entry_path) do
+    child_role = SchemaTraversal.named_child_role(role)
+
+    Enum.reduce(entries, state, fn
+      {key, child}, acc when SchemaTraversal.is_traversable_entry(role, child) ->
+        rest = SchemaTraversal.child_path(entry_path, key)
+        do_index_fallback_anchors(acc, child, base_uri, [key | path], child_role, rest)
+
+      _entry, acc ->
+        acc
+    end)
+  end
+
+  defp do_index_fallback_anchors(state, value, base_uri, path, role, entry_path) when is_map(value) do
+    role = if entry_path == [], do: :schema, else: role
+    schema_context? = role == :schema or SchemaTraversal.schema_candidate?(value)
+
     state =
       ["$anchor", "$dynamicAnchor"]
       |> Enum.reduce(state, fn keyword, acc ->
@@ -205,19 +237,28 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       end)
 
     Enum.reduce(value, state, fn {key, child}, acc ->
-      do_index_fallback_anchors(acc, child, base_uri, [key | path])
+      if schema_context? and SchemaTraversal.instance_annotation?(key, child) do
+        acc
+      else
+        child_role = SchemaTraversal.document_child_role(role, schema_context?, key, child)
+        rest = SchemaTraversal.child_path(entry_path, key)
+        do_index_fallback_anchors(acc, child, base_uri, [key | path], child_role, rest)
+      end
     end)
   end
 
-  defp do_index_fallback_anchors(state, value, base_uri, path) when is_list(value) do
+  defp do_index_fallback_anchors(state, value, base_uri, path, role, entry_path) when is_list(value) do
+    entry_path = SchemaTraversal.list_path(value, entry_path)
+
     value
     |> Enum.with_index()
     |> Enum.reduce(state, fn {child, index}, acc ->
-      do_index_fallback_anchors(acc, child, base_uri, [index | path])
+      rest = SchemaTraversal.child_path(entry_path, index)
+      do_index_fallback_anchors(acc, child, base_uri, [index | path], role, rest)
     end)
   end
 
-  defp do_index_fallback_anchors(state, _value, _base_uri, _path), do: state
+  defp do_index_fallback_anchors(state, _value, _base_uri, _path, _role, _entry_path), do: state
 
   defp put_fallback_anchor(state, base_uri, anchor, schema, path) do
     anchor_uri = URIUtil.resolve(base_uri, "#" <> anchor)
@@ -516,29 +557,22 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     URIUtil.join_fragment(Map.get(base_aliases, base, base), fragment)
   end
 
-  defp entry_resource_context(document, entry, base_uri) do
-    case entry_pointer_fragment(entry) do
-      nil ->
-        {document, base_uri, []}
-
-      fragment ->
-        case ResourceContext.resolve(document, base_uri, fragment) do
-          {:ok, context} -> {context.resource, context.inherited_base, context.resources}
-          :error -> {document, base_uri, []}
-        end
+  defp entry_resource_context(document, base_uri, path) do
+    # A root entry has no ancestors; walk_reachable/4 indexes the entry itself.
+    with [_ | _] <- path,
+         {:ok, context} <- ResourceContext.resolve_path(document, base_uri, path) do
+      context
+    else
+      _ ->
+        %{
+          resource: document,
+          resource_base: base_uri,
+          inherited_base: base_uri,
+          path_in_resource: path,
+          resources: []
+        }
     end
   end
-
-  defp entry_pointer_fragment(""), do: nil
-  defp entry_pointer_fragment("#"), do: nil
-  defp entry_pointer_fragment("/" <> _ = entry), do: entry
-  defp entry_pointer_fragment(entry) when is_binary(entry) do
-    fragment = URIUtil.fragment(entry)
-    if URIUtil.pointer_fragment?(fragment), do: fragment, else: nil
-  end
-  defp entry_pointer_fragment(_entry), do: nil
-
-
 
   defp load_resource(loader, base) do
     case loader.(base) do
@@ -559,52 +593,66 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp base_uri_or_original(base_uri, _original_base) when is_binary(base_uri), do: base_uri
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
-  defp rewrite_external_refs(value, _current_base, base_aliases, _role) when map_size(base_aliases) == 0 do
+  defp rewrite_external_refs(value, current_base, base_aliases, role, entry_path \\ nil)
+
+  defp rewrite_external_refs(value, _current_base, base_aliases, _role, _path) when map_size(base_aliases) == 0 do
     value
   end
 
-  defp rewrite_external_refs(schemas, current_base, base_aliases, :schema_map) when is_map(schemas) do
-    Map.new(schemas, fn {name, value} ->
-      {name, rewrite_external_refs(value, current_base, base_aliases, :schema)}
-    end)
-  end
+  defp rewrite_external_refs(entries, current_base, base_aliases, role, path)
+       when SchemaTraversal.is_named_map(role, entries, path) do
+    child_role = SchemaTraversal.named_child_role(role)
 
-  defp rewrite_external_refs(dependencies, current_base, base_aliases, :dependencies_map)
-       when is_map(dependencies) do
-    Map.new(dependencies, fn
-      {name, value} when is_map(value) ->
-        {name, rewrite_external_refs(value, current_base, base_aliases, :schema)}
+    Map.new(entries, fn
+      {name, value} when SchemaTraversal.is_traversable_entry(role, value) ->
+        rest = SchemaTraversal.child_path(path, name)
+        {name, rewrite_external_refs(value, current_base, base_aliases, child_role, rest)}
 
       {name, value} ->
         {name, value}
     end)
   end
 
-  defp rewrite_external_refs(schema, current_base, base_aliases, role) when is_map(schema) do
+  defp rewrite_external_refs(schema, current_base, base_aliases, role, path) when is_map(schema) do
+    role = if path == [], do: :schema, else: role
+    rewrite_object_refs(schema, current_base, base_aliases, role, path, [])
+  end
+
+  defp rewrite_external_refs(list, current_base, base_aliases, role, nil) when is_list(list) do
+    Enum.map(list, &rewrite_external_refs(&1, current_base, base_aliases, role))
+  end
+
+  defp rewrite_external_refs(list, current_base, base_aliases, role, path) when is_list(list) do
+    path = SchemaTraversal.list_path(list, path)
+    Enum.with_index(list, fn value, index ->
+      rewrite_external_refs(value, current_base, base_aliases, role, SchemaTraversal.child_path(path, index))
+    end)
+  end
+
+  defp rewrite_external_refs(value, _current_base, _base_aliases, _role, _path), do: value
+
+  defp rewrite_object_refs(schema, current_base, aliases, role, path, overridden_keys) do
+    # Infer context and resolve $id from the original object, but never descend
+    # into fields the entry will replace.
     schema_context? = role == :schema or SchemaTraversal.schema_candidate?(schema)
-    new_base = resolve_base_from_id(schema, current_base)
+    base = resolve_base_from_id(schema, current_base)
 
     schema
-    |> Enum.map(fn
+    |> Map.drop(overridden_keys)
+    |> Map.new(fn
       {keyword, ref} when keyword in ["$ref", "$dynamicRef"] and is_binary(ref) ->
-        {keyword, rewrite_external_ref(ref, new_base, base_aliases)}
+        {keyword, rewrite_external_ref(ref, base, aliases)}
 
       {key, value} ->
         if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
           {key, value}
         else
-          child_role = if schema_context?, do: SchemaTraversal.document_child_role(key), else: :document
-          {key, rewrite_external_refs(value, new_base, base_aliases, child_role)}
+          child_role = SchemaTraversal.document_child_role(role, schema_context?, key, value)
+          rest = SchemaTraversal.child_path(path, key)
+          {key, rewrite_external_refs(value, base, aliases, child_role, rest)}
         end
     end)
-    |> Map.new()
   end
-
-  defp rewrite_external_refs(list, current_base, base_aliases, role) when is_list(list) do
-    Enum.map(list, &rewrite_external_refs(&1, current_base, base_aliases, role))
-  end
-
-  defp rewrite_external_refs(value, _current_base, _base_aliases, _role), do: value
 
   defp rewrite_external_ref(ref, current_base, base_aliases) do
     resolved = URIUtil.resolve(current_base, ref)

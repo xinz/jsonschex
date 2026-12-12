@@ -691,6 +691,213 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
              validate_both(compiled, %{"child" => "other"})
   end
 
+  describe "OpenAPI responses.default" do
+    @entry "#/components/schemas/Entry"
+    @response_schema ~w(paths /pets get responses default content application/json schema)
+
+    for {draft, keyword, ref} <- [
+          {"draft7", "$id", "$ref"},
+          {"draft2020_12", "$anchor", "$ref"},
+          {"draft2020_12", "$dynamicAnchor", "$dynamicRef"}
+        ] do
+      test "compile_fragment resolves #{keyword} in a response schema (#{draft})" do
+        name = if unquote(draft) == "draft7", do: "#err", else: "err"
+        response = %{unquote(keyword) => name, "const" => "failed"}
+        doc = response_document(response, %{"Entry" => %{unquote(ref) => "#err"}})
+
+        assert {:ok, compiled} = JSONSchex.compile_fragment(doc, entry: @entry, draft: unquote(draft))
+        assert :ok = validate_local(compiled, "failed")
+        assert {:error, [%{rule: :const}]} = validate_local(compiled, "ok")
+      end
+    end
+
+    test "compile_fragment does not let an instance anchor override a component anchor" do
+      schemas = %{
+        "Entry" => %{"$ref" => "#real"},
+        "Target" => %{"$anchor" => "real", "type" => "string"},
+        "ZData" => %{"default" => %{"$anchor" => "real", "type" => "number"}}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(response_document(%{}, schemas), entry: @entry)
+      assert :ok = validate_local(compiled, "str")
+      assert {:error, [%{rule: :type}]} = validate_local(compiled, 42)
+    end
+
+    test "bundle_fragment ignores instance annotations when counting fallback anchors" do
+      fake = %{"$anchor" => "err"}
+      schemas = %{
+        "Entry" => %{"$ref" => "#err"},
+        "Data" => %{"default" => fake},
+        "Examples" => %{"const" => fake, "examples" => [fake], "enum" => [fake]}
+      }
+
+      doc = response_document(%{"$anchor" => "err", "type" => "integer"}, schemas)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: @entry)
+      assert {:ok, compiled} = JSONSchex.compile(bundle)
+      assert :ok = validate_local(compiled, 1)
+      assert {:error, [%{rule: :type}]} = validate_local(compiled, "1")
+    end
+
+    test "bundle_fragment distinguishes inherited OpenAPI components from entry content extensions" do
+      ref = %{"$ref" => "error.json"}
+      entry = Map.put(ref, "content", %{"custom" => %{"schema" => %{"default" => ref}}})
+      schemas = %{"Entry" => entry, "Data" => %{"default" => ref}}
+      doc = Map.put(response_document(%{}, schemas), "content", %{"overridden" => true})
+      loader = fn "/api/error.json" ->
+        {:ok, %{document: %{"type" => "integer"}, base_uri: "/mirror/error.json"}}
+      end
+
+      opts = [entry: @entry, base_uri: "/api/openapi.json", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["$ref"] == "/mirror/error.json"
+      assert get_in(bundle, ~w(components schemas Data default)) == ref
+      assert get_in(bundle, ~w(content custom schema default $ref)) == "/mirror/error.json"
+      assert bundle["content"] == get_in(bundle, ~w(components schemas Entry content))
+      refute Map.has_key?(bundle["content"], "overridden")
+    end
+
+    test "bundle_fragment rewrites a redirected response reference but preserves instance data" do
+      data = %{"$ref" => "error.json"}
+      schemas = %{"Entry" => %{"$ref" => "#err"}, "Data" => %{"default" => data}}
+      doc = response_document(%{"$anchor" => "err", "type" => "object", "$ref" => "error.json"}, schemas)
+      loader = fn
+        "/api/error.json" -> {:ok, %{document: %{"required" => ["code"]}, base_uri: "/mirror/error.json"}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      opts = [entry: @entry, base_uri: "/api/openapi.json", loader: loader]
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert get_in(bundle, @response_schema ++ ["$ref"]) == "/mirror/error.json"
+      assert get_in(bundle, ~w(components schemas Data default)) == data
+      assert {:ok, bundled} = JSONSchex.compile(bundle)
+
+      for compiled <- [direct, bundled] do
+        assert :ok = validate_local(compiled, %{"code" => 500})
+        assert {:error, [%{rule: :required}]} = validate_local(compiled, %{})
+      end
+    end
+  end
+
+  describe "OpenAPI parameters and headers" do
+    test "only real schema anchors participate in fragment resolution and fallback indexing" do
+      real = %{"schema" => %{"$anchor" => "value", "type" => "integer"}}
+      fake = %{"schema" => %{"default" => %{"$anchor" => "value", "type" => "string"}}}
+
+      for {parameter, header} <- [{real, fake}, {fake, real}] do
+        response = %{"description" => "ok", "headers" => %{"X-Value" => header}}
+        doc = %{
+          "entry" => %{"$ref" => "#value"},
+          "parameters" => [Map.merge(parameter, %{"name" => "value", "in" => "query"})],
+          "responses" => %{"200" => response}
+        }
+
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, entry: "#/entry")
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#/entry")
+        assert {:ok, bundled} = JSONSchex.compile(bundle)
+        for compiled <- [direct, bundled] do
+          assert :ok = validate_local(compiled, 1)
+          assert {:error, [%{rule: :type}]} = validate_local(compiled, "1")
+        end
+      end
+    end
+
+    test "redirects schema references but preserves default data in inline and named objects" do
+      ref = %{"$ref" => "value.json"}
+      real = %{"schema" => ref}
+      literal = %{"schema" => %{"default" => ref}}
+      named = %{"const" => real, "default" => literal}
+      doc = %{
+        "entry" => ref,
+        "parameters" => [real, literal],
+        "headers" => named,
+        "components" => %{"parameters" => named, "headers" => named}
+      }
+      loader = fn "/api/value.json" -> {:ok, %{document: %{}, base_uri: "/mirror/value.json"}} end
+      opts = [entry: "#/entry", base_uri: "/api/openapi.json", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      rewritten = %{"schema" => %{"$ref" => "/mirror/value.json"}}
+      assert bundle["parameters"] == [rewritten, literal]
+      for objects <- [bundle["headers"], bundle["components"]["parameters"], bundle["components"]["headers"]] do
+        assert objects == %{"const" => rewritten, "default" => literal}
+      end
+    end
+  end
+
+  test "bundle_fragment discovers fallback anchors in a known schema's components extension" do
+    target = %{"$anchor" => "custom", "type" => "integer"}
+    schema = %{
+      "$ref" => "#custom",
+      "components" => %{"schemas" => %{"X" => %{"default" => target}}}
+    }
+
+    for {doc, entry} <- [{schema, "#"}, {%{"a/b" => [schema]}, "#/a~1b/0"}] do
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: entry)
+      assert {:ok, compiled} = JSONSchex.compile(bundle)
+      assert :ok = validate_local(compiled, 1)
+      assert {:error, [%{rule: :type}]} = validate_local(compiled, "1")
+    end
+  end
+
+  test "overriding type does not turn an inherited default into a reference container" do
+    data = %{"$ref" => "error.json"}
+    entry = %{"type" => "integer", "$ref" => "error.json"}
+    doc = %{"type" => "number", "default" => data, "entry" => entry}
+    loader = fn "/api/error.json" -> {:ok, %{document: %{}, base_uri: "/mirror/error.json"}} end
+    opts = [entry: "#/entry", base_uri: "/api/openapi.json", loader: loader]
+
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    assert bundle["type"] == "integer"
+    assert bundle["$ref"] == "/mirror/error.json"
+    assert bundle["default"] == data
+  end
+
+  test "rewriting only treats the selected copy of an arbitrary document node as a schema" do
+    ref = %{"$ref" => "error.json"}
+    entry = Map.put(ref, "content", %{"custom" => %{"schema" => %{"default" => ref}}})
+    doc = %{"a/b" => [entry, entry], "content" => %{"unused" => %{"$id" => 123}}}
+    loader = fn "/api/error.json" -> {:ok, %{document: %{}, base_uri: "/mirror/error.json"}} end
+    opts = [entry: "#/a~1b/0", base_uri: "/api/openapi.json", loader: loader]
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    [selected, sibling] = bundle["a/b"]
+    assert selected["content"] == bundle["content"]
+    assert get_in(selected, ~w(content custom schema default $ref)) == "/mirror/error.json"
+    assert get_in(sibling, ~w(content custom schema default)) == ref
+  end
+
+  for keyword <- ["properties", "$defs", "dependencies"] do
+    test "#{keyword} treats default as a schema name during scanning and fallback indexing" do
+      named = %{"$anchor" => "real", "type" => "integer"}
+      # A sibling named `const` would make an unclassified map look like a schema.
+      names = %{"default" => named, "const" => %{"default" => %{"$anchor" => "real"}}}
+      doc = %{"entry" => %{"$ref" => "#real"}, "other" => %{unquote(keyword) => names}}
+
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, entry: "#/entry")
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#/entry")
+      assert {:ok, bundled} = JSONSchex.compile(bundle)
+
+      for compiled <- [direct, bundled] do
+        assert :ok = validate_local(compiled, 1)
+        assert {:error, [%{rule: :type}]} = validate_local(compiled, "1")
+      end
+    end
+  end
+
+  defp response_document(response_schema, schemas) do
+    responses = %{
+      "200" => %{"description" => "ok"},
+      "default" => %{
+        "description" => "err",
+        "content" => %{"application/json" => %{"schema" => response_schema}}
+      }
+    }
+
+    %{
+      "paths" => %{"/pets" => %{"get" => %{"responses" => responses}}},
+      "components" => %{"schemas" => schemas}
+    }
+  end
+
   defp compile_tree(remote_id, child_uri, loader_base) do
     root = %{
       "$id" => "https://outer.example/root",

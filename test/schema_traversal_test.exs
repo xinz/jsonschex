@@ -194,21 +194,172 @@ defmodule JSONSchex.Test.SchemaTraversal do
     assert ScopeScanner.scan_document(schema, nil, draft: "draft7") == expected
   end
 
-  test "Draft 7 document scanning prunes both resources and refs inside actual schema annotations" do
-    child = %{"$id" => "https://example.test/ignored", "$ref" => "#/missing"}
+  for draft <- ["draft7", "draft2020_12"] do
+    test "selected default-only schemas do not compile instance data (#{draft})" do
+      id = "https://example.test/fake"
+      schema = %{"default" => %{"$id" => id, "pattern" => "["}}
 
-    for keyword <- ["$defs", "prefixItems", "contentSchema", "additionalItems",
-                    "$anchor", "$dynamicAnchor", "$dynamicRef"],
+      for {entry, doc} <- [{"#", schema}, {"#/a~1b/0", %{"a/b" => [schema]}}] do
+        assert {:ok, compiled} = JSONSchex.compile_fragment(doc, entry: entry, draft: unquote(draft))
+        refute Map.has_key?(compiled.defs, id)
+      end
+    end
+
+    test "default-only media type schemas do not contribute resources or refs (#{draft})" do
+      schema = %{"default" => %{"$id" => "#fake", "nested" => %{"$ref" => "#/missing"}}}
+      response = %{"content" => %{"application/json" => %{"schema" => schema}}}
+      doc = %{"responses" => %{"default" => response}}
+      assert ScopeScanner.scan_document(doc, nil, draft: unquote(draft)) == {%{}, MapSet.new()}
+    end
+
+    test "dependencies only contribute schema-valued resources and refs (#{draft})" do
+      real = %{"$id" => "https://example.test/real", "not" => %{"$ref" => "#real"}}
+      # Even malformed property lists must not introduce schemas during discovery.
+      fake = %{"$id" => "https://example.test/fake", "not" => %{"$ref" => "#fake"}}
+      doc = %{"dependencies" => %{"a" => ["b"], "b" => real, "c" => [fake], "d" => false}}
+      assert ScopeScanner.scan_document(doc, nil, draft: unquote(draft)) ==
+               {%{real["$id"] => real}, MapSet.new(["#real"])}
+    end
+
+    test "parameter arrays and response headers protect default-only schemas (#{draft})" do
+      schema = %{"default" => %{"$id" => "#fake", "not" => %{"$ref" => "#/missing"}}}
+
+      for fields <- [%{"schema" => schema}, %{"content" => %{"application/json" => %{"schema" => schema}}}] do
+        parameter = Map.merge(fields, %{"name" => "filter", "in" => "query"})
+        response = %{"description" => "err", "headers" => %{"X-Error" => fields}}
+        operation = %{"parameters" => [parameter], "responses" => %{"default" => response}}
+        doc = %{"paths" => %{"/pets" => %{"get" => operation}}}
+        assert ScopeScanner.scan_document(doc, nil, draft: unquote(draft)) == {%{}, MapSet.new()}
+      end
+    end
+
+    test "parameter and header component names never prune real schemas (#{draft})" do
+      first = %{"$id" => "https://example.test/first"}
+      second = %{"$id" => "https://example.test/second"}
+      literal = %{"default" => %{"$id" => "#fake"}}
+
+      for key <- ["parameters", "headers"] do
+        names = %{
+          "const" => %{"schema" => first},
+          "default" => %{"schema" => second},
+          "prefixItems" => %{"schema" => literal}
+        }
+        doc = %{"components" => %{key => names}}
+        assert ScopeScanner.scan_document(doc, nil, draft: unquote(draft)) ==
+                 {%{first["$id"] => first, second["$id"] => second}, MapSet.new()}
+      end
+    end
+
+    test "default and prefixItems are component names, not keywords (#{draft})" do
+      schemas = %{
+        "default" => %{"$id" => "https://example.test/first"},
+        "prefixItems" => %{"$id" => "https://example.test/second"}
+      }
+      doc = %{"components" => %{"schemas" => schemas}}
+      {registry, _refs} = ScopeScanner.scan_document(doc, nil, draft: unquote(draft))
+      assert registry == Map.new(schemas, fn {_, schema} -> {schema["$id"], schema} end)
+    end
+  end
+
+  test "only document nodes start OpenAPI roles, even with a schema-like description" do
+    for {key, role} <- [{"components", :components}, {"content", :content}] do
+      assert SchemaTraversal.document_child_role(:document, true, key) == role
+      assert SchemaTraversal.document_child_role(:document, false, key) == role
+      assert SchemaTraversal.document_child_role(:schema, true, key) == :document
+    end
+  end
+
+  test "selected schemas keep components and content extensions in ordinary document traversal" do
+    first = %{"$id" => "https://example.test/first"}
+    second = %{"$id" => "https://example.test/second"}
+    schema = %{
+      "components" => %{"schemas" => %{"X" => %{"default" => first}}},
+      "content" => %{"custom" => %{"schema" => %{"default" => second}}}
+    }
+
+    for draft <- ["draft7", "draft2020_12"] do
+      opts = [draft: draft, schema_path: ["entry"]]
+      {registry, _refs} = ScopeScanner.scan_document(%{"entry" => schema}, nil, opts)
+      assert registry == %{first["$id"] => first, second["$id"] => second}
+    end
+  end
+
+  test "parameter and header extensions and unrelated container shapes remain ordinary data" do
+    target = %{"$id" => "https://example.test/target"}
+    item = %{"schema" => %{"default" => target}}
+
+    for draft <- ["draft7", "draft2020_12"],
+        {doc, path} <- [{%{"parameters" => item}, nil}, {%{"headers" => [item]}, nil},
+                        {%{"parameters" => [item]}, []}, {%{"headers" => %{"X" => item}}, []}] do
+      {registry, _refs} = ScopeScanner.scan_document(doc, nil, draft: draft, schema_path: path)
+      assert registry == %{target["$id"] => target}
+    end
+  end
+
+  test "bare schema and schemas keys do not mark unrelated containers as OpenAPI slots" do
+    target = %{"$id" => "https://example.test/target"}
+    responses = %{"default" => target}
+
+    for draft <- ["draft7", "draft2020_12"],
+        doc <- [%{"schema" => responses}, %{"schemas" => %{"responses" => responses}}] do
+      {registry, _refs} = ScopeScanner.scan_document(doc, nil, draft: draft)
+      assert registry == %{target["$id"] => target}
+    end
+  end
+
+  @draft7_ignored_names ~w(
+    $defs $anchor $dynamicAnchor $dynamicRef $vocabulary prefixItems dependentSchemas
+    dependentRequired contentSchema unevaluatedItems unevaluatedProperties minContains
+    maxContains deprecated additionalItems
+  )
+
+  test "Draft 7 prunes ignored subtrees in inferred and inherited schema contexts" do
+    # A sibling $ref would suppress the child's own $id even without pruning.
+    child = %{"$id" => "https://example.test/ignored", "not" => %{"$ref" => "#/missing"}}
+
+    for keyword <- @draft7_ignored_names,
         schema <- [%{"type" => "integer", keyword => child},
                    %{"const" => 42, keyword => child},
-                   %{"default" => %{}, keyword => child},
                    %{"examples" => [], keyword => child},
                    %{"properties" => %{"value" => %{keyword => child}}}] do
       document = %{"arbitrary" => [schema]}
-      {registry, refs} = ScopeScanner.scan_document(document, nil, draft: "draft7")
+      assert ScopeScanner.scan_document(document, nil, draft: "draft7") == {%{}, MapSet.new()}
+    end
+  end
 
-      refute Map.has_key?(registry, "https://example.test/ignored")
-      refute MapSet.member?(refs, "#/missing")
+  test "Draft 7 explicit selection prunes both default data and ignored keyword subtrees" do
+    data = %{"$id" => "https://example.test/data"}
+    child = %{"$id" => "https://example.test/ignored", "not" => %{"$ref" => "#/missing"}}
+
+    for keyword <- @draft7_ignored_names do
+      document = %{"arbitrary" => [%{"default" => data, keyword => child}]}
+      opts = [draft: "draft7", schema_path: ["arbitrary", "0"]]
+      assert ScopeScanner.scan_document(document, nil, opts) == {%{}, MapSet.new()}
+    end
+  end
+
+  test "Draft 7 discovers both default and ignored keyword names in ordinary document containers" do
+    first = %{"$id" => "https://example.test/first"}
+    second = %{"$id" => "https://example.test/second"}
+    expected = %{first["$id"] => first, second["$id"] => second}
+
+    for name <- @draft7_ignored_names do
+      document = %{"models" => %{"default" => first, name => second}}
+      assert ScopeScanner.scan_document(document, nil, draft: "draft7") == {expected, MapSet.new()}
+    end
+  end
+
+  test "Draft 7 compile_fragment resolves both models by ID when named default and prefixItems" do
+    models = %{
+      "default" => %{"$id" => "https://example.test/first", "const" => "first"},
+      "prefixItems" => %{"$id" => "https://example.test/second", "const" => "second"}
+    }
+
+    for {_name, model} <- models do
+      document = %{"models" => models, "entry" => %{"$ref" => model["$id"]}}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", draft: "draft7")
+      assert :ok = JSONSchex.validate(compiled, model["const"])
+      assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, "other")
     end
   end
 
