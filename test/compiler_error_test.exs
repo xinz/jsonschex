@@ -87,6 +87,83 @@ defmodule JSONSchex.Test.CompilerErrorTest do
     end
   end
 
+  describe "URI keyword errors" do
+    for {draft, keyword} <- [{"draft7", "$id"}, {"draft2020_12", "$id"}, {"draft2020_12", "$dynamicRef"}] do
+      test "rejects non-string #{keyword} before URI resolution (#{draft})" do
+        keyword = unquote(keyword)
+
+        for base <- [nil, "https://example.test/root.json"],
+            value <- [nil, false, true, 123, 1.5, [], %{}] do
+          opts = [draft: unquote(draft), base_uri: base]
+          schema = %{keyword => value}
+          assert {:error, %Error{} = error} = JSONSchex.compile(schema, opts)
+          assert error.rule == :invalid_keyword_value
+          assert error.path == [keyword]
+          assert error.value === value
+          assert error.context.contrast == "string"
+          assert error.context.input === value
+          assert JSONSchex.format_error(error) == "Keyword '#{keyword}' must be a string, got: #{inspect(value)}"
+          assert {:error, ^error} = JSONSchex.compile(%{"properties" => %{"x" => schema}}, opts)
+          assert {:error, ^error} = JSONSchex.compile_fragment(%{"x" => schema}, [entry: "#/x"] ++ opts)
+        end
+      end
+
+      test "invalid #{keyword} on an arbitrary pointer target follows the $ref error path (#{draft})" do
+        keyword = unquote(keyword)
+        schema = %{"$ref" => "#/target", "target" => %{keyword => 123}}
+        opts = [draft: unquote(draft), base_uri: "https://example.test/root.json"]
+        assert {:ok, compiled} = JSONSchex.compile(schema, opts)
+        assert {:error, [%{rule: :ref, context: %{contrast: "invalid_schema", error_detail: detail}}]} =
+                 JSONSchex.validate(compiled, 1)
+        refute JSONSchex.valid?(compiled, 1)
+        assert %Error{rule: :invalid_keyword_value, path: [^keyword], value: 123} = detail
+      end
+    end
+
+    test "invalid URI keywords retain the enclosing definition path" do
+      for keyword <- ["$id", "$dynamicRef"] do
+        schema = %{"$defs" => %{"Value" => %{keyword => nil}}}
+        assert {:error, %Error{rule: :invalid_keyword_value, path: ["$defs", "Value", ^keyword]}} =
+                 JSONSchex.compile(schema)
+      end
+    end
+
+    test "an anchor does not hide an invalid $id during scope compilation" do
+      doc = %{"entry" => %{"$ref" => "#value"}, "target" => %{"$anchor" => "value", "$id" => false}}
+      assert {:error, %Error{rule: :invalid_keyword_value, path: ["$id"], value: false}} =
+               JSONSchex.compile_fragment(doc, entry: "#/entry")
+    end
+
+    test "empty strings are valid URI keyword values" do
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:ok, _} = JSONSchex.compile(%{"$id" => ""}, draft: draft)
+      end
+
+      assert {:ok, compiled} = JSONSchex.compile(%{"$dynamicRef" => ""})
+      assert [%{name: :dynamicRef, params: %{ref: "", resolved_uri: ""}}] = compiled.rules
+    end
+
+    test "Draft 2020-12 validates URI keywords alongside $ref" do
+      for keyword <- ["$id", "$dynamicRef"] do
+        schema = %{"$ref" => "#/value", keyword => false}
+        assert {:error, %Error{rule: :invalid_keyword_value, path: [^keyword], value: false}} =
+                 JSONSchex.compile(schema)
+      end
+    end
+
+    test "Draft 7 ignores $dynamicRef and $id siblings of $ref, including on pointer targets" do
+      schema = %{
+        "$ref" => "#/target",
+        "$id" => nil,
+        "target" => %{"$ref" => "#/value", "$id" => 123},
+        "value" => %{"$dynamicRef" => 123, "type" => "integer"}
+      }
+      assert {:ok, compiled} = JSONSchex.compile(schema, draft: "draft7", base_uri: "https://example.test/root")
+      assert :ok = JSONSchex.validate(compiled, 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, "1")
+    end
+  end
+
   describe "type keyword errors" do
     test "rejects an unknown type string" do
       assert {:error, %Error{} = error} = JSONSchex.compile(%{"type" => "1"})

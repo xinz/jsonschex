@@ -341,10 +341,15 @@ defmodule JSONSchex.Compiler do
 
     case reusable do
       {:ok, compiled} -> {:ok, compiled}
-      nil -> compile_schema_node(Map.delete(raw, "$id"), base, vocabs, ctx)
+      nil -> compile_schema_node(drop_resolved_id(raw), base, vocabs, ctx)
     end
   end
 
+
+  # An anchor may register a schema whose invalid $id was ignored by discovery.
+  # Only remove IDs that have already contributed to the resolved scope URI.
+  defp drop_resolved_id(%{"$id" => id} = schema) when is_binary(id), do: Map.delete(schema, "$id")
+  defp drop_resolved_id(schema), do: schema
 
   defp entry_context(context_document, init_base, {:document, [_ | _] = path}, draft) do
     # Keep the inherited URI and its raw pointer root together while traversing
@@ -485,14 +490,12 @@ defmodule JSONSchex.Compiler do
   # Resolve the pointer first: escaped keys or containing-document definitions
   # may select a different target than the local registry's spelling suggests.
   defp compile_ref_target(fragment, ref, base_uri, vocabs, ctx, local_defs) when is_map(fragment) do
-    base = resolve_uri(base_uri, Map.get(fragment, "$id"), ctx.draft)
-
-    case Map.get(local_defs, ref) do
-      %Schema{source_id: ^base, raw: raw} = compiled when raw === fragment ->
-        {:ok, compiled}
-
-      _ ->
-        compile_schema_node(fragment, base_uri, vocabs, ctx)
+    # Only resolve an ID here for a matching, already validated definition.
+    with %Schema{source_id: base, raw: ^fragment} = compiled <- Map.get(local_defs, ref),
+         ^base <- resolve_uri(base_uri, Map.get(fragment, "$id"), ctx.draft) do
+      {:ok, compiled}
+    else
+      _ -> compile_schema_node(fragment, base_uri, vocabs, ctx)
     end
   end
 
@@ -527,28 +530,36 @@ defmodule JSONSchex.Compiler do
      }}
   end
 
-  # $ref is compiled outside the vocabulary-gated keyword reducer. Validate its
-  # type before resolving its URI or compiling any sibling keywords.
+  # $ref and $id are used before the vocabulary-gated keyword reducer.
   defp compile_schema_node(%{"$ref" => ref}, _parent_base, _vocabs, _ctx) when not is_binary(ref) do
-    {:error,
-     %Error{
-       rule: :invalid_keyword_value,
-       path: ["$ref"],
-       value: ref,
-       context: %ErrorContext{contrast: "string", input: ref}
-     }}
+    invalid_string_keyword("$ref", ref)
+  end
+
+  # Draft 7 ignores all $ref siblings, including invalid IDs. Retain the raw
+  # schema for explicit pointers, but compile only the reference.
+  defp compile_schema_node(%{"$ref" => ref} = schema, parent_base, vocabs, %{draft: "draft7"} = ctx) do
+    compile_schema_map(schema, %{"$ref" => ref}, parent_base, vocabs, ctx)
+  end
+
+  defp compile_schema_node(%{"$id" => id}, _parent_base, _vocabs, _ctx) when not is_binary(id) do
+    invalid_string_keyword("$id", id)
   end
 
   defp compile_schema_node(schema, parent_base, vocabs, ctx) when is_map(schema) do
-    # In Draft 7, a $ref object ignores all sibling keywords, including $id.
-    # In Draft 2020-12 allows $ref to have sibling keywords.
-    effective_schema =
-      if ctx.draft == "draft7" and Map.has_key?(schema, "$ref") do
-        Map.take(schema, ["$ref"])
-      else
-        schema
-      end
+    compile_schema_map(schema, schema, parent_base, vocabs, ctx)
+  end
 
+  defp compile_schema_node(invalid, _parent_base, _vocabs, _ctx) do
+    {:error,
+     %Error{
+       rule: :invalid_keyword_value,
+       path: [],
+       value: invalid,
+       context: %ErrorContext{contrast: "schema", input: invalid}
+     }}
+  end
+
+  defp compile_schema_map(schema, effective_schema, parent_base, vocabs, ctx) do
     declared_id = Map.get(effective_schema, "$id")
     base = resolve_uri(parent_base, declared_id, ctx.draft)
     dynamic_anchor = Map.get(effective_schema, "$dynamicAnchor")
@@ -589,13 +600,13 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp compile_schema_node(invalid, _parent_base, _vocabs, _ctx) do
+  defp invalid_string_keyword(keyword, value) do
     {:error,
      %Error{
        rule: :invalid_keyword_value,
-       path: [],
-       value: invalid,
-       context: %ErrorContext{contrast: "schema", input: invalid}
+       path: [keyword],
+       value: value,
+       context: %ErrorContext{contrast: "string", input: value}
      }}
   end
 
@@ -944,11 +955,7 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_keyword({"$dynamicRef", ref}, _, _base, _vocabs, _ctx) do
-    {:ok,
-     %Rule{
-       name: :dynamicRef,
-       params: ref
-     }}
+    invalid_string_keyword("$dynamicRef", ref)
   end
 
   defp compile_keyword({"$dynamicAnchor", _}, _, _base, _vocabs, _ctx), do: {:ok, nil}
