@@ -94,6 +94,7 @@ defmodule JSONSchex.Compiler do
   See `JSONSchex.compile/2` for options and usage.
   """
   @spec compile(map() | boolean()) :: {:ok, Schema.t()} | {:error, Error.t()}
+  @spec compile(map() | boolean(), keyword()) :: {:ok, Schema.t()} | {:error, Error.t()}
   def compile(raw_schema, opts \\ [])
 
   def compile(raw_schema, opts) when is_map(raw_schema) do
@@ -114,10 +115,10 @@ defmodule JSONSchex.Compiler do
   @doc """
   Compiles a JSON Schema fragment while preserving its surrounding reference context.
 
-  Draft 7 entries inherit ancestor `$id` bases for node compilation. Discovery
-  retains the containing document and retrieval base, while JSON Pointer lookup
-  uses the entry's owning resource, or the containing document if no new resource
-  is declared.
+  In Draft 7 and Draft 2020-12, entries inherit ancestor `$id` bases for
+  compilation. Discovery scans the containing document using its retrieval
+  base. JSON Pointers resolve against the entry's owning resource, which is
+  the containing document if no new resource is declared.
   """
   @spec compile_fragment(map() | boolean(), keyword()) :: {:ok, Schema.t()} | {:error, Error.t()}
   def compile_fragment(document, opts) when (is_map(document) or is_boolean(document)) and is_list(opts) do

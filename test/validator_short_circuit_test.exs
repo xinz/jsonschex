@@ -265,6 +265,19 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       assert_parity(schema, %{"a" => 1, "b" => "ok", "d" => true}, false)
     end
 
+    test "an $id-only branch leaves sibling references and evaluated keys unchanged" do
+      assert {:ok, compiled} = JSONSchex.compile(%{
+        "$id" => "https://example.test/root.json",
+        "$defs" => %{"Fields" => %{"properties" => %{"a" => true}}},
+        "allOf" => [%{"$id" => "child.json"}, %{"$ref" => "#/$defs/Fields"}],
+        "unevaluatedProperties" => false
+      })
+
+      assert_parity(compiled, %{}, true)
+      assert_parity(compiled, %{"a" => 1}, true)
+      assert_parity(compiled, %{"a" => 1, "extra" => 2}, false)
+    end
+
     test "saturated map still enforces remaining assertions including on empty map" do
       {:ok, schema} =
         JSONSchex.compile(%{

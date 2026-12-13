@@ -63,10 +63,10 @@ defmodule JSONSchex.Types do
     @moduledoc """
     Lightweight runtime context threaded through validation.
 
-    Holds a reference to the immutable root `Schema` and carries per-scope
-    state (scope stack, current source ID, raw schema, owner identity token,
-    and resource-local pointer cache) that changes as validation descends
-    through `$id` boundaries.
+    Holds a reference to the immutable root `Schema` and tracks the scope stack,
+    current source ID, raw schema, owner identity token and resource-local pointer
+    cache (`local_refs`). When present, `resource_defs` holds the active resource's
+    own registry so its references can resolve before consulting the shared registry.
     """
     @type scope_entry :: String.t() | {String.t(), map()}
     @type t :: %__MODULE__{

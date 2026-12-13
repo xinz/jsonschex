@@ -5,10 +5,11 @@ defmodule JSONSchex.Validator.ShortCircuit do
   # Avoids allocating `%Error{}`, `%ErrorContext{}`, and `path` lists across all
   # schema nodes. Nodes with `needs_evaluated_annotations: false` run in zero-
   # allocation boolean mode (`valid_entry?/3`). Nodes with
-  # `needs_evaluated_annotations: true` track evaluated property keys and array
-  # indices in a bare map (`%{key => true}`) via `eval_entry/3` with bottom-up
-  # Draft 2020-12 annotation scoping, returning immediately to boolean mode for
-  # child-location validations and once an object's evaluated keys saturate.
+  # `needs_evaluated_annotations: true` collect Draft 2020-12 annotations
+  # bottom-up via `eval_entry/3`. Maps track individual keys and indices;
+  # arrays can also use `{:items_from, start, map}` for a covered suffix or
+  # `:all_items` for full coverage. Child locations and remaining assertions
+  # on fully covered objects or arrays run in boolean mode.
 
   alias JSONSchex.Compiler.Predicates
   alias JSONSchex.Compiler.Predicates.MultipleOf
@@ -61,7 +62,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
     match?({:ok, _}, eval_entry(schema, data, ctx))
   end
 
-  def valid_entry?(%Schema{rules: [], needs_scope_update: false}, _data, _ctx), do: true
+  def valid_entry?(%Schema{rules: []}, _data, _ctx), do: true
 
   def valid_entry?(%Schema{rules: rules, needs_scope_update: false}, data, ctx) do
     run_rules(rules, data, ctx)
@@ -678,7 +679,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   #   or `:all_items` when every item of the array is evaluated.
   # ===========================================================================
 
-  defp eval_entry(%Schema{rules: [], needs_scope_update: false}, _data, _ctx), do: {:ok, %{}}
+  defp eval_entry(%Schema{rules: []}, _data, _ctx), do: {:ok, %{}}
 
   defp eval_entry(%Schema{rules: rules, needs_scope_update: false}, data, ctx) do
     run_eval_rules(rules, data, ctx, %{})
@@ -1026,25 +1027,17 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   # --- Finalizers ---
 
-  defp eval_rule(:unevaluatedProperties, %{false_schema?: true}, data, _ctx, acc)
-       when is_map(data) do
-    if map_size(acc) == map_size(data), do: {:ok, acc}, else: :error
-  end
+  # `run_eval_rules/4` skips the matching finalizer once coverage is complete.
+  defp eval_rule(:unevaluatedProperties, %{false_schema?: true}, data, _ctx, _acc)
+       when is_map(data), do: :error
 
   defp eval_rule(:unevaluatedProperties, %{schema: sub_schema}, data, ctx, acc)
        when is_map(data) do
-    if map_size(acc) == map_size(data) do
-      {:ok, acc}
-    else
-      eval_unevaluated_props(:maps.next(:maps.iterator(data)), sub_schema, ctx, acc)
-    end
+    eval_unevaluated_props(:maps.next(:maps.iterator(data)), sub_schema, ctx, acc)
   end
 
   defp eval_rule(:unevaluatedProperties, _params, _data, _ctx, acc), do: {:ok, acc}
 
-  defp eval_rule(:unevaluatedItems, _params, data, _ctx, :all_items) when is_list(data) do
-    {:ok, :all_items}
-  end
 
   defp eval_rule(
          :unevaluatedItems,
@@ -1114,7 +1107,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp mark_eval_prefix(acc, idx) when idx < 0, do: acc
   defp mark_eval_prefix(acc, idx) when is_map(acc), do: put_index_prefix(acc, idx)
-  defp mark_eval_prefix(:all_items, _idx), do: :all_items
+
 
   defp mark_eval_prefix({:items_from, start, _map}, idx) when idx >= start - 1, do: :all_items
 
@@ -1125,7 +1118,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp put_index_prefix(map, idx), do: put_index_prefix(:maps.put(idx, true, map), idx - 1)
 
   defp mark_eval_from(_acc, 0), do: :all_items
-  defp mark_eval_from(:all_items, _start), do: :all_items
+
 
   defp mark_eval_from({:items_from, prev, map}, start) do
     mark_eval_from(map, min(prev, start))

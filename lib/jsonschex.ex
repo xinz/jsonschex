@@ -63,6 +63,7 @@ defmodule JSONSchex do
       :ok
   """
   @spec compile(map() | boolean()) :: {:ok, Schema.t()} | {:error, Error.t()}
+  @spec compile(map() | boolean(), keyword()) :: {:ok, Schema.t()} | {:error, Error.t()}
   defdelegate compile(schema, opts \\ []), to: Compiler
 
   @doc """
@@ -73,9 +74,10 @@ defmodule JSONSchex do
   must resolve against that containing document rather than against the fragment
   map in isolation.
 
-  Draft 7 entry contexts follow ancestor `$id` resources: pointer lookup uses the
-  owning resource's raw schema, while discovery still scans the containing document.
-  Without a new resource boundary, the containing document remains the pointer root.
+  In Draft 7 and Draft 2020-12, entries inherit ancestor `$id` bases. JSON Pointers
+  resolve against the entry's owning resource, while discovery still scans the
+  containing document. Without a new resource boundary, the containing document
+  remains the pointer root.
 
   ## Options
 

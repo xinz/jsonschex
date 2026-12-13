@@ -120,7 +120,7 @@ defmodule JSONSchex.Validator do
     end
   end
 
-  def validate_entry(%Schema{rules: [], needs_scope_update: false}, _data, _path, _context, evaluated) do
+  def validate_entry(%Schema{rules: []}, _data, _path, _context, evaluated) do
     {:ok, evaluated}
   end
 
