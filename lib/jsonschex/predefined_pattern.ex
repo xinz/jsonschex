@@ -278,11 +278,11 @@ defmodule JSONSchex.PredefinedPattern do
 
   # Anchored shorthand classes: ^\d+$, ^\d{4}$, ^\w+$, etc.
   defp compile_anchored_start(<<"\\d", rest::binary>> = source) do
-    compile_class_quantifier(:digit, rest) || compile_anchored_seq(source)
+    compile_anchored_class(:digit, rest, source)
   end
 
   defp compile_anchored_start(<<"\\w", rest::binary>> = source) do
-    compile_class_quantifier(:word, rest) || compile_anchored_seq(source)
+    compile_anchored_class(:word, rest, source)
   end
 
   # Anchored bracketed ASCII character class: ^[a-z0-9_-]+$, ^[0-9a-f]{32}$, etc.
@@ -292,8 +292,7 @@ defmodule JSONSchex.PredefinedPattern do
   defp compile_anchored_start(<<"[", rest::binary>> = source) do
     case parse_ascii_class(rest, []) do
       {:ok, chars, after_bracket} when chars != [] ->
-        class = build_class_matcher(chars)
-        compile_class_quantifier(class, after_bracket) || compile_anchored_seq(source)
+        compile_anchored_class(chars, after_bracket, source)
 
       _ ->
         nil
@@ -566,21 +565,20 @@ defmodule JSONSchex.PredefinedPattern do
     coalesce_steps(rest, [step | acc])
   end
 
-  defp compile_class_quantifier(class, "+$"), do: {:ascii_class, class, 1, :infinity}
-  defp compile_class_quantifier(class, "*$"), do: {:ascii_class, class, 0, :infinity}
-  defp compile_class_quantifier(class, "?$"), do: {:ascii_class, class, 0, 1}
-  defp compile_class_quantifier(class, "$"), do: {:ascii_class, class, 1, 1}
-
-  defp compile_class_quantifier(class, <<"{", rest::binary>>) do
-    case parse_brace_quantifier(rest) do
-      {:ok, min, max} -> {:ascii_class, class, min, max}
-      :error -> nil
+  # Sequences can use compact pairs or ranges instead of a 128-entry class table.
+  defp compile_anchored_class(class, suffix, source) do
+    case parse_class_quantifier(suffix) do
+      {:ok, min, max} -> {:ascii_class, build_class_matcher(class), min, max}
+      :error -> compile_anchored_seq(source)
     end
   end
 
-  defp compile_class_quantifier(_, _), do: nil
+  defp parse_class_quantifier("+$"), do: {:ok, 1, :infinity}
+  defp parse_class_quantifier("*$"), do: {:ok, 0, :infinity}
+  defp parse_class_quantifier("?$"), do: {:ok, 0, 1}
+  defp parse_class_quantifier("$"), do: {:ok, 1, 1}
 
-  defp parse_brace_quantifier(bin) do
+  defp parse_class_quantifier(<<"{", bin::binary>>) do
     case parse_uint(bin, 0, false) do
       {:ok, n, "}$"} ->
         {:ok, n, n}
@@ -598,6 +596,8 @@ defmodule JSONSchex.PredefinedPattern do
         :error
     end
   end
+
+  defp parse_class_quantifier(_), do: :error
 
   defp parse_uint(<<d, rest::binary>>, acc, _seen) when is_ascii_digit?(d) do
     parse_uint(rest, acc * 10 + (d - ?0), true)
@@ -670,6 +670,8 @@ defmodule JSONSchex.PredefinedPattern do
     do: {:ok, [c], rest}
 
   defp take_class_atom(_), do: :error
+
+  defp build_class_matcher(class) when class in [:digit, :word], do: class
 
   defp build_class_matcher(chars) do
     unique = MapSet.new(chars)
