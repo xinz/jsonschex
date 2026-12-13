@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix inconsistent Draft 2020-12 validation between eagerly compiled and JIT-resolved local JSON Pointers. Both paths now respect the `$schema` of the target or its enclosing resource and check required vocabularies. ([#33](https://github.com/xinz/jsonschex/pull/33))
+
 Fix `FunctionClauseError` caused by non-string `$id` and `$dynamicRef` values. Invalid URI keywords now return structured compilation errors, while scope scanning and fragment bundling safely handle invalid identifiers. ([#32](https://github.com/xinz/jsonschex/pull/32))
 
 Fix schema-context detection in `JSONSchex.compile_fragment/2` and `JSONSchex.bundle_fragment/2` to distinguish document containers (such as OpenAPI `responses.default`) from schema instance annotations, preserve resource boundaries when rewriting bundled entries, and align Draft 7 and Draft 2020-12 traversal roles. ([#31](https://github.com/xinz/jsonschex/pull/31))

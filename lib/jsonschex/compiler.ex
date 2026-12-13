@@ -232,7 +232,7 @@ defmodule JSONSchex.Compiler do
         end)
 
       resolved_runtime_defs =
-        resolve_refs(context_document, MapSet.to_list(explicit_refs), root_vocabs, ctx, init_base, local_defs)
+        resolve_refs(context_document, MapSet.to_list(explicit_refs), {raw_schema, root_vocabs}, ctx, init_base, local_defs)
 
       case merge_defs(full_defs, resolved_runtime_defs) do
         {:error, _} = error ->
@@ -457,27 +457,28 @@ defmodule JSONSchex.Compiler do
     {:ok, current_vocabs}
   end
 
-  defp resolve_refs(raw_schema, refs, vocabs, ctx, base_uri, local_defs) do
-    ExJSONPointer.batch_resolve_reduce(raw_schema, refs, %{}, fn pointer, result, acc ->
+  # For compile_fragment/2 the compiled root and the pointer document can differ.
+  defp resolve_refs(document, refs, {root, vocabs}, ctx, base_uri, local_defs) do
+    ExJSONPointer.batch_resolve_reduce(document, refs, %{}, fn pointer, result, acc ->
       case result do
         {:ok, fragment} when is_map(fragment) or is_boolean(fragment) ->
           {parent_base, resource} =
-            case ResourceContext.resolve(raw_schema, base_uri, URIUtil.fragment(pointer), draft: ctx.draft) do
+            case ResourceContext.resolve(document, base_uri, URIUtil.fragment(pointer), draft: ctx.draft) do
               {:ok, %{inherited_base: inherited_base, resource: resource}} -> {inherited_base, resource}
               :error -> {base_uri, fragment}
             end
 
-          case compile_ref_target(fragment, pointer, parent_base, vocabs, ctx, local_defs) do
-            {:ok, compiled_sub} ->
-              # Eager targets need the same URI/raw-root pairing as JIT targets;
-              # entering a compiled leaf must not discard its owning resource.
-              local_refs = if resource === fragment, do: compiled_sub.local_refs, else: %{}
-              compiled_sub = %{compiled_sub | raw: resource, local_refs: local_refs}
+          with {:ok, target_vocabs} <- resolve_pointer_dialect(fragment, resource, root, vocabs, ctx),
+               candidates = if(target_vocabs === vocabs, do: local_defs, else: %{}),
+               {:ok, compiled_sub} <- compile_ref_target(fragment, pointer, parent_base, target_vocabs, ctx, candidates) do
+            # Eager targets need the same URI/raw-root pairing as JIT targets;
+            # entering a compiled leaf must not discard its owning resource.
+            local_refs = if resource === fragment, do: compiled_sub.local_refs, else: %{}
+            compiled_sub = %{compiled_sub | raw: resource, local_refs: local_refs}
 
-              Map.put(acc, pointer, compiled_sub)
-
-            _ ->
-              acc
+            Map.put(acc, pointer, compiled_sub)
+          else
+            {:error, _} -> acc
           end
 
         _ ->
@@ -485,6 +486,33 @@ defmodule JSONSchex.Compiler do
       end
     end)
   end
+
+  # Mirror JIT inheritance without reloading the already resolved root dialect.
+  # Only the dialect URI is inherited; inline vocabulary declarations belong to the target.
+  defp resolve_pointer_dialect(fragment, resource, root, vocabs, %{draft: "draft2020_12"} = ctx)
+       when is_map(fragment) and fragment !== root do
+    target =
+      case resource do
+        %{"$schema" => uri} when is_binary(uri) and resource !== root -> Map.put_new(fragment, "$schema", uri)
+        _ -> fragment
+      end
+
+    if needs_pointer_dialect_check?(target) do
+      with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
+           :ok <- validate_required_vocabularies(target, ctx.draft) do
+        resolve_dialect(target, ctx.loader, vocabs, ctx.draft)
+      end
+    else
+      {:ok, vocabs}
+    end
+  end
+
+  defp resolve_pointer_dialect(_fragment, _resource, _root, vocabs, _ctx), do: {:ok, vocabs}
+
+  # JIT checks required vocabularies even when the target inherits its dialect.
+  defp needs_pointer_dialect_check?(%{"$schema" => _}), do: true
+  defp needs_pointer_dialect_check?(%{"$vocabulary" => _}), do: true
+  defp needs_pointer_dialect_check?(_), do: false
 
   # Only initial local definitions share this vocabulary and invocation context.
   # Resolve the pointer first: escaped keys or containing-document definitions
@@ -622,10 +650,14 @@ defmodule JSONSchex.Compiler do
       case compile_schema_node(sub, base, vocabs, ctx) do
         {:ok, compiled_sub} ->
           local_ref = "#/$defs/" <> key
+          # Structural compilation uses the parent's vocabulary and cannot
+          # substitute for a pointer target's own dialect checks.
           pointer =
-            if unescaped_def_key?(key),
-              do: local_ref,
-              else: ExJSONPointer.encode_path(["$defs", key], format: "uri_fragment")
+            cond do
+              needs_pointer_dialect_check?(sub) -> nil
+              unescaped_def_key?(key) -> local_ref
+              true -> ExJSONPointer.encode_path(["$defs", key], format: "uri_fragment")
+            end
 
           aliases = if pointer == local_ref, do: aliases, else: [{local_ref, pointer} | aliases]
           {:cont, {:ok, Map.put(acc, local_ref, compiled_sub), aliases}}
@@ -666,8 +698,9 @@ defmodule JSONSchex.Compiler do
     # Remove all legacy spellings first: one escaped name can equal another's
     # legacy spelling (for example a/b and a~1b).
     refs = Map.drop(defs, Enum.map(aliases, &elem(&1, 0)))
-    Enum.reduce(aliases, refs, fn {legacy, pointer}, acc ->
-      Map.put(acc, pointer, Map.fetch!(defs, legacy))
+    Enum.reduce(aliases, refs, fn
+      {_legacy, nil}, acc -> acc
+      {legacy, pointer}, acc -> Map.put(acc, pointer, Map.fetch!(defs, legacy))
     end)
   end
 

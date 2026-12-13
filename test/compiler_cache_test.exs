@@ -284,6 +284,125 @@ defmodule JSONSchex.Test.CompilerReuse do
     assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, %{"child" => "1"})
   end
 
+  test "eager pointers and JIT use the target dialect before the enclosing resource dialect" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    child = %{
+      "$id" => "child.json",
+      "$schema" => @custom,
+      "const" => 1,
+      "inherited" => %{"const" => 1},
+      "override" => %{"$schema" => "https://json-schema.org/draft/2020-12/schema", "const" => 1}
+    }
+
+    for suffix <- ["", "/inherited", "/override"] do
+      pointer = "#/$defs/Child" <> suffix
+      raw = %{"$id" => @root, "$defs" => %{"Child" => child}, "$ref" => pointer}
+      assert {:ok, compiled} = JSONSchex.compile(raw, loader: loader)
+      target = Map.fetch!(compiled.local_refs, pointer)
+      assert target.raw === child
+      assert target.rules === Map.fetch!(compiled.defs, pointer).rules
+
+      # Removing the active pointer cache forces the same reference through JIT.
+      for candidate <- [%{compiled | local_refs: %{}}, compiled] do
+        assert :ok == JSONSchex.validate(candidate, 1)
+        assert JSONSchex.valid?(candidate, 1)
+        if suffix == "/override" do
+          assert {:error, [%{rule: :const}]} = JSONSchex.validate(candidate, 2)
+          refute JSONSchex.valid?(candidate, 2)
+        else
+          assert :ok == JSONSchex.validate(candidate, 2)
+          assert JSONSchex.valid?(candidate, 2)
+        end
+      end
+    end
+  end
+
+  test "fragment pointers inherit the containing document's dialect, not the selected entry's" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    document = %{
+      "$schema" => @custom,
+      "entry" => %{"$ref" => "#/target"},
+      "target" => %{"const" => 1}
+    }
+
+    assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", loader: loader)
+    assert Map.fetch!(compiled.local_refs, "#/target").rules == []
+    assert :ok == JSONSchex.validate(compiled, 2)
+    assert JSONSchex.valid?(compiled, 2)
+  end
+
+  test "a pointer target can declare its own dialect without an $id" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    pointer = "#/$defs/Value"
+    raw = %{"$defs" => %{"Value" => %{"$schema" => @custom, "const" => 1}}, "$ref" => pointer}
+
+    assert {:ok, compiled} = JSONSchex.compile(raw, loader: loader)
+    assert Map.fetch!(compiled.local_refs, pointer).rules == []
+    assert :ok == JSONSchex.validate(compiled, 2)
+    assert JSONSchex.valid?(compiled, 2)
+  end
+
+  test "invalid pointer dialects fall back to JIT, not structural $defs rules" do
+    loader = fn @custom -> {:error, :unavailable} end
+    pointer = "#/$defs/Value"
+    draft7 = "http://json-schema.org/draft-07/schema#"
+
+    for dialect <- [@custom, draft7] do
+      raw = %{"$defs" => %{"Value" => %{"$schema" => dialect, "const" => 1}}, "$ref" => pointer}
+      assert {:ok, compiled} = JSONSchex.compile(raw, loader: loader)
+      refute Map.has_key?(compiled.local_refs, pointer)
+      assert {:error, [%{rule: :ref, context: %{contrast: "invalid_schema", error_detail: error}}]} =
+               JSONSchex.validate(compiled, 1)
+      refute JSONSchex.valid?(compiled, 1)
+
+      case dialect do
+        @custom -> assert error.context.error_detail == :unavailable
+        ^draft7 -> assert error.rule == :draft_conflict
+      end
+    end
+  end
+
+  test "pointer targets without $schema still check required vocabularies" do
+    pointer = "#/$defs/Value"
+    loader = fn uri -> flunk("Unexpected dialect load: #{uri}") end
+
+    for required <- [true, false] do
+      target = %{"$vocabulary" => %{@unknown => required}, "const" => 1}
+      raw = %{"$defs" => %{"Value" => target}, "$ref" => pointer}
+      assert {:ok, compiled} = JSONSchex.compile(raw, loader: loader)
+
+      if required do
+        refute Map.has_key?(compiled.local_refs, pointer)
+        assert {:error, [%{rule: :ref, context: %{contrast: "invalid_schema", error_detail: error}}]} =
+                 JSONSchex.validate(compiled, 1)
+        assert %Error{rule: :unsupported_vocabulary, path: ["$vocabulary", @unknown]} = error
+      else
+        assert Map.has_key?(compiled.local_refs, pointer)
+        assert :ok == JSONSchex.validate(compiled, 1)
+        assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, 2)
+      end
+    end
+  end
+
+  test "ordinary pointers reuse root vocabularies and Draft 7 skips target dialect resolution" do
+    loader = fn @custom ->
+      send(self(), :loaded)
+      {:ok, %{"$vocabulary" => %{@core => true}}}
+    end
+    raw = %{"$schema" => @custom, "target" => %{"const" => 1}, "$ref" => "#/target"}
+    assert {:ok, compiled} = JSONSchex.compile(raw, loader: loader)
+    assert :ok == JSONSchex.validate(compiled, 2)
+    assert JSONSchex.valid?(compiled, 2)
+    assert_received :loaded
+    refute_received :loaded
+
+    raw = %{"target" => %{"$schema" => @custom, "const" => 1}, "$ref" => "#/target"}
+    assert {:ok, compiled} = JSONSchex.compile(raw, draft: "draft7", loader: loader)
+    assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, 2)
+    refute JSONSchex.valid?(compiled, 2)
+    refute_received :loaded
+  end
+
   test "scope candidates do not bypass dialect loader errors or required vocabulary checks" do
     parent = self()
     for mode <- [:loader_error, :metaschema_error, :inline_error] do
