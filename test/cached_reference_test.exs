@@ -42,6 +42,25 @@ defmodule JSONSchex.Test.CachedReference do
       end
     end
 
+    test "JIT distinguishes an anonymous resource's nil base from the caller's base (#{draft})" do
+      raw = %{"entry" => %{"$ref" => "leaf.json"}}
+      assert {:ok, caller} = JSONSchex.compile(raw, draft: @draft, base_uri: @caller)
+      assert {:ok, anonymous} = JSONSchex.compile(raw, draft: @draft)
+      # A retrieval alias lets the caller find the resource without changing its base.
+      root = %{caller | defs: Map.put(caller.defs, @remote, anonymous)}
+      ctx = ValidationContext.from_root_schema(root)
+
+      for {ref, owner, expected_uri} <- [
+            {"#/entry", caller, "https://example.test/leaf.json"},
+            {@remote <> "#/entry", anonymous, "leaf.json"}
+          ] do
+        assert {:ok, target, target_ctx} = Reference.resolve_ref(ref, ctx)
+        assert target_ctx.source_id === owner.source_id
+        assert target_ctx.owner_id === owner.owner_id
+        assert [%{name: :ref, params: %{resolved_uri: ^expected_uri}}] = target.rules
+      end
+    end
+
     test "fragment-only cached pointers do not use the shared registry (#{draft})" do
       assert {:ok, wrong} = JSONSchex.compile(false, draft: @draft)
 
@@ -103,6 +122,22 @@ defmodule JSONSchex.Test.CachedReference do
         else
           assert {:error, [_]} = result
         end
+      end
+    end
+  end
+
+  test "only a matching cached dynamic anchor takes precedence over the built-in meta anchor" do
+    uri = "https://json-schema.org/draft/2020-12/schema"
+    descriptor = %{ref: "#meta", anchor: "meta", resolved_uri: uri <> "#meta"}
+
+    for keyword <- ["$anchor", "$dynamicAnchor"] do
+      raw = %{"$id" => uri, "$defs" => %{"local" => %{keyword => "meta", "const" => "local"}}}
+      assert {:ok, root} = JSONSchex.compile(raw)
+      ctx = ValidationContext.from_root_schema(root)
+
+      for ref <- ["#meta", uri <> "#meta", descriptor] do
+        assert {:ok, %Schema{dynamic_anchor: "meta"} = target, _} = Reference.resolve_dynamic_ref(ref, ctx)
+        assert (target.raw === raw) == (keyword == "$dynamicAnchor")
       end
     end
   end
