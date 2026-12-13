@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix JIT JSON Pointer resolution in Draft 7 and Draft 2020-12 so anonymous resources with a `nil` base URI no longer inherit the caller's base URI. ([#37](https://github.com/xinz/jsonschex/pull/37))
+
 Skip redundant `patternProperties` checks for predefined patterns with always-valid subschemas when `additionalProperties` has already classified property names and evaluated-key tracking is disabled. ([#36](https://github.com/xinz/jsonschex/pull/36))
 
 Short-circuit Draft 2020-12 `contains` checks earlier in `JSONSchex.valid?/2` when `contains` and `items` together cover the entire array. This avoids unnecessary index tracking and `$ref` lookups while still enforcing `minContains` and `maxContains`. ([#35](https://github.com/xinz/jsonschex/pull/35))
