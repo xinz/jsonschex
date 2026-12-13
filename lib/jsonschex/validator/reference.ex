@@ -654,8 +654,12 @@ defmodule JSONSchex.Validator.Reference do
         %Schema{} = target ->
           target =
             case Map.get(base_schema.defs, target.source_id) do
-              %Schema{raw: raw} = registered when raw === target.raw -> registered
-              _ -> target
+              # Eager pointers share their resource's raw root, not its validation rules.
+              %Schema{raw: raw} = owner when raw === target.raw ->
+                %{target | owner_id: owner.owner_id, local_refs: owner.local_refs}
+
+              _ ->
+                target
             end
 
           resolve_target({target, origin}, updated_context)
