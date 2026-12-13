@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `FunctionClauseError` caused by non-string `$id` and `$dynamicRef` values. Invalid URI keywords now return structured compilation errors, while scope scanning and fragment bundling safely handle invalid identifiers. ([#32](https://github.com/xinz/jsonschex/pull/32))
+
 Fix schema-context detection in `JSONSchex.compile_fragment/2` and `JSONSchex.bundle_fragment/2` to distinguish document containers (such as OpenAPI `responses.default`) from schema instance annotations, preserve resource boundaries when rewriting bundled entries, and align Draft 7 and Draft 2020-12 traversal roles. ([#31](https://github.com/xinz/jsonschex/pull/31))
 
 Fix `JSONSchex.Compiler.ECMARegex` preprocessing to respect escape sequences and character class boundaries when translating ECMA-262 regular expressions. ([#30](https://github.com/xinz/jsonschex/pull/30))
