@@ -51,11 +51,13 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     {new_base_uri, owner, acc} = enter_scope(schema, base_uri, owner, acc)
 
     Enum.reduce(schema, acc, fn {key, value}, acc ->
+      child_path = SchemaTraversal.child_path(path, key)
+
       if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
-        acc
+        scan_selected_route(value, new_base_uri, owner, acc, child_path)
       else
         child_role = SchemaTraversal.document_child_role(role, schema_context?, key, value)
-        do_scan_document(value, new_base_uri, owner, acc, child_role, SchemaTraversal.child_path(path, key))
+        do_scan_document(value, new_base_uri, owner, acc, child_role, child_path)
       end
     end)
   end
@@ -68,17 +70,37 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp do_scan_document(_value, _base_uri, _owner, acc, _role, _path), do: acc
 
-  defp enter_scope(schema, base_uri, owner, {registry, refs}) do
-    {base, owner, registry} =
-      case schema do
-        %{"$id" => id} when is_binary(id) ->
-          uri = base_uri |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
-          owner = update_resource_owner(schema, id, base_uri, uri, owner)
-          {uri, owner, put_scope(registry, uri, schema, owner)}
+  # Crossed ancestors supply resource IDs, but only the entry is a schema:
+  # do not collect anchors or references from the surrounding instance data.
+  defp scan_selected_route(value, base_uri, owner, acc, []) do
+    do_scan_document(value, base_uri, owner, acc, :schema, [])
+  end
 
-        _ ->
-          {URIUtil.strip_empty_fragment(base_uri) || "", owner, registry}
-      end
+  defp scan_selected_route(map, base_uri, owner, {registry, refs}, [key | rest]) when is_map(map) do
+    {base, owner, registry} = enter_resource(map, base_uri, owner, registry)
+    scan_selected_route(Map.get(map, key), base, owner, {registry, refs}, rest)
+  end
+
+  defp scan_selected_route(list, base_uri, owner, acc, [token | rest]) when is_list(list) do
+    case Integer.parse(token) do
+      {index, ""} -> scan_selected_route(Enum.at(list, index), base_uri, owner, acc, rest)
+      _ -> acc
+    end
+  end
+
+  defp scan_selected_route(_value, _base_uri, _owner, acc, _path), do: acc
+
+  defp enter_resource(%{"$id" => id} = schema, base_uri, owner, registry) when is_binary(id) do
+    uri = base_uri |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
+    owner = update_resource_owner(schema, id, base_uri, uri, owner)
+    {uri, owner, put_scope(registry, uri, schema, owner)}
+  end
+
+  defp enter_resource(_schema, base_uri, owner, registry),
+    do: {URIUtil.strip_empty_fragment(base_uri) || "", owner, registry}
+
+  defp enter_scope(schema, base_uri, owner, {registry, refs}) do
+    {base, owner, registry} = enter_resource(schema, base_uri, owner, registry)
 
     # Anchors without their own $id still belong to the inherited resource.
     registry =

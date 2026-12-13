@@ -210,6 +210,52 @@ defmodule JSONSchex.Test.SchemaTraversal do
   end
 
   for draft <- ["draft7", "draft2020_12"] do
+    test "explicit default entries resolve their own anchors before and after bundling (#{draft})" do
+      {defs, target} =
+        case unquote(draft) do
+          "draft7" -> {"definitions", %{"$id" => "#hit", "const" => 1}}
+          "draft2020_12" -> {"$defs", %{"$anchor" => "hit", "const" => 1}}
+        end
+
+      entry = %{defs => %{"X" => target}, "allOf" => [%{"$ref" => "#hit"}]}
+      doc = %{"description" => "Container", "default" => entry}
+      opts = [entry: "#/default", draft: unquote(draft)]
+
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert {:ok, bundled} = JSONSchex.compile(bundle, draft: unquote(draft))
+
+      for compiled <- [direct, bundled] do
+        assert :ok = JSONSchex.validate(compiled, 1)
+        assert JSONSchex.valid?(compiled, 1)
+        assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, 2)
+        refute JSONSchex.valid?(compiled, 2)
+      end
+    end
+
+    test "only the selected route through instance data contributes resources and refs (#{draft})" do
+      base = "https://example.test/root.json"
+      uri = "https://example.test/nested/value.json"
+      ignored = %{"$id" => "ignored.json", "not" => %{"$ref" => "#/ignored"}}
+      target = %{"$id" => "value.json", "const" => 1}
+      entry = %{"allOf" => [%{"$ref" => "#/selected"}, target], "default" => ignored}
+      holder = %{"$id" => "nested/", "$anchor" => "ignored", "a/b" => entry, "sibling" => ignored}
+
+      for {key, value, path} <- [
+            {"default", holder, ["a/b"]},
+            {"const", holder, ["a/b"]},
+            {"examples", [ignored, holder], ["1", "a/b"]},
+            {"enum", [ignored, holder], ["-1", "a/b"]}
+          ] do
+        doc = %{"description" => "Container", key => value}
+        opts = [draft: unquote(draft), schema_path: [key | path], with_resource_contexts: true]
+        {scopes, refs, owners} = ScopeScanner.scan_document(doc, base, opts)
+        assert scopes == %{"https://example.test/nested/" => holder, uri => target}
+        assert owners[uri].raw == target
+        assert refs == MapSet.new(["#/selected"])
+      end
+    end
+
     test "selected default-only schemas do not compile instance data (#{draft})" do
       id = "https://example.test/fake"
       schema = %{"default" => %{"$id" => id, "pattern" => "["}}

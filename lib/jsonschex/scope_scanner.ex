@@ -73,7 +73,8 @@ defmodule JSONSchex.ScopeScanner do
   Both drafts use the selected entry's decoded `:schema_path` and known schema
   slots before inferring schema context from keyword value shapes. Recognized
   OpenAPI slots include `components.schemas.*`, `content.*.schema`, and `schema`
-  or `content` on inline and reusable parameters and headers. This is structural
+  or `content` on inline and reusable parameters and headers. Keys under
+  `components.responses` are response names, not schema keywords. This is structural
   discovery, not OpenAPI validation. A `default` key alone is insufficient:
   it may name an OpenAPI response rather than contain instance data. Draft 7 registers
   `$id` resources and collects `$ref` fragments only; `$anchor`, `$dynamicAnchor`,
@@ -83,7 +84,9 @@ defmodule JSONSchex.ScopeScanner do
   Ancestor resource identities on explicit pointer or selected-entry routes remain
   addressable without traversing unrelated ignored siblings.
   Both drafts skip instance-data annotations (`const`, `default`, `enum`, and
-  `examples`) in schema context. The compiler's `:with_resource_contexts` option has the same
+  `examples`) in schema context. If `:schema_path` enters such a value, only the
+  selected path is followed, inheriting ancestor IDs until schema scanning resumes
+  at the entry. The compiler's `:with_resource_contexts` option has the same
   three-element result as `scan_schema/2`.
   """
   @spec scan_document(term(), String.t() | nil, keyword()) :: scan_result() | contextual_scan_result()
