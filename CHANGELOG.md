@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Removed `JSONSchex.URIUtil.local_ref/1`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
+- Removed `"JSONSchex.URIUtil.local_ref/1"`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
 
 ### Bug Fixes and Improvements
 
