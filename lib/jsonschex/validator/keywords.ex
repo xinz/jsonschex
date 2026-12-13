@@ -687,6 +687,21 @@ defmodule JSONSchex.Validator.Keywords do
   defp reduce_patterns_after_additional([], _data_list, _path, _root, _index, errs, eval_keys, cache),
     do: {finalize_eval_result(errs, eval_keys), cache}
 
+  # Classification is complete. A predefined matcher cannot raise a pattern
+  # error, but its position still counts towards cached first-match indices.
+  defp reduce_patterns_after_additional(
+         [{_regex, %Schema{rules: []}, _matcher} | rest_patterns],
+         data_list,
+         path,
+         root,
+         index,
+         errs,
+         nil,
+         cache
+       ) do
+    reduce_patterns_after_additional(rest_patterns, data_list, path, root, index + 1, errs, nil, cache)
+  end
+
   defp reduce_patterns_after_additional(
          [{regex, schema, matcher} | rest_patterns],
          data_list,
