@@ -4,20 +4,17 @@ defmodule JSONSchex.Test.RefContextRegression do
   for draft <- ["draft7", "draft2020_12"] do
     @draft draft
 
-    test "remote pointer accepts its own value despite a caller-local alias (#{draft})" do
+    test "remote pointers use the remote target rather than a caller-local alias (#{draft})" do
       {compiled, remote_uri} = compile_alias_collision(@draft)
 
-      result = JSONSchex.validate(compiled, "remote")
+      assert :ok = JSONSchex.validate(compiled, "remote")
       assert_received {:loaded, ^remote_uri}
-      assert :ok == result
-    end
+      refute_received {:loaded, _}
 
-    test "remote pointer rejects the caller-only value despite a caller-local alias (#{draft})" do
-      {compiled, remote_uri} = compile_alias_collision(@draft)
-
-      result = JSONSchex.validate(compiled, "outer")
+      assert {:error, [%{rule: :const, context: %{contrast: "remote"}}]} =
+               JSONSchex.validate(compiled, "outer")
       assert_received {:loaded, ^remote_uri}
-      assert {:error, [%{rule: :const, context: %{contrast: "remote"}}]} = result
+      refute_received {:loaded, _}
     end
 
     test "same-resource local pointers validate under anonymous and explicit bases (#{draft})" do
