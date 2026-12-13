@@ -395,13 +395,13 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         "examples" => [%{"$ref" => pointer}]
       }
 
-      assert {:ok, direct_obj} = JSONSchex.compile(object_doc)
-      assert :ok = validate_local(direct_obj, %{"name" => "Ada"})
-      assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(direct_obj, "wrong")
+      assert {:ok, direct} = JSONSchex.compile(object_doc)
+      assert {:ok, fragment} = JSONSchex.compile_fragment(object_doc, entry: "#")
 
-      assert {:ok, fragment_obj} = JSONSchex.compile_fragment(object_doc, entry: "#")
-      assert :ok = validate_local(fragment_obj, %{"name" => "Ada"})
-      assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(fragment_obj, "wrong")
+      for compiled <- [direct, fragment] do
+        assert :ok = validate_local(compiled, %{"name" => "Ada"})
+        assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(compiled, "wrong")
+      end
     end
 
     assert {:error, %{rule: :invalid_keyword_value, path: ["$defs"], value: false}} =
@@ -411,26 +411,31 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
              JSONSchex.compile(%{"$defs" => %{"bad" => 123}})
   end
 
-  test "instance annotations do not register anchors in compile_fragment while properties named examples still do" do
+  test "anchors in instance data are ignored while a property named examples registers its anchor" do
+    instance = %{"name" => "Ada", "$anchor" => "from_const"}
     doc = %{
       "$schema" => "https://json-schema.org/draft/2020-12/schema",
       "$defs" => %{"real" => %{"$anchor" => "ok", "type" => "object"}},
-      "properties" => %{"examples" => %{"$anchor" => "prop_ok", "type" => "integer"}},
+      "properties" => %{
+        "data" => %{"const" => instance},
+        "examples" => %{"$anchor" => "prop_ok", "type" => "integer"}
+      },
       "$ref" => "#ok",
       "examples" => [%{"$anchor" => "ok"}, %{"$anchor" => "prop_ok"}],
-      "default" => %{"$anchor" => "ok"},
-      "const" => %{"name" => "Ada", "$anchor" => "ok"}
+      "default" => %{"$anchor" => "ok"}
     }
 
-    for compiled <- [
-          elem(JSONSchex.compile(Map.delete(doc, "const")), 1),
-          elem(JSONSchex.compile_fragment(Map.delete(doc, "const"), entry: "#"), 1)
-        ] do
-      assert :ok = validate_local(compiled, %{"name" => "Ada", "examples" => 7})
+    assert {:ok, direct} = JSONSchex.compile(doc)
+    assert {:ok, fragment} = JSONSchex.compile_fragment(doc, entry: "#")
+
+    for compiled <- [direct, fragment] do
+      refute Map.has_key?(compiled.defs, "#from_const")
+      assert :ok = validate_local(compiled, %{"data" => instance, "examples" => 7})
+      assert {:error, [%{rule: :const, path: ["data"]}]} = validate_local(compiled, %{"data" => %{}})
       assert {:error, [%{rule: :type, context: %{contrast: "object"}}]} = validate_local(compiled, "wrong")
     end
 
-    prop_ref_doc = Map.put(Map.delete(doc, "const"), "$ref", "#prop_ok")
+    prop_ref_doc = Map.put(doc, "$ref", "#prop_ok")
     assert {:ok, prop_compiled} = JSONSchex.compile_fragment(prop_ref_doc, entry: "#")
     assert :ok = validate_local(prop_compiled, 42)
     assert {:error, [%{rule: :type, context: %{contrast: "integer"}}]} = validate_local(prop_compiled, "wrong")

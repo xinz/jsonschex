@@ -7,83 +7,48 @@ defmodule JSONSchex.Test.URIUtil do
 
   test "base distinguishes a missing URI from empty and fragment-only references" do
     assert URIUtil.base(nil) == nil
-    for {ref, expected} <- [{nil, "fallback.json"}, {"", ""}, {"#named", ""}] do
-      assert (URIUtil.base(ref) || "fallback.json") == expected
-    end
-
-    for ref <- ["", "#", "#named", "#/definitions/value", "##"] do
-      assert URIUtil.base(ref) == ""
-    end
+    assert URIUtil.base("") == ""
+    assert URIUtil.base("#named") == ""
   end
 
-  test "base preserves queries, encoded delimiters, and Unicode without normalization" do
-    uri = "https://example.com/資料%23schema.json?next=%23value"
-    assert URIUtil.base(uri) == uri
-    assert URIUtil.base(uri <> "#named#second") == uri
-    assert URIUtil.base("schema%23name.json#/value") == "schema%23name.json"
-  end
-
-  test "base agrees with split_fragment for supported URI and reference forms" do
+  test "base, fragment and split_fragment split only at the first literal hash" do
     bases = [
       "",
       "schema.json",
       "../schema.json",
+      "schema%23name.json",
       "/tmp/资料.json",
       "https://example.com/schema.json?version=1",
-      "urn:example:schema"
-    ]
-
-    for expected <- bases, suffix <- ["", "#", "#named", "#/definitions/value", "#first#second"] do
-      uri = expected <> suffix
-      assert URIUtil.base(uri) == expected
-      assert URIUtil.base(uri) == elem(URIUtil.split_fragment(uri), 0)
-    end
-  end
-
-  test "split_fragment preserves empty-fragment and first-delimiter semantics" do
-    cases = [
-      {"", {"", nil}},
-      {"#", {"", nil}},
-      {"##", {"", "#"}},
-      {"#named", {"", "named"}},
-      {"#/definitions/value", {"", "/definitions/value"}},
-      {"schema.json", {"schema.json", nil}},
-      {"schema.json#", {"schema.json", nil}},
-      {"schema.json##", {"schema.json", "#"}},
-      {"schema.json#first#second", {"schema.json", "first#second"}}
-    ]
-
-    for {uri, expected} <- cases do
-      assert URIUtil.split_fragment(uri) === expected
-    end
-  end
-
-  test "split_fragment preserves Unicode, query strings, and encoded hashes" do
-    uri = "https://example.com/資料%23schema.json?next=%23value"
-    assert URIUtil.split_fragment(uri) === {uri, nil}
-    assert URIUtil.split_fragment(uri <> "#名称%23value") === {uri, "名称%23value"}
-  end
-
-  test "split_fragment matches the previous String.split implementation" do
-    bases = [
-      "", "schema.json", "../schema.json", "/tmp/资料.json",
-      "https://example.com/schema?next=%23value", "urn:example:schema",
+      "https://example.com/schema?next=%23value",
+      "https://example.com/資料%23schema.json?next=%23value",
+      "urn:example:schema",
       String.duplicate("segment/", 1_024)
     ]
-    suffixes = ["", "#", "##", "#named", "#/definitions/value", "#first#second", "#名称", "#%23"]
 
-    for base <- bases, suffix <- suffixes do
+    suffixes = [
+      {"", nil},
+      {"#", nil},
+      {"##", "#"},
+      {"#named", "named"},
+      {"#/definitions/value", "/definitions/value"},
+      {"#first#second", "first#second"},
+      {"#名称", "名称"},
+      {"#%23", "%23"},
+      {"#名称%23value", "名称%23value"}
+    ]
+
+    for base <- bases, {suffix, fragment} <- suffixes do
       uri = base <> suffix
-      expected = legacy_split_fragment(uri)
-      assert URIUtil.split_fragment(uri) === expected
-      assert URIUtil.base(uri) === elem(expected, 0)
-      assert URIUtil.fragment(uri) === elem(expected, 1)
+      assert URIUtil.split_fragment(uri) === {base, fragment}
+      assert URIUtil.base(uri) === base
+      assert URIUtil.fragment(uri) === fragment
     end
-
-    uri = "schema.json#" <> String.duplicate("fragment/", 8_192)
-    assert URIUtil.split_fragment(uri) === legacy_split_fragment(uri)
   end
 
+  test "split_fragment preserves a long fragment" do
+    fragment = String.duplicate("fragment/", 8_192)
+    assert URIUtil.split_fragment("schema.json#" <> fragment) === {"schema.json", fragment}
+  end
 
   test "join_fragment distinguishes nil, empty, and local fragments" do
     cases = [
@@ -187,14 +152,6 @@ defmodule JSONSchex.Test.URIUtil do
 
     for {uri, expected} <- cases do
       assert URIUtil.strip_empty_fragment(uri) === expected
-    end
-  end
-
-  defp legacy_split_fragment(uri) do
-    case String.split(uri, "#", parts: 2) do
-      [base, ""] -> {base, nil}
-      [base, fragment] -> {base, fragment}
-      [base] -> {base, nil}
     end
   end
 end
