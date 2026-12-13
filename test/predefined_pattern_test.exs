@@ -73,6 +73,7 @@ defmodule JSONSchex.PredefinedPatternTest do
     "^(foo)|bar$",
     "^((a|b))$",
     "^[a-z]+\\d+$",
+    "^[a-z0-9_-]{2,5}X$",
     "^a.b$",
     "^\\s+$",
     "^[\\p{L}]+$",
@@ -92,6 +93,10 @@ defmodule JSONSchex.PredefinedPatternTest do
 
     assert {:ascii_class, table, 1, :infinity} = PredefinedPattern.compile("^[a-z0-9_-]+$")
     assert is_tuple(table) and tuple_size(table) == 128
+    assert {:ascii_class, ^table, 2, 5} = PredefinedPattern.compile("^[a-z0-9_-]{2,5}$")
+
+    assert {:anchored_seq, 3, 3, [{:repeat, {:table, ^table}, 2}, {:byte, ?X}]} =
+             PredefinedPattern.compile("^[a-z0-9_-]{2}X$")
   end
 
   test "falls back to nil for complex or Unicode-sensitive patterns" do
