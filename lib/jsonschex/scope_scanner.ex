@@ -83,7 +83,9 @@ defmodule JSONSchex.ScopeScanner do
   Ancestor resource identities on explicit pointer or selected-entry routes remain
   addressable without traversing unrelated ignored siblings.
   Both drafts skip instance-data annotations (`const`, `default`, `enum`, and
-  `examples`) in schema context. The compiler's `:with_resource_contexts` option has the same
+  `examples`) in schema context. If `:schema_path` enters such a value, only the
+  selected path is followed, inheriting ancestor IDs until schema scanning resumes
+  at the entry. The compiler's `:with_resource_contexts` option has the same
   three-element result as `scan_schema/2`.
   """
   @spec scan_document(term(), String.t() | nil, keyword()) :: scan_result() | contextual_scan_result()
