@@ -56,9 +56,9 @@ defmodule JSONSchex.Validator.Reference do
   `ref_string` is the original reference; `resolved_uri` is the binary key computed
   during compilation and is looked up without resolving it again. Resource-local
   JSON Pointer entries in `local_refs` are checked first; otherwise fragment-only
-  keys distinguish local pointer aliases from registered anchors, and non-fragment
-  keys are looked up in the shared `defs` registry. Cache hits prepare the
-  target's resource context before validation.
+  keys distinguish local pointer aliases from registered anchors. Non-fragment
+  keys check the active resource's isolated registry, when present, before the
+  shared `defs` registry. Cache hits prepare the target's resource context.
 
   On a cache miss, falls back to `validate_ref/3` with the original reference,
   allowing built-in schema loading, remote loading, and JIT JSON Pointer resolution.
@@ -417,6 +417,16 @@ defmodule JSONSchex.Validator.Reference do
   # already checked before entering this fallback).
   defp resolve_nonlocal_ref(ref_string, "", validation_context) do
     resolve_active_anchor(ref_string, "", validation_context)
+  end
+
+  # A named child can also appear in shared defs. Keep its resource origin so
+  # subsequent bare fragment IDs still resolve inside the loaded document.
+  defp resolve_nonlocal_ref(ref_string, resolved_uri, %ValidationContext{resource_defs: defs} = context)
+       when is_map(defs) do
+    case lookup_ref(resolved_uri, context) do
+      nil -> resolve_ref(ref_string, context)
+      entry -> resolve_target(entry, context)
+    end
   end
 
   defp resolve_nonlocal_ref(
