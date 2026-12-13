@@ -679,6 +679,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
   #   or `:all_items` when every item of the array is evaluated.
   # ===========================================================================
 
+  defguardp is_saturated(data, acc)
+            when (is_map(data) and map_size(acc) == map_size(data)) or
+                   (acc == :all_items and is_list(data))
+
   defp eval_entry(%Schema{rules: []}, _data, _ctx), do: {:ok, %{}}
 
   defp eval_entry(%Schema{rules: rules, needs_scope_update: false}, data, ctx) do
@@ -712,13 +716,8 @@ defmodule JSONSchex.Validator.ShortCircuit do
   # no remaining rule can add a new annotation and the corresponding
   # `unevaluated*` finalizer cannot fail, so remaining assertions run in
   # zero-allocation boolean mode.
-  defp run_eval_rules(rules, data, ctx, acc)
-       when is_map(data) and map_size(acc) == map_size(data) do
-    if run_saturated_map_rules(rules, data, ctx), do: {:ok, acc}, else: :error
-  end
-
-  defp run_eval_rules(rules, data, ctx, :all_items) when is_list(data) do
-    if run_saturated_list_rules(rules, data, ctx), do: {:ok, :all_items}, else: :error
+  defp run_eval_rules(rules, data, ctx, acc) when is_saturated(data, acc) do
+    if run_saturated_rules(rules, data, ctx), do: {:ok, acc}, else: :error
   end
 
   defp run_eval_rules([%Rule{name: name, params: params} | rest], data, ctx, acc) do
@@ -728,32 +727,16 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
-  defp run_saturated_map_rules([], _data, _ctx), do: true
+  defp run_saturated_rules([], _data, _ctx), do: true
 
-  defp run_saturated_map_rules([%Rule{name: :unevaluatedProperties} | rest], data, ctx) do
-    run_saturated_map_rules(rest, data, ctx)
+  # One finalizer has full coverage; the other does not apply to this instance type.
+  defp run_saturated_rules([%Rule{name: name} | rest], data, ctx)
+       when name in [:unevaluatedProperties, :unevaluatedItems] do
+    run_saturated_rules(rest, data, ctx)
   end
 
-  defp run_saturated_map_rules([%Rule{name: name, params: params} | rest], data, ctx) do
-    if check_rule(name, params, data, ctx) do
-      run_saturated_map_rules(rest, data, ctx)
-    else
-      false
-    end
-  end
-
-  defp run_saturated_list_rules([], _data, _ctx), do: true
-
-  defp run_saturated_list_rules([%Rule{name: :unevaluatedItems} | rest], data, ctx) do
-    run_saturated_list_rules(rest, data, ctx)
-  end
-
-  defp run_saturated_list_rules([%Rule{name: name, params: params} | rest], data, ctx) do
-    if check_rule(name, params, data, ctx) do
-      run_saturated_list_rules(rest, data, ctx)
-    else
-      false
-    end
+  defp run_saturated_rules([%Rule{name: name, params: params} | rest], data, ctx) do
+    check_rule(name, params, data, ctx) and run_saturated_rules(rest, data, ctx)
   end
 
   # --- Pure Assertions ---
@@ -946,7 +929,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
           compiled_then == nil ->
             {:ok, next_acc}
 
-          saturated?(data, next_acc) ->
+          is_saturated(data, next_acc) ->
             if valid_entry?(compiled_then, data, ctx), do: {:ok, next_acc}, else: :error
 
           true ->
@@ -1082,9 +1065,6 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
-  defp saturated?(data, acc) when is_map(data) and map_size(acc) == map_size(data), do: true
-  defp saturated?(data, :all_items) when is_list(data), do: true
-  defp saturated?(_data, _acc), do: false
 
   defp merge_eval(acc, empty) when is_map(empty) and map_size(empty) == 0, do: acc
   defp merge_eval(empty, new) when is_map(empty) and map_size(empty) == 0, do: new
@@ -1099,7 +1079,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp merge_eval(m1, {:items_from, s, m2}), do: mark_eval_from(merge_eval(m1, m2), s)
 
   defp mark_eval_index(acc, idx) when is_map(acc), do: :maps.put(idx, true, acc)
-  defp mark_eval_index(:all_items, _idx), do: :all_items
+
   defp mark_eval_index({:items_from, start, _map} = acc, idx) when idx >= start, do: acc
 
   defp mark_eval_index({:items_from, start, map}, idx),
@@ -1108,9 +1088,6 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp mark_eval_prefix(acc, idx) when idx < 0, do: acc
   defp mark_eval_prefix(acc, idx) when is_map(acc), do: put_index_prefix(acc, idx)
 
-
-  defp mark_eval_prefix({:items_from, start, _map}, idx) when idx >= start - 1, do: :all_items
-
   defp mark_eval_prefix({:items_from, start, map}, idx),
     do: {:items_from, start, put_index_prefix(map, idx)}
 
@@ -1118,7 +1095,6 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp put_index_prefix(map, idx), do: put_index_prefix(:maps.put(idx, true, map), idx - 1)
 
   defp mark_eval_from(_acc, 0), do: :all_items
-
 
   defp mark_eval_from({:items_from, prev, map}, start) do
     mark_eval_from(map, min(prev, start))
@@ -1382,6 +1358,13 @@ defmodule JSONSchex.Validator.ShortCircuit do
     if count >= min and (max == nil or count <= max), do: {:ok, :all_items}, else: :error
   end
 
+  # The matching prefix now covers every index before the `items` suffix.
+  # Only the match count can still affect the result.
+  defp eval_contains_matched(data, sub, min, max, count, ctx, {:items_from, start, _map})
+       when count >= start do
+    if check_contains(data, sub, min, max, count, ctx), do: {:ok, :all_items}, else: :error
+  end
+
   defp eval_contains_matched([item | rest], sub, min, max, count, ctx, acc) do
     if valid_entry?(sub, item, ctx) do
       eval_contains_matched(rest, sub, min, max, count + 1, ctx, acc)
@@ -1405,7 +1388,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp eval_contains_partial([], _sub, min, max, idx, count, _ctx, acc) do
     if count >= min and (max == nil or count <= max) do
-      if is_map(acc) and map_size(acc) == idx, do: {:ok, :all_items}, else: {:ok, acc}
+      if map_size(acc) == idx, do: {:ok, :all_items}, else: {:ok, acc}
     else
       :error
     end
@@ -1430,13 +1413,8 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp eval_all_of([], _data, _ctx, acc), do: {:ok, acc}
 
-  defp eval_all_of(schemas, data, ctx, acc)
-       when is_map(data) and map_size(acc) == map_size(data) do
+  defp eval_all_of(schemas, data, ctx, acc) when is_saturated(data, acc) do
     if check_all_of(schemas, data, ctx), do: {:ok, acc}, else: :error
-  end
-
-  defp eval_all_of(schemas, data, ctx, :all_items) when is_list(data) do
-    if check_all_of(schemas, data, ctx), do: {:ok, :all_items}, else: :error
   end
 
   defp eval_all_of([schema | rest], data, ctx, acc) do
@@ -1449,14 +1427,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   defp eval_any_of([], _data, _ctx, true, acc), do: {:ok, acc}
   defp eval_any_of([], _data, _ctx, false, _acc), do: :error
 
-  defp eval_any_of(_schemas, data, _ctx, true, acc)
-       when is_map(data) and map_size(acc) == map_size(data) do
-    {:ok, acc}
-  end
-
-  defp eval_any_of(_schemas, data, _ctx, true, :all_items) when is_list(data) do
-    {:ok, :all_items}
-  end
+  defp eval_any_of(_schemas, data, _ctx, true, acc) when is_saturated(data, acc), do: {:ok, acc}
 
   defp eval_any_of([schema | rest], data, ctx, matched?, acc) do
     case eval_entry(schema, data, ctx) do

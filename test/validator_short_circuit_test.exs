@@ -1087,6 +1087,42 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       drain_loaded_messages()
     end
 
+    test "contains stops collecting indices when its matching prefix meets the items suffix" do
+      parent = self()
+      loader = fn uri ->
+        send(parent, {:loaded, uri})
+        {:ok, true}
+      end
+
+      raw = %{
+        "prefixItems" => [%{"minimum" => 0}],
+        "items" => true,
+        "contains" => %{"anyOf" => [%{"type" => "integer"}, %{"$ref" => "https://example.test/tail"}]},
+        "unevaluatedItems" => false
+      }
+
+      compile = fn bounds ->
+        {:ok, compiled} = JSONSchex.compile(Map.merge(raw, bounds), loader: loader)
+        # Exercise the suffix-first order independently of compiler map traversal.
+        rules = Map.new(compiled.rules, &{&1.name, &1})
+        order = [:items, :contains, :prefixItems, :unevaluatedItems]
+        %{compiled | rules: Enum.map(order, &Map.fetch!(rules, &1))}
+      end
+
+      unbounded = compile.(%{})
+      assert JSONSchex.valid?(unbounded, [1, "tail"])
+      refute_received {:loaded, _}
+      # Full coverage does not exempt the pending prefix assertion.
+      assert_parity(unbounded, [-1, 2], false)
+
+      bounded = compile.(%{"minContains" => 2, "maxContains" => 2})
+      assert_parity(bounded, [1], false)
+      assert_parity(bounded, [1, 2], true)
+      assert_parity(bounded, [1, 2, 3], false)
+      assert JSONSchex.valid?(bounded, [1, "tail"])
+      assert_received {:loaded, "https://example.test/tail"}
+    end
+
     test "contains full-match, partial-match, and minContains/maxContains bounds preserve parity" do
       {:ok, contains_true} =
         JSONSchex.compile(%{
