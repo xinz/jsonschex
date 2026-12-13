@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Short-circuit Draft 2020-12 `contains` checks earlier in `JSONSchex.valid?/2` when `contains` and `items` together cover the entire array. This avoids unnecessary index tracking and `$ref` lookups while still enforcing `minContains` and `maxContains`. ([#35](https://github.com/xinz/jsonschex/pull/35))
+
 Skip unnecessary scope updates for schemas with no validation rules and simplify reference resolution, short-circuit validation, and predefined pattern matching without changing validation results. ([#34](https://github.com/xinz/jsonschex/pull/34))
 
 Fix inconsistent Draft 2020-12 validation between eagerly compiled and JIT-resolved local JSON Pointers. Both paths now respect the `$schema` of the target or its enclosing resource and check required vocabularies. ([#33](https://github.com/xinz/jsonschex/pull/33))
