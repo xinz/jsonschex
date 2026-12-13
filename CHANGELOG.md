@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.compile_fragment/2` skipping anchors and resources when `:entry` selects a schema inside `default`, `const`, `enum`, or `examples`. Draft 7 and Draft 2020-12 now follow the selected path without scanning unrelated instance data. ([#43](https://github.com/xinz/jsonschex/pull/43))
+
 Fix Draft 7 anchor resolution in remote documents loaded with `base_uri: ""`. When a `$ref` selects a subresource by its relative `$id`, fragment references such as `#n` now resolve against the remote document's anchors instead of the caller's. ([#42](https://github.com/xinz/jsonschex/pull/42))
 
 Fix a bug in Draft 7 and Draft 2020-12 where cached remote JSON Pointers crossing an embedded `$id` boundary could accept invalid data by applying the enclosing resource's rules instead of the target schema's rules. ([#41](https://github.com/xinz/jsonschex/pull/41))
