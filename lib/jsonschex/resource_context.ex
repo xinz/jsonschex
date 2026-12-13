@@ -59,8 +59,9 @@ defmodule JSONSchex.ResourceContext do
   end
 
   defp walk(list, [token | rest], current_base, root, resources, draft) when is_list(list) do
+    # Match ExJSONPointer's array lookup, including indexes relative to the end.
     case Integer.parse(token) do
-      {index, ""} when index >= 0 ->
+      {index, ""} ->
         case Enum.fetch(list, index) do
           {:ok, value} -> walk(value, rest, current_base, root, resources, draft)
           :error -> :error
