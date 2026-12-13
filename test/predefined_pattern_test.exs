@@ -113,6 +113,7 @@ defmodule JSONSchex.PredefinedPatternTest do
           "^(schemas|responses|parameters|examples|requestBodies|headers|securitySchemes|links|callbacks|pathItems)$",
           "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$",
           "^[a-z]{2}(?:_|-)\\d{2}$",
+          "^x(?:a|ab)(?:b|bb)$",
           ~S"^\\/$",
           ~S"^\/$"
         ]
@@ -212,7 +213,7 @@ defmodule JSONSchex.PredefinedPatternTest do
       "my-service_v2",
       "my-service/v2",
       "café",
-      "日本語",
+      "你好！",
       "😀"
     ]
 

@@ -4,9 +4,11 @@
 
 ### Breaking Changes
 
-- Removed `JSONSchex.URIUtil.local_ref/1`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
+- Removed `"JSONSchex.URIUtil.local_ref/1"`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
 
 ### Bug Fixes and Improvements
+
+Skip unnecessary scope updates for schemas with no validation rules and simplify reference resolution, short-circuit validation, and predefined pattern matching without changing validation results. ([#34](https://github.com/xinz/jsonschex/pull/34))
 
 Fix inconsistent Draft 2020-12 validation between eagerly compiled and JIT-resolved local JSON Pointers. Both paths now respect the `$schema` of the target or its enclosing resource and check required vocabularies. ([#33](https://github.com/xinz/jsonschex/pull/33))
 

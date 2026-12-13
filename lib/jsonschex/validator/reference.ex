@@ -460,31 +460,6 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  @doc false
-  @spec resolve_compiled_ref(String.t(), ValidationContext.t()) ::
-          {:ok, Schema.t(), ValidationContext.t()} | nil
-  def resolve_compiled_ref(<<?#, _::binary>> = resolved_uri, validation_context) do
-    case lookup_ref(resolved_uri, validation_context) do
-      {schema, :local} ->
-        {:ok, schema, context_for_local_target(schema, validation_context)}
-
-      {schema, {:resource, defs}} ->
-        {:ok, schema, context_for_resource_target(schema, validation_context, defs)}
-
-      {schema, :registry} ->
-        {:ok, schema, context_for_registered_target(schema, validation_context)}
-
-      nil ->
-        nil
-    end
-  end
-
-  def resolve_compiled_ref(resolved_uri, validation_context) do
-    case Map.get(validation_context.root_schema.defs, resolved_uri) do
-      %Schema{} = schema -> {:ok, schema, context_for_registered_target(schema, validation_context)}
-      _ -> nil
-    end
-  end
 
   @doc false
   @spec context_for_child(Schema.t(), ValidationContext.t()) :: ValidationContext.t()
@@ -1064,23 +1039,13 @@ defmodule JSONSchex.Validator.Reference do
           {:ok, compiled_fragment} ->
             # A source transition must carry the owning resource, not the selected
             # leaf, so subsequent pointers resolve against the same URI and raw root.
-            local_refs =
-              if fragment_is_resource? or compiled_fragment.raw === resource,
-                do: compiled_fragment.local_refs,
-                else: %{}
+            local_refs = if fragment_is_resource?, do: compiled_fragment.local_refs, else: %{}
 
             owner_id =
               cond do
-                fragment_is_resource? or compiled_fragment.raw === resource ->
-                  compiled_fragment.owner_id
-
-                resource === raw_root ->
-                  if raw_owner_id == :context_owner,
-                    do: validation_context.owner_id,
-                    else: raw_owner_id
-
-                true ->
-                  compiled_fragment.owner_id
+                fragment_is_resource? or resource !== raw_root -> compiled_fragment.owner_id
+                raw_owner_id == :context_owner -> validation_context.owner_id
+                true -> raw_owner_id
               end
 
             compiled_fragment = %{

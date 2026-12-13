@@ -24,20 +24,17 @@ defmodule JSONSchex.PredefinedPattern do
   @max_seq_len 64
   @max_seq_combos 16
 
-  @type seq_atom ::
+  @type seq_class ::
           :digit
           | :hex
           | :word
-          | {:byte, byte()}
           | {:pair, byte(), byte()}
           | {:range, byte(), byte()}
           | {:table, tuple()}
 
-  @type seq_step ::
-          seq_atom()
-          | {:literal, binary()}
-          | {:repeat, seq_atom(), pos_integer()}
-          | {:alt, [[seq_step()]]}
+  @type seq_atom :: {:byte, byte()} | seq_class()
+  @type branch_step :: seq_atom() | {:literal, binary()} | {:repeat, seq_class(), pos_integer()}
+  @type seq_step :: branch_step() | {:alt, [[branch_step()]]}
 
   @type matcher ::
           {:exact, binary()}
@@ -234,11 +231,9 @@ defmodule JSONSchex.PredefinedPattern do
     end
   end
 
+  # Groups cannot nest, so only top-level steps can start an alternation.
   defp match_seq_cont([{:alt, branches} | tail], bin, []),
     do: match_alt(branches, bin, tail)
-
-  defp match_seq_cont([{:alt, branches} | tail], bin, rest),
-    do: match_alt(branches, bin, tail ++ rest)
 
   defp match_seq_cont(_, _, _), do: false
 
