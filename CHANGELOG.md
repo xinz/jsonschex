@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix a bug in Draft 7 and Draft 2020-12 where cached remote JSON Pointers crossing an embedded `$id` boundary could accept invalid data by applying the enclosing resource's rules instead of the target schema's rules. ([#41](https://github.com/xinz/jsonschex/pull/41))
+
 Reduce compile-time allocations in `JSONSchex.PredefinedPattern` by checking the trailing quantifier before building an ASCII character class matcher. This avoids constructing a 128-entry lookup table only to discard it when compiling an anchored sequence. ([#39](https://github.com/xinz/jsonschex/pull/39))
 
 Reuse `ResourceContext` in `JSONSchex.compile_fragment/2` to resolve inherited base URIs and resource boundaries for Draft 7 and Draft 2020-12. The shared resolver now handles negative array indexes consistently with `ExJSONPointer`. ([#38](https://github.com/xinz/jsonschex/pull/38))

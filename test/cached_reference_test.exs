@@ -42,6 +42,35 @@ defmodule JSONSchex.Test.CachedReference do
       end
     end
 
+    test "remote pointers keep leaf rules and the embedded resource's pointer root (#{draft})" do
+      inner = %{
+        "$id" => "inner.json",
+        "properties" => %{
+          "x" => %{"const" => 1},
+          "alias" => %{"$ref" => "#/properties/x"}
+        }
+      }
+      remote = %{"properties" => %{"inner" => inner, "x" => %{"const" => 2}}}
+      keywords = if @draft == "draft7", do: ["$ref"], else: ["$ref", "$dynamicRef"]
+
+      for leaf <- ["x", "alias"], eager? <- [false, true], keyword <- keywords do
+        pointer = "#/properties/inner/properties/" <> leaf
+
+        # An unused sibling primes the remote pointer cache without changing the target.
+        document =
+          if eager?, do: put_in(remote, ["properties", "unused"], %{"$ref" => pointer}), else: remote
+
+        loader = fn @remote -> {:ok, document} end
+        assert {:ok, compiled} =
+                 JSONSchex.compile(%{keyword => @remote <> pointer}, draft: @draft, loader: loader)
+
+        assert :ok = JSONSchex.validate(compiled, 1)
+        assert JSONSchex.valid?(compiled, 1)
+        assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = JSONSchex.validate(compiled, 2)
+        refute JSONSchex.valid?(compiled, 2)
+      end
+    end
+
     test "JIT distinguishes an anonymous resource's nil base from the caller's base (#{draft})" do
       raw = %{"entry" => %{"$ref" => "leaf.json"}}
       assert {:ok, caller} = JSONSchex.compile(raw, draft: @draft, base_uri: @caller)

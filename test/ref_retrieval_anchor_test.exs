@@ -482,32 +482,27 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
   end
 
   test "Draft 7 relative $id subresource inside an empty-base remote resolves its own fragment ID" do
-    remote = %{
-      document: %{
-        "allOf" => [
-          %{
-            "$id" => "child.json",
-            "definitions" => %{"b" => %{"$id" => "#n", "const" => "remote"}},
-            "allOf" => [%{"$ref" => "#n"}]
-          }
-        ]
-      },
-      base_uri: ""
+    child = %{
+      "$id" => "child.json",
+      "definitions" => %{"b" => %{"$id" => "#n", "const" => "remote"}},
+      "allOf" => [%{"$ref" => "#n"}]
     }
+    definitions = %{"child" => child}
+    root = %{"allOf" => [%{"$ref" => @retrieval}]}
+    caller = Map.put(root, "definitions", %{"a" => %{"$id" => "#n", "const" => "caller"}})
 
-    loader = fn
-      @retrieval -> {:ok, remote}
-      uri -> flunk("Unexpected loader URI: #{uri}")
-    end
+    for document <- [
+          %{"allOf" => [child]},
+          %{"definitions" => definitions, "allOf" => [%{"$ref" => "#/definitions/child"}]},
+          %{"definitions" => definitions, "allOf" => [%{"$ref" => "child.json"}]}
+        ],
+        schema <- [caller, root] do
+      loader = fn
+        @retrieval -> {:ok, %{document: document, base_uri: ""}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
 
-    for root <- [
-          %{
-            "definitions" => %{"a" => %{"$id" => "#n", "const" => "caller"}},
-            "allOf" => [%{"$ref" => @retrieval}]
-          },
-          %{"allOf" => [%{"$ref" => @retrieval}]}
-        ] do
-      assert {:ok, compiled} = JSONSchex.compile(root, draft: "draft7", loader: loader)
+      assert {:ok, compiled} = JSONSchex.compile(schema, draft: "draft7", loader: loader)
       assert :ok = validate_local(compiled, "remote")
 
       assert {:error, [%{rule: :const, context: %{contrast: "remote"}}]} =
