@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Reduce compile-time allocations in `JSONSchex.PredefinedPattern` by checking the trailing quantifier before building an ASCII character class matcher. This avoids constructing a 128-entry lookup table only to discard it when compiling an anchored sequence. ([#39](https://github.com/xinz/jsonschex/pull/39))
+
 Reuse `ResourceContext` in `JSONSchex.compile_fragment/2` to resolve inherited base URIs and resource boundaries for Draft 7 and Draft 2020-12. The shared resolver now handles negative array indexes consistently with `ExJSONPointer`. ([#38](https://github.com/xinz/jsonschex/pull/38))
 
 Fix JIT JSON Pointer resolution in Draft 7 and Draft 2020-12 so anonymous resources with a `nil` base URI no longer inherit the caller's base URI. ([#37](https://github.com/xinz/jsonschex/pull/37))
