@@ -117,6 +117,21 @@ defmodule JSONSchex.Test.SchemaTraversal do
     end
   end
 
+  test "both scanners ignore non-string IDs without losing the inherited base or nested resources" do
+    child = %{"$id" => "child.json"}
+
+    for draft <- ["draft7", "draft2020_12"],
+        {base, uri} <- [{nil, "child.json"}, {"https://example.test/root.json", "https://example.test/child.json"}],
+        id <- [123, false, nil, %{}] do
+      schema = %{"$id" => id, "properties" => %{"child" => child}}
+      opts = [draft: draft, base_uri: base, with_resource_contexts: true]
+      result = ScopeScanner.scan_schema(schema, opts)
+      assert {%{^uri => ^child} = registry, _, _} = result
+      assert map_size(registry) == 1
+      assert ScopeScanner.scan_document(schema, base, opts) == result
+    end
+  end
+
   test "both drafts compile relative embedded resources against the retrieval base" do
     base_uri = "https://example.test/base/document.json"
 

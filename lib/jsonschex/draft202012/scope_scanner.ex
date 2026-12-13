@@ -22,26 +22,10 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     |> to_scan_result()
   end
 
-  defp do_scan_schema(schema, base_uri, owner, {registry, refs}) when is_map(schema) do
-    current_id = Map.get(schema, "$id")
-    new_base_uri = base_uri |> URIUtil.resolve(current_id) |> URIUtil.strip_empty_fragment() || ""
-    owner = update_resource_owner(schema, current_id, base_uri, new_base_uri, owner)
+  defp do_scan_schema(schema, base_uri, owner, acc) when is_map(schema) do
+    {new_base_uri, owner, acc} = enter_scope(schema, base_uri, owner, acc)
 
-    registry =
-      if current_id do
-        put_scope(registry, new_base_uri, schema, owner)
-      else
-        registry
-      end
-
-    registry =
-      registry
-      |> register_anchor(schema, owner, "$anchor", new_base_uri)
-      |> register_anchor(schema, owner, "$dynamicAnchor", new_base_uri)
-
-    refs = collect_refs(schema, refs)
-
-    SchemaTraversal.reduce_scope_subschemas(schema, {registry, refs}, fn subschema, acc ->
+    SchemaTraversal.reduce_scope_subschemas(schema, acc, fn subschema, acc ->
       do_scan_schema(subschema, new_base_uri, owner, acc)
     end)
   end
@@ -61,29 +45,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     end)
   end
 
-  defp do_scan_document(schema, base_uri, owner, {registry, refs}, role, path) when is_map(schema) do
+  defp do_scan_document(schema, base_uri, owner, acc, role, path) when is_map(schema) do
     role = if path == [], do: :schema, else: role
     schema_context? = role == :schema or SchemaTraversal.schema_candidate?(schema)
-    current_id = Map.get(schema, "$id")
-    new_base_uri = if is_binary(current_id), do: URIUtil.resolve(base_uri, current_id), else: base_uri
-    new_base_uri = URIUtil.strip_empty_fragment(new_base_uri) || ""
-    owner = update_resource_owner(schema, current_id, base_uri, new_base_uri, owner)
+    {new_base_uri, owner, acc} = enter_scope(schema, base_uri, owner, acc)
 
-    registry =
-      if is_binary(current_id) do
-        put_scope(registry, new_base_uri, schema, owner)
-      else
-        registry
-      end
-
-    registry =
-      registry
-      |> register_anchor(schema, owner, "$anchor", new_base_uri)
-      |> register_anchor(schema, owner, "$dynamicAnchor", new_base_uri)
-
-    refs = collect_refs(schema, refs)
-
-    Enum.reduce(schema, {registry, refs}, fn {key, value}, acc ->
+    Enum.reduce(schema, acc, fn {key, value}, acc ->
       if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
         acc
       else
@@ -101,9 +68,30 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp do_scan_document(_value, _base_uri, _owner, acc, _role, _path), do: acc
 
+  defp enter_scope(schema, base_uri, owner, {registry, refs}) do
+    {base, owner, registry} =
+      case schema do
+        %{"$id" => id} when is_binary(id) ->
+          uri = base_uri |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
+          owner = update_resource_owner(schema, id, base_uri, uri, owner)
+          {uri, owner, put_scope(registry, uri, schema, owner)}
+
+        _ ->
+          {URIUtil.strip_empty_fragment(base_uri) || "", owner, registry}
+      end
+
+    # Anchors without their own $id still belong to the inherited resource.
+    registry =
+      registry
+      |> register_anchor(schema, owner, "$anchor", base)
+      |> register_anchor(schema, owner, "$dynamicAnchor", base)
+
+    {base, owner, {registry, collect_refs(schema, refs)}}
+  end
+
   defp update_resource_owner(_schema, _id, _parent_base, _resolved_base, nil), do: nil
 
-  defp update_resource_owner(schema, id, parent_base, resolved_base, owner) when is_binary(id) do
+  defp update_resource_owner(schema, id, parent_base, resolved_base, owner) do
     resource_uri = URIUtil.base(resolved_base)
 
     # An ID can change the reference base without establishing a new resource owner.
@@ -113,8 +101,6 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
       owner
     end
   end
-
-  defp update_resource_owner(_schema, _id, _parent_base, _resolved_base, owner), do: owner
 
   defp initial_registry(schema, base_uri, opts) do
     if Keyword.get(opts, :with_resource_contexts, false) == true do

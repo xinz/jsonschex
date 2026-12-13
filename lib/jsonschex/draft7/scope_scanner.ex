@@ -55,17 +55,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   defp do_scan_schema(raw_schema, base_uri, state, owner) when is_map(raw_schema) do
     schema = scope_schema(raw_schema)
-    current_id = Map.get(schema, "$id")
-    new_base_uri = URIUtil.resolve(base_uri, current_id) || ""
-
-    owner = resource_owner(raw_schema, base_uri, owner)
-    resources =
-      if current_id do
-        Map.put(state.resources, new_base_uri, scope_entry(raw_schema, owner))
-      else
-        state.resources
-      end
-    state = collect_refs(schema, %{state | resources: resources}, owner)
+    {new_base_uri, owner, state} = enter_scope(schema, raw_schema, base_uri, state, owner)
 
     SchemaTraversal.reduce_scope_subschemas(schema, state, fn subschema, acc ->
       do_scan_schema(subschema, new_base_uri, acc, owner)
@@ -91,18 +81,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     role = if path == [], do: :schema, else: role
     schema_context? = role == :schema or schema_candidate?(raw_schema)
     schema = if schema_context?, do: scope_schema(raw_schema), else: raw_schema
-    current_id = Map.get(schema, "$id")
-    new_base_uri = if is_binary(current_id), do: URIUtil.resolve(base_uri, current_id), else: base_uri
-    new_base_uri = new_base_uri || ""
-
-    owner = resource_owner(raw_schema, base_uri, owner)
-    resources =
-      if is_binary(current_id) do
-        Map.put(state.resources, new_base_uri, scope_entry(raw_schema, owner))
-      else
-        state.resources
-      end
-    state = collect_refs(schema, %{state | resources: resources}, owner)
+    {new_base_uri, owner, state} = enter_scope(schema, raw_schema, base_uri, state, owner)
 
     state = Enum.reduce(schema, state, fn {key, value}, acc ->
       if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
@@ -131,6 +110,23 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   defp do_scan_document(_value, _base_uri, acc, _role, _path, _owner), do: acc
 
+  # Discover IDs on the filtered schema, but keep the raw node for pointer lookup.
+  defp enter_scope(schema, raw_schema, base_uri, state, owner) do
+    {base, owner, state} =
+      case schema do
+        %{"$id" => id} when is_binary(id) ->
+          uri = URIUtil.resolve(base_uri, id)
+          owner = update_resource_owner(raw_schema, id, base_uri, uri, owner)
+          resources = Map.put(state.resources, uri, scope_entry(raw_schema, owner))
+          {uri, owner, %{state | resources: resources}}
+
+        _ ->
+          {base_uri || "", owner, state}
+      end
+
+    {base, owner, collect_refs(schema, state, owner)}
+  end
+
   defp scan_selected_route(value, base_uri, acc, [], owner) do
     do_scan_document(value, base_uri, acc, :schema, [], owner)
   end
@@ -153,10 +149,14 @@ defmodule JSONSchex.Draft7.ScopeScanner do
   # The base precedes the raw root's own $id, so pointer resolution and scanning
   # a reached target each apply that ID once. Priority is inherited independently.
   defp resource_owner(%{"$ref" => _}, _base_uri, owner), do: owner
-  defp resource_owner(%{"$id" => ""} = _raw_schema, _base_uri, owner), do: owner
   defp resource_owner(%{"$id" => id} = raw_schema, base_uri, owner) when is_binary(id) do
+    update_resource_owner(raw_schema, id, base_uri, URIUtil.resolve(base_uri, id), owner)
+  end
+  defp resource_owner(_raw_schema, _base_uri, owner), do: owner
+
+  defp update_resource_owner(_raw_schema, "", _base_uri, _uri, owner), do: owner
+  defp update_resource_owner(raw_schema, id, base_uri, uri, owner) do
     id_base = URIUtil.base(id)
-    uri = URIUtil.resolve(base_uri, id) || ""
     base = URIUtil.base(uri)
     owner_base = URIUtil.resource_base(resource_uri(owner))
 
@@ -167,7 +167,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
       else: %{owner | key: {:id, uri}, raw: raw_schema, base_uri: base_uri,
                      resource: %{raw: raw_schema, source_id: base}}
   end
-  defp resource_owner(_raw_schema, _base_uri, owner), do: owner
 
   defp resource_uri(%{key: {:id, uri}}), do: uri
   defp resource_uri(%{key: :document, base_uri: base_uri}), do: base_uri || ""

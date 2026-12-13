@@ -223,7 +223,30 @@ defmodule JSONSchex.URIUtil do
   def pointer_fragment?(<<"%2", hex, _::binary>>) when hex in [?F, ?f], do: true
   def pointer_fragment?(_), do: false
 
-  @doc false
+  @doc """
+  Converts a URI fragment into a local reference by prefixing it with `#`.
+
+  Pass the fragment without the leading `#`, as returned by `fragment/1`.
+  Both `nil` and `""` produce the root reference `"#"`. The fragment is otherwise
+  preserved verbatim, including percent-encoding and any existing `#`.
+
+  ## Examples
+
+      iex> JSONSchex.URIUtil.fragment_to_ref("meta")
+      "#meta"
+
+      iex> JSONSchex.URIUtil.fragment_to_ref("/$defs/foo")
+      "#/$defs/foo"
+
+      iex> JSONSchex.URIUtil.fragment_to_ref("%2F$defs%2Ffoo")
+      "#%2F$defs%2Ffoo"
+
+      iex> JSONSchex.URIUtil.fragment_to_ref(nil)
+      "#"
+
+      iex> JSONSchex.URIUtil.fragment_to_ref("")
+      "#"
+  """
   @spec fragment_to_ref(String.t() | nil) :: String.t()
   def fragment_to_ref(nil), do: "#"
   def fragment_to_ref(fragment) when is_binary(fragment), do: "#" <> fragment

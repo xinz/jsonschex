@@ -102,7 +102,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp put_bundle_base_uri(bundle, _base_uri), do: bundle
 
-  defp resolve_base_from_id(%{"$id" => id}, base),
+  defp resolve_base_from_id(%{"$id" => id}, base) when is_binary(id),
     do: base |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
   defp resolve_base_from_id(_schema, base), do: URIUtil.strip_empty_fragment(base)
 
@@ -275,12 +275,10 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     %{state | fallback_anchors: candidates}
   end
 
-  defp resource_base_or_empty_string(nil), do: ""
-  defp resource_base_or_empty_string(uri), do: URIUtil.base(uri)
 
   defp put_resource_root(state, uri, document, inherited_base) do
     # Anonymous resources use the empty URI key matched by local references.
-    roots = Map.put_new(state.resource_roots, resource_base_or_empty_string(uri), {document, inherited_base})
+    roots = Map.put_new(state.resource_roots, URIUtil.resource_base(uri), {document, inherited_base})
     %{state | resource_roots: roots}
   end
 
@@ -317,7 +315,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp walk_indexed_reachable(schema, current_base, dynamic_scope, state) when is_map(schema) do
     new_base = resolve_base_from_id(schema, current_base)
-    dynamic_scope = put_dynamic_scope(dynamic_scope, resource_base_or_empty_string(new_base))
+    dynamic_scope = put_dynamic_scope(dynamic_scope, URIUtil.resource_base(new_base))
 
     with {:ok, state} <- follow_schema_refs(schema, new_base, dynamic_scope, state) do
       schema
@@ -545,11 +543,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
-  defp document_resource_base(document, fallback_base) when is_map(document) do
-    resource_base_or_empty_string(Map.get(document, "$id", fallback_base))
-  end
-
-  defp document_resource_base(_document, fallback_base), do: resource_base_or_empty_string(fallback_base)
+  defp document_resource_base(%{"$id" => id}, _fallback_base) when is_binary(id), do: URIUtil.resource_base(id)
+  defp document_resource_base(_document, fallback_base), do: URIUtil.resource_base(fallback_base)
 
   defp canonical_ref_uri(nil, _base_aliases), do: nil
   defp canonical_ref_uri(uri, base_aliases) do

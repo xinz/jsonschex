@@ -408,6 +408,21 @@ defmodule JSONSchex.Test.CompileFragment do
     assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, %{"child" => "1"})
   end
 
+  test "bundling ignores non-string IDs when resolving and rewriting relative references" do
+    loader = fn "/api/child.json" ->
+      {:ok, %{document: %{"type" => "integer"}, base_uri: "/mirror/child.json"}}
+    end
+
+    for id <- [123, nil, false, %{}] do
+      entry = %{"$id" => id, "$ref" => "child.json"}
+      doc = %{"entry" => entry, "other" => %{"$id" => id}}
+      opts = [entry: "#/entry", base_uri: @base_uri, loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["$ref"] == "/mirror/child.json"
+      assert bundle["other"] == doc["other"]
+    end
+  end
+
   test "bundles an entry beneath a nested id using its inherited resource base" do
     parent = self()
 

@@ -3,7 +3,7 @@ defmodule JSONSchex.Test.URIUtil do
 
   alias JSONSchex.URIUtil
 
-  doctest URIUtil, only: [base: 1, split_fragment: 1, fragment: 1, join_fragment: 2]
+  doctest URIUtil, only: [base: 1, split_fragment: 1, fragment: 1, join_fragment: 2, fragment_to_ref: 1]
 
   test "base distinguishes a missing URI from empty and fragment-only references" do
     assert URIUtil.base(nil) == nil
