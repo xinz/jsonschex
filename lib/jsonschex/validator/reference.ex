@@ -214,24 +214,42 @@ defmodule JSONSchex.Validator.Reference do
 
   def resolve_dynamic_ref(ref_string, validation_context) do
     anchor = URIUtil.fragment(ref_string)
-    static_entry = resolve_scoped_ref(ref_string, validation_context)
 
-    case static_entry do
-      {%Schema{dynamic_anchor: ^anchor}, _origin} when is_binary(anchor) ->
+    # Dynamic selection uses the caller's scope stack but the registry may
+    # have grown while resolving a remote or built-in target.
+    case resolve_static_target(ref_string, anchor, validation_context) do
+      {:ok, %Schema{dynamic_anchor: ^anchor}, target_context} = result when is_binary(anchor) ->
         case find_outermost_dynamic_match(
                validation_context.scope_stack,
                anchor,
-               validation_context.root_schema.defs
+               target_context.root_schema.defs
              ) do
           {%Schema{}, _scope_defs} = match ->
-            enter_dynamic_match(match, validation_context)
+            caller_context = %{validation_context | root_schema: target_context.root_schema}
+            enter_dynamic_match(match, caller_context)
 
           nil ->
-            resolve_target(static_entry, validation_context)
+            result
         end
 
-      _ ->
-        resolve_dynamic_ref_fallback(ref_string, anchor, validation_context)
+      result ->
+        result
+    end
+  end
+
+  # A registered dynamic anchor wins immediately. For ordinary anchors,
+  # preserve $ref's built-in precedence without repeating the scoped lookup.
+  defp resolve_static_target(ref, anchor, context) do
+    case resolve_scoped_ref(ref, context) do
+      {%Schema{dynamic_anchor: ^anchor}, _origin} = entry when is_binary(anchor) ->
+        resolve_target(entry, context)
+
+      entry ->
+        case built_in_defs_for_ref(context.source_id, ref, context.root_schema) do
+          nil when is_nil(entry) -> resolve_missing_ref(ref, context)
+          nil -> resolve_target(entry, context)
+          defs -> resolve_in_context(ref, merge_defs_into_context(context, defs))
+        end
     end
   end
 
@@ -257,36 +275,6 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  # When a `$dynamicRef` misses the initial registry (for example, on first
-  # load of a remote or built-in resource, or when retrieval URI differs from
-  # the resource's canonical `$id`), resolve the static target first and, if it
-  # declares a matching `$dynamicAnchor`, re-run dynamic selection across the
-  # caller's scope stack against the updated `defs` registry.
-  defp resolve_dynamic_ref_fallback(ref_string, anchor, validation_context)
-       when is_binary(anchor) and anchor != "" do
-    case resolve_ref(ref_string, validation_context) do
-      {:ok, %Schema{dynamic_anchor: ^anchor} = static_schema, target_context} ->
-        case find_outermost_dynamic_match(
-               validation_context.scope_stack,
-               anchor,
-               target_context.root_schema.defs
-             ) do
-          {%Schema{}, _scope_defs} = match ->
-            caller_context = %{validation_context | root_schema: target_context.root_schema}
-            enter_dynamic_match(match, caller_context)
-
-          nil ->
-            {:ok, static_schema, target_context}
-        end
-
-      other ->
-        other
-    end
-  end
-
-  defp resolve_dynamic_ref_fallback(ref_string, _anchor, validation_context) do
-    resolve_ref(ref_string, validation_context)
-  end
 
   defp resolve_dynamic_anchor_target(
          _ref_string,
@@ -449,17 +437,15 @@ defmodule JSONSchex.Validator.Reference do
   @spec resolve_ref(String.t(), ValidationContext.t()) ::
           {:ok, Schema.t(), ValidationContext.t()} | {:error, ErrorContext.t()}
   def resolve_ref(ref_string, validation_context) do
-    effective_context = effective_context_for_ref(validation_context, ref_string)
-
-    case resolve_scoped_ref(ref_string, effective_context) do
-      nil ->
-        resolve_missing_ref(ref_string, effective_context)
-
-      {_schema, _origin} = entry ->
-        resolve_target(entry, effective_context)
-    end
+    resolve_in_context(ref_string, effective_context_for_ref(validation_context, ref_string))
   end
 
+  defp resolve_in_context(ref_string, context) do
+    case resolve_scoped_ref(ref_string, context) do
+      nil -> resolve_missing_ref(ref_string, context)
+      entry -> resolve_target(entry, context)
+    end
+  end
 
   @doc false
   @spec context_for_child(Schema.t(), ValidationContext.t()) :: ValidationContext.t()
@@ -475,19 +461,15 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  defp resolve_active_anchor(ref_string, key, %ValidationContext{source_id: source_id} = context) do
-    if empty_base?(source_id) do
-      case anchor_defs(context) do
-        %{^key => %Schema{} = schema} ->
-          {:ok, schema, context_for_active_anchor(schema, context)}
-
-        _ ->
-          resolve_ref(ref_string, context)
-      end
-    else
-      resolve_ref(ref_string, context)
+  defp resolve_active_anchor(ref_string, key, %ValidationContext{source_id: source_id} = context)
+       when source_id in [nil, ""] do
+    case lookup_active_anchor(context, key) do
+      nil -> resolve_ref(ref_string, context)
+      entry -> resolve_target(entry, context)
     end
   end
+
+  defp resolve_active_anchor(ref_string, _key, context), do: resolve_ref(ref_string, context)
 
   defp resolve_target({schema, :local}, context) do
     {:ok, schema, context_for_local_target(schema, context)}
@@ -501,14 +483,6 @@ defmodule JSONSchex.Validator.Reference do
     {:ok, schema, context_for_registered_target(schema, context)}
   end
 
-  defp context_for_active_anchor(schema, %ValidationContext{resource_defs: defs} = context)
-       when is_map(defs) do
-    context_for_resource_target(schema, context, defs)
-  end
-
-  defp context_for_active_anchor(schema, context) do
-    context_for_registered_target(schema, context)
-  end
 
   defp context_for_local_target(%{source_id: nil}, context), do: context
   defp context_for_local_target(%{source_id: id}, %ValidationContext{source_id: id} = context), do: context
@@ -786,8 +760,6 @@ defmodule JSONSchex.Validator.Reference do
     lookup_entry(defs, ref, :registry)
   end
 
-  defp anchor_defs(%ValidationContext{resource_defs: defs}) when is_map(defs), do: defs
-  defp anchor_defs(%ValidationContext{root_schema: %Schema{defs: defs}}), do: defs
 
   # Registered targets carry a bound resource root. Only aliases from the active
   # owner's pointer cache inherit the current reference context.
@@ -1010,20 +982,19 @@ defmodule JSONSchex.Validator.Reference do
     resolve_registry_base_match(validation_context, compiled_schema, fragment)
   end
 
-  defp resolve_jit(
-         raw_root,
-         pointer,
-         validation_context,
-         compile_base_uri \\ nil,
-         raw_owner_id \\ :context_owner,
-         target_origin \\ :registry
-       ) do
+  # Only local pointers inherit the caller's base and owner. An explicitly
+  # supplied nil base belongs to an anonymous resource, not the caller.
+  defp resolve_jit(raw_root, pointer, context) do
+    resolve_jit(raw_root, pointer, context, context.source_id, context.owner_id, :registry)
+  end
+
+  defp resolve_jit(raw_root, pointer, validation_context, compile_base_uri, raw_owner_id, target_origin) do
     case ExJSONPointer.resolve(raw_root, pointer) do
       {:ok, found_fragment} when is_map(found_fragment) or is_boolean(found_fragment) ->
         {base_uri, resource} = pointer_context(
           raw_root,
           pointer,
-          compile_base_uri || validation_context.source_id,
+          compile_base_uri,
           validation_context.root_schema.draft
         )
         fragment_is_resource? = found_fragment === resource
@@ -1042,11 +1013,9 @@ defmodule JSONSchex.Validator.Reference do
             local_refs = if fragment_is_resource?, do: compiled_fragment.local_refs, else: %{}
 
             owner_id =
-              cond do
-                fragment_is_resource? or resource !== raw_root -> compiled_fragment.owner_id
-                raw_owner_id == :context_owner -> validation_context.owner_id
-                true -> raw_owner_id
-              end
+              if fragment_is_resource? or resource !== raw_root,
+                do: compiled_fragment.owner_id,
+                else: raw_owner_id
 
             compiled_fragment = %{
               compiled_fragment
