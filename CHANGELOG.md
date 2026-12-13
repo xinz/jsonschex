@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix Draft 7 anchor resolution in remote documents loaded with `base_uri: ""`. When a `$ref` selects a subresource by its relative `$id`, fragment references such as `#n` now resolve against the remote document's anchors instead of the caller's. ([#42](https://github.com/xinz/jsonschex/pull/42))
+
 Fix a bug in Draft 7 and Draft 2020-12 where cached remote JSON Pointers crossing an embedded `$id` boundary could accept invalid data by applying the enclosing resource's rules instead of the target schema's rules. ([#41](https://github.com/xinz/jsonschex/pull/41))
 
 Reduce compile-time allocations in `JSONSchex.PredefinedPattern` by checking the trailing quantifier before building an ASCII character class matcher. This avoids constructing a 128-entry lookup table only to discard it when compiling an anchored sequence. ([#39](https://github.com/xinz/jsonschex/pull/39))
