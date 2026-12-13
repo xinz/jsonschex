@@ -84,11 +84,13 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     {new_base_uri, owner, state} = enter_scope(schema, raw_schema, base_uri, state, owner)
 
     state = Enum.reduce(schema, state, fn {key, value}, acc ->
+      child_path = SchemaTraversal.child_path(path, key)
+
       if schema_context? and SchemaTraversal.instance_annotation?(key, value) do
-        acc
+        scan_selected_route(value, new_base_uri, acc, child_path, owner)
       else
         child_role = SchemaTraversal.document_child_role(role, schema_context?, key, value)
-        do_scan_document(value, new_base_uri, acc, child_role, SchemaTraversal.child_path(path, key), owner)
+        do_scan_document(value, new_base_uri, acc, child_role, child_path, owner)
       end
     end)
 
