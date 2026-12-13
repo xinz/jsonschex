@@ -64,11 +64,24 @@ defmodule JSONSchex.Test.ResourceContext do
     assert context.resources == [{target, "/api/root.json"}]
   end
 
+  test "follows negative array indexes accepted by fragment selection" do
+    resource = %{"$id" => "nested/", "entry" => true}
+    document = %{"items" => [false, resource]}
+
+    assert {:ok, context} =
+             ResourceContext.resolve_path(document, "/api/root.json", ["items", "-1", "entry"])
+
+    assert context.target == true
+    assert context.resource == resource
+    assert context.inherited_base == "/api/nested/"
+  end
+
   test "rejects missing map keys and invalid array indexes" do
     document = %{"items" => [%{"type" => "integer"}]}
 
     assert :error == ResourceContext.resolve(document, "/api/root.json", "/missing")
     assert :error == ResourceContext.resolve(document, "/api/root.json", "/items/not-an-index")
     assert :error == ResourceContext.resolve(document, "/api/root.json", "/items/2")
+    assert :error == ResourceContext.resolve(document, "/api/root.json", "/items/-2")
   end
 end

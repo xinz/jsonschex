@@ -353,42 +353,14 @@ defmodule JSONSchex.Compiler do
   defp drop_resolved_id(schema), do: schema
 
   defp entry_context(context_document, init_base, {:document, [_ | _] = path}, draft) do
-    # Keep the inherited URI and its raw pointer root together while traversing
-    # decoded tokens; document-wide discovery still uses the original document.
-    {entry, {inherited_base, _resource} = context} =
-      ExJSONPointer.resolve_while(
-        context_document,
-        path,
-        {init_base, context_document},
-        fn value, _token, {parent, context} ->
-          {:cont, {value, enter_entry_scope(parent, context, draft)}}
-        end
-      )
-
-    # The entry's own ID can establish a pointer root, but node compilation must
-    # receive its parent base so compile_schema_node/4 applies that ID only once.
-    {_entry_base, resource} = enter_entry_scope(entry, context, draft)
-    {inherited_base, resource}
+    # Fragment.entry_with_path/2 already resolved this path. The entry's own $id
+    # may establish a pointer root, but compile_schema_node/4 applies it to the inherited base.
+    {:ok, context} = ResourceContext.resolve_path(context_document, init_base, path, draft: draft)
+    {context.inherited_base, context.resource}
   end
 
   defp entry_context(context_document, init_base, _scope_mode, _draft),
     do: {init_base, context_document}
-
-  defp enter_entry_scope(%{"$ref" => _}, context, "draft7"), do: context
-  defp enter_entry_scope(%{"$id" => id} = schema, {base, resource}, draft) when is_binary(id) do
-    new_base = resolve_uri(base, id, draft)
-    id_base = URIUtil.base(id)
-
-    # IDs without a base stay within the enclosing resource, even when URI
-    # resolution falls back to the child ID for a relative parent base.
-    resource =
-      if id_base == "" or URIUtil.same_base?(new_base, base),
-        do: resource,
-        else: schema
-
-    {new_base, resource}
-  end
-  defp enter_entry_scope(_value, context, _draft), do: context
 
   # Modes describe the discovery scope: a schema tree or its containing document.
   # The document path marks the selected schema, not the limit of discovery.
