@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Skip redundant `patternProperties` checks for predefined patterns with always-valid subschemas when `additionalProperties` has already classified property names and evaluated-key tracking is disabled. ([#36](https://github.com/xinz/jsonschex/pull/36))
+
 Short-circuit Draft 2020-12 `contains` checks earlier in `JSONSchex.valid?/2` when `contains` and `items` together cover the entire array. This avoids unnecessary index tracking and `$ref` lookups while still enforcing `minContains` and `maxContains`. ([#35](https://github.com/xinz/jsonschex/pull/35))
 
 Skip unnecessary scope updates for schemas with no validation rules and simplify reference resolution, short-circuit validation, and predefined pattern matching without changing validation results. ([#34](https://github.com/xinz/jsonschex/pull/34))

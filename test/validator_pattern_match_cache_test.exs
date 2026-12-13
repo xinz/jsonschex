@@ -55,6 +55,25 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
     end
   end
 
+  test "additional-first matching preserves pattern indices and annotations for true schemas" do
+    raw = %{
+      "patternProperties" => %{"^z-" => true, "^a-" => %{"type" => "integer"}},
+      "additionalProperties" => false
+    }
+
+    for schema <- [raw, Map.put(raw, "unevaluatedProperties", false)] do
+      assert {:ok, compiled} = JSONSchex.compile(schema)
+      cached = reorder_rules(compiled, [:additionalProperties, :patternProperties])
+      assert :ok == JSONSchex.validate(cached, %{"z-free" => "any", "a-count" => 1})
+
+      data = %{"z-free" => "any", "a-count" => "bad"}
+      result = JSONSchex.validate(cached, data)
+      assert result === JSONSchex.validate(uncached_additional_patterns(cached), data)
+      assert {:error, errors} = result
+      assert Enum.any?(errors, &(&1.rule == :type and &1.path == ["a-count"]))
+    end
+  end
+
   test "cache selection does not run regex matching ahead of preceding rules" do
     parent = self()
 
