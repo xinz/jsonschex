@@ -411,7 +411,7 @@ defmodule JSONSchex.Compiler do
 
   defp resolve_dialect_fallback(%{"$schema" => uri}, loader, current_vocabs)
        when is_function(loader) and is_binary(uri) do
-    case loader.(uri) do
+    case unwrap_meta_schema(loader.(uri)) do
       {:ok, meta_schema} when is_map(meta_schema) ->
         with :ok <- Dialect.validate_required_vocabularies(meta_schema) do
           {:ok, Dialect.enabled_vocabularies(meta_schema, @default_vocabs_list)}
@@ -429,6 +429,10 @@ defmodule JSONSchex.Compiler do
   defp resolve_dialect_fallback(_, _, current_vocabs) do
     {:ok, current_vocabs}
   end
+
+  # Only atom keys denote loader metadata; "document" is ordinary JSON content.
+  defp unwrap_meta_schema({:ok, %{document: document}}), do: {:ok, document}
+  defp unwrap_meta_schema(result), do: result
 
   # For compile_fragment/2 the compiled root and the pointer document can differ.
   defp resolve_refs(document, refs, {_root, vocabs} = compiled_root, ctx, base_uri, local_defs) do

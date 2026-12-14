@@ -43,7 +43,10 @@ defmodule JSONSchex do
 
   ## Options
 
-  - `:loader` — `(uri -> {:ok, map()} | {:error, term()})` for remote `$ref` schemas
+  - `:loader` — Callback for external `$ref` resources and custom `$schema` meta-schemas.
+    It receives a URI string and returns `{:ok, schema}`, `{:ok, %{document: schema, base_uri: base_uri}}`,
+    or `{:error, reason}`. The schema is a decoded map or boolean. Wrapper keys are atoms,
+    and `:base_uri` is optional.
   - `:base_uri` — Starting base URI for resolving relative references
   - `:format_assertion` — Explicitly enable `format` validation (default: `false`); an active Draft 2020-12 format-assertion vocabulary also enables it.
   - `:content_assertion` — Enable strict content vocabulary validation (default: `false`)
@@ -83,7 +86,7 @@ defmodule JSONSchex do
 
   - `:entry` — JSON Pointer or URI-reference style entrypoint (`#/...`, `/...`, or `path-or-uri#/...`). If it includes a base URI/path and `:base_uri` is omitted, that base is used for relative reference resolution.
   - `:base_uri` — optional starting base URI/path for resolving relative references when `:entry` is a document-local pointer
-  - `:loader` — optional loader for external resources. It may return `{:ok, schema}` or `{:ok, %{document: schema, base_uri: base_uri}}`; wrapper metadata uses atom keys only.
+  - `:loader` — Callback for external resources and custom meta-schemas, using the same loader contract as `compile/2`.
   - `:format_assertion` — Explicitly enable `format` validation (default: `false`); an active Draft 2020-12 format-assertion vocabulary also enables it.
   - `:content_assertion` — Enable strict content vocabulary validation (default: `false`)
   - `:draft` — `"draft7"` or `"draft2020_12"` (strings, not atoms). A recognized `$schema` at the containing document's root selects the draft and must agree with this option. Otherwise the option selects the draft; if neither selects a draft, Draft 2020-12 is the default.
