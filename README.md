@@ -189,12 +189,12 @@ error details, and guidance on avoiding excessive backtracking.
 | --- | --- |
 | `:draft` | `"draft7"` or `"draft2020_12"`; see [draft selection](#draft-selection). |
 | `:base_uri` | Starting URI or path for resolving relative IDs and references. |
-| `:loader` | Callback that loads decoded external resources; see the [loader guide](guide/loader.md). |
+| `:loader` | Callback for external `$ref` resources and custom `$schema` meta-schemas; see the [loader contract](guide/loader.md#loader-contract). |
 | `:format_assertion` | Explicitly enable `format` checks (default: `false`). An active format-assertion vocabulary also enables them. |
 | `:content_assertion` | Enable supported `content*` checks (default: `false`). |
 
 The canonical Draft 2020-12 dialect treats `format` as annotation-only by default.
-In Draft 2020-12, omitting `$schema` or using an unresolved custom meta-schema activates a fallback vocabulary set that includes format assertions, even with `format_assertion: false`. See the [content and format guide](guide/content_and_format.md)
+In Draft 2020-12, omitting `$schema` or declaring a custom meta-schema without a loader activates a fallback vocabulary set that includes format assertions, even with `format_assertion: false`. See the [content and format guide](guide/content_and_format.md)
 for assertion behavior and the [dialect guide](guide/dialect_and_vocabulary.md) for vocabulary selection.
 
 ## Fragments and reference resolution
@@ -216,7 +216,7 @@ document = %{
 - `:entry` accepts a JSON Pointer or URI reference, such as `"#/schema"` or `"/api/openapi.yaml#/schema"`.
 - Draft detection uses the containing document's root `$schema`; use `:draft` when it is absent or unrecognized.
 - Supply `:base_uri` for relative external references. If omitted, a URI/path in `:entry` supplies that base.
-- Loaders may return `{:ok, schema}` or `{:ok, %{document: schema, base_uri: base_uri}}`. Wrapper metadata uses atom keys only.
+- `:loader` follows the same [loader contract](guide/loader.md#loader-contract) as `JSONSchex.compile/2`. Wrapper keys are atoms, and `:base_uri` is optional.
 
 `JSONSchex.bundle_fragment/2` accepts the same entry options and returns `{:ok, raw_schema}` with reachable external resources mounted under `$defs`.
 Compile the complete returned schema with `JSONSchex.compile/2`. Generated `jsonschex_` definition keys are collision-safe internal storage names, not stable reference paths; resources retain their identity through `$id` and anchors.

@@ -30,7 +30,7 @@ For `compile_fragment/2`, draft detection uses the containing document's root `$
 
 1. The canonical meta-schema URI (`https://json-schema.org/draft/2020-12/schema`) is built in, so no loader is needed.
 2. The built-in dialect uses Draft 2020-12 active vocabulary defaults and honors an explicit root-level `$vocabulary` declaration.
-3. Other `$schema` URIs are loaded through `:loader` when one is supplied; a loaded meta-schema's `$vocabulary` selects the active vocabularies.
+3. For other `$schema` URIs, JSONSchex calls `:loader` when supplied. The `$vocabulary` declaration at the root of the returned meta-schema selects the active vocabularies, whether the loader returns the schema directly or in a `:document` wrapper. See the [loader contract](loader.md#loader-contract).
 4. Without a loader, JSONSchex falls back to its Draft 2020-12 capability set.
 
 The fallback capability set includes format-assertion; it differs from the canonical dialect's annotation-only format defaults. Declare the canonical `$schema` URI when those standard defaults are required.
@@ -156,9 +156,9 @@ restricted_meta = %{
   }
 }
 
-# Loader that provides our custom meta-schema
+# Returning {:ok, restricted_meta} enables the same vocabularies.
 loader = fn
-  "https://myapp.example.com/restricted-meta" -> {:ok, restricted_meta}
+  "https://myapp.example.com/restricted-meta" -> {:ok, %{document: restricted_meta}}
   _other_uri -> {:error, "Schema not found"}
 end
 
@@ -169,15 +169,14 @@ schema = %{
   "properties" => %{
     "name" => %{"type" => "string"}
   },
-  # This would be ignored because applicator vocabulary is not enabled
   "allOf" => [%{"minProperties" => 1}]
 }
 
 # Compile with the custom loader
 {:ok, compiled} = JSONSchex.compile(schema, loader: loader)
 
-# The schema compiles, but 'allOf' is ignored because the applicator
-# vocabulary is not in the restricted meta-schema's vocabulary list
+# Without the applicator vocabulary, allOf does not enforce minProperties.
+:ok = JSONSchex.validate(compiled, %{})
 ```
 
 ### Example 3: Format assertion through vocabulary

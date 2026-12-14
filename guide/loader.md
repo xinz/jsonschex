@@ -1,6 +1,6 @@
 # Loader and Remote $ref Guide
 
-This guide explains how JSONSchex resolves remote references and how to supply a loader when compiling schemas.
+JSONSchex uses the same loader for external `$ref` resources and custom meta-schemas identified by `$schema`.
 
 ## Overview
 
@@ -10,21 +10,22 @@ JSONSchex supports:
 - `$schema` resolution when a meta-schema needs to be fetched
 - `$id`-based base URI scoping for nested schemas
 
-Remote fetching is **opt-in** via the `loader` option passed to `JSONSchex.compile/2`.
+Remote fetching is **opt-in** via the `:loader` option passed to `JSONSchex.compile/2` or `JSONSchex.compile_fragment/2`.
 
 ## Loader contract
 
 Your loader is a function that receives a URI string and returns one of:
 
-- `{:ok, map}` or `{:ok, boolean}` — a decoded JSON Schema resource
-- `{:ok, %{document: map | boolean, base_uri: binary}}` — a decoded resource plus its canonical base URI/path
-- `{:error, term}` — any error reason you want to propagate
+- `{:ok, schema}` — a decoded schema (map or boolean)
+- `{:ok, %{document: schema}}` — the same schema in a wrapper
+- `{:ok, %{document: schema, base_uri: base_uri}}` — a wrapper with an explicit base URI or path (string)
+- `{:error, reason}` — a loading failure
 
-When returning a wrapper map, use the atom keys `:document` and `:base_uri`. JSONSchex does not treat string keys such as `"document"` or `"base_uri"` as loader metadata, because decoded JSON documents commonly use string keys for schema content.
+Only the atom keys `:document` and `:base_uri` denote wrapper metadata. String keys such as `"document"` and `"base_uri"` are ordinary JSON content.
 
-`:base_uri` is optional. If omitted, JSONSchex uses the URI passed to the loader as the loaded resource's base URI. If present, `:base_uri` is used as the loaded resource's base URI so nested relative `$ref` values resolve from that base.
+For an external resource, JSONSchex resolves nested relative `$ref` values against the wrapper's optional `:base_uri`. If omitted, the starting base is the URI passed to the loader.
 
-Any other return value is treated as invalid.
+For a custom Draft 2020-12 meta-schema, JSONSchex reads `$vocabulary` from the root of the decoded meta-schema, not from the wrapper. All three success forms enable the same vocabularies and reject the same unsupported required vocabularies. See the [custom meta-schema example](dialect_and_vocabulary.md#example-2-using-a-custom-meta-schema).
 
 ### Minimal example
 
@@ -194,14 +195,10 @@ If you rely on relative references, always set `:base_uri` at compile time. By d
 
 ## Error handling
 
-If the loader returns `{:error, reason}`:
+Return `{:error, reason}` to report a loading failure. The error can surface at different stages:
 
-- Validation fails with an error message that includes the URI and reason.
-- The error is returned as part of validation, not raised as an exception.
-
-If the loader returns an unexpected value:
-
-- JSONSchex treats it as an invalid loader response.
+- When compiling a schema with a custom `$schema` URI, `JSONSchex.compile/2` can return an error if the meta-schema cannot be loaded.
+- When resolving a remote `$ref` during validation, `JSONSchex.validate/2` returns a validation error with the URI and reason.
 
 ## Caching recommendations
 
