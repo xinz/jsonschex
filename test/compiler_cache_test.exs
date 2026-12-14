@@ -331,6 +331,123 @@ defmodule JSONSchex.Test.CompilerReuse do
     assert JSONSchex.valid?(compiled, 2)
   end
 
+  test "an entry's standard dialect does not disable format checks on a sibling pointer target" do
+    for ref <- ["#/target", @root <> "#/target"] do
+      document = %{
+        "entry" => %{"$schema" => "https://json-schema.org/draft/2020-12/schema", "$ref" => ref},
+        "target" => %{"format" => "email"}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", base_uri: @root)
+      assert Map.has_key?(compiled.local_refs, "#/target") == (ref == "#/target")
+      assert :ok = JSONSchex.validate(compiled, "user@example.com")
+      assert JSONSchex.valid?(compiled, "user@example.com")
+      assert {:error, [%{rule: :format}]} = JSONSchex.validate(compiled, "bad")
+      refute JSONSchex.valid?(compiled, "bad")
+    end
+  end
+
+  test "a core-only entry cannot supply cached rules for the document's own definition" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    defs = %{"Value" => %{"const" => 1}}
+    pointer = "#/$defs/Value"
+    opts = [entry: "#/entry", base_uri: @root, loader: loader]
+
+    for ref <- [pointer, @root <> pointer] do
+      entry = %{"$schema" => @custom, "$defs" => defs, "$ref" => ref}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(%{"entry" => entry, "$defs" => defs}, opts)
+      assert :ok = JSONSchex.validate(compiled, 1)
+      assert JSONSchex.valid?(compiled, 1)
+      assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, 2)
+      refute JSONSchex.valid?(compiled, 2)
+    end
+  end
+
+  test "fragment pointers through an undeclared embedded resource inherit the document dialect" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    pointer = "#/child/target"
+    opts = [entry: "#/entry", base_uri: @root, loader: loader]
+
+    for ref <- [pointer, @root <> pointer] do
+      document = %{
+        "$schema" => @custom,
+        "entry" => %{"$ref" => ref},
+        "child" => %{"$id" => "child.json", "target" => %{"const" => 1}}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, opts)
+      assert :ok = JSONSchex.validate(compiled, 2)
+      assert JSONSchex.valid?(compiled, 2)
+    end
+  end
+
+  test "fragment pointers equal to the selected entry still inherit enclosing dialects" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    opts = [entry: "#/entry", base_uri: @root, loader: loader]
+
+    cases = [
+      {"#/target", fn node -> %{"$schema" => @custom, "entry" => node, "target" => node} end},
+      {"#/entry", fn node -> %{"$schema" => @custom, "entry" => node} end},
+      {"#/child/target",
+       fn node ->
+         %{
+           "entry" => node,
+           "child" => %{"$id" => "child.json", "$schema" => @custom, "target" => node}
+         }
+       end}
+    ]
+
+    for {pointer, build_doc} <- cases, ref <- [pointer, @root <> pointer] do
+      node = %{"type" => "object", "properties" => %{"x" => %{"$ref" => ref}}}
+      document = build_doc.(node)
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, opts)
+      assert Map.has_key?(compiled.local_refs, pointer) == (ref == pointer)
+      assert :ok = JSONSchex.validate(compiled, %{"x" => 123})
+      assert JSONSchex.valid?(compiled, %{"x" => 123})
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, 123)
+      refute JSONSchex.valid?(compiled, 123)
+    end
+  end
+
+  test "pointers equal to the entry reuse its explicit dialect without reloading it" do
+    loader = fn @custom ->
+      send(self(), :loaded)
+      {:ok, %{}}
+    end
+
+    opts = [entry: "#/entry", base_uri: @root, loader: loader]
+    for pointer <- ["#/entry", "#/target", "#/child/target"] do
+      node = %{"$schema" => @custom, "type" => "object", "properties" => %{"x" => %{"$ref" => pointer}}}
+      document = %{
+        "entry" => node,
+        "target" => node,
+        "child" => %{"$id" => "child.json", "target" => node}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, opts)
+      assert_received :loaded
+      refute_received :loaded
+      assert Map.has_key?(compiled.local_refs, pointer)
+      assert :ok = JSONSchex.validate(compiled, %{"x" => %{}})
+      refute JSONSchex.valid?(compiled, %{"x" => 1})
+      refute_received :loaded
+    end
+  end
+
+  test "reusing an entry's explicit dialect does not bypass a pointer draft conflict" do
+    entry = %{
+      "$schema" => "http://json-schema.org/draft-07/schema#",
+      "properties" => %{"x" => %{"$ref" => "#/entry"}}
+    }
+
+    opts = [entry: "#/entry", draft: "draft2020_12"]
+    assert {:ok, compiled} = JSONSchex.compile_fragment(%{"entry" => entry}, opts)
+    refute Map.has_key?(compiled.local_refs, "#/entry")
+    assert {:error, [%{rule: :ref, context: %{error_detail: %{rule: :draft_conflict}}}]} =
+             JSONSchex.validate(compiled, %{"x" => %{}})
+  end
+
   test "a pointer target can declare its own dialect without an $id" do
     loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
     pointer = "#/$defs/Value"
@@ -340,6 +457,24 @@ defmodule JSONSchex.Test.CompilerReuse do
     assert Map.fetch!(compiled.local_refs, pointer).rules == []
     assert :ok == JSONSchex.validate(compiled, 2)
     assert JSONSchex.valid?(compiled, 2)
+  end
+
+  test "a pointer target with an unloaded $schema does not inherit the root dialect fallback" do
+    for ref <- ["#/target", @root <> "#/target"] do
+      raw = %{
+        "$id" => @root,
+        "$schema" => "https://json-schema.org/draft/2020-12/schema",
+        "target" => %{"$schema" => "https://example.test/unloaded", "format" => "email"},
+        "$ref" => ref
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile(raw)
+      assert Map.has_key?(compiled.local_refs, "#/target") == (ref == "#/target")
+      assert :ok = JSONSchex.validate(compiled, "user@example.com")
+      assert JSONSchex.valid?(compiled, "user@example.com")
+      assert {:error, [%{rule: :format}]} = JSONSchex.validate(compiled, "bad")
+      refute JSONSchex.valid?(compiled, "bad")
+    end
   end
 
   test "invalid pointer dialects fall back to JIT, not structural $defs rules" do

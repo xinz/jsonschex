@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix Draft 2020-12 eager JSON Pointer compilation in `JSONSchex.compile_fragment/2` inheriting the selected entry's dialect instead of the target's, enclosing resource's, or containing document's dialect. Targets without an applicable `$schema` now use the default vocabularies, avoid reusing incompatible entry `$defs` caches, and align with JIT resolution. ([#45](https://github.com/xinz/jsonschex/pull/45))
+
 Fix OpenAPI fragment resolution when a response component is named `items` or another JSON Schema keyword. Both drafts now discover anchors under `components.responses.default`, and Draft 2020-12 bundling correctly rewrites redirected `$ref` values there. ([#44](https://github.com/xinz/jsonschex/pull/44))
 
 Fix `JSONSchex.compile_fragment/2` skipping anchors and resources when `:entry` selects a schema inside `default`, `const`, `enum`, or `examples`. Draft 7 and Draft 2020-12 now follow the selected path without scanning unrelated instance data. ([#43](https://github.com/xinz/jsonschex/pull/43))

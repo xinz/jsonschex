@@ -431,7 +431,7 @@ defmodule JSONSchex.Compiler do
   end
 
   # For compile_fragment/2 the compiled root and the pointer document can differ.
-  defp resolve_refs(document, refs, {root, vocabs}, ctx, base_uri, local_defs) do
+  defp resolve_refs(document, refs, {_root, vocabs} = compiled_root, ctx, base_uri, local_defs) do
     ExJSONPointer.batch_resolve_reduce(document, refs, %{}, fn pointer, result, acc ->
       case result do
         {:ok, fragment} when is_map(fragment) or is_boolean(fragment) ->
@@ -441,7 +441,7 @@ defmodule JSONSchex.Compiler do
               :error -> {base_uri, fragment}
             end
 
-          with {:ok, target_vocabs} <- resolve_pointer_dialect(fragment, resource, root, vocabs, ctx),
+          with {:ok, target_vocabs} <- resolve_pointer_dialect(fragment, resource, document, compiled_root, ctx),
                candidates = if(target_vocabs === vocabs, do: local_defs, else: %{}),
                {:ok, compiled_sub} <- compile_ref_target(fragment, pointer, parent_base, target_vocabs, ctx, candidates) do
             # Eager targets need the same URI/raw-root pairing as JIT targets;
@@ -460,27 +460,53 @@ defmodule JSONSchex.Compiler do
     end)
   end
 
-  # Mirror JIT inheritance without reloading the already resolved root dialect.
-  # Only the dialect URI is inherited; inline vocabulary declarations belong to the target.
-  defp resolve_pointer_dialect(fragment, resource, root, vocabs, %{draft: "draft2020_12"} = ctx)
-       when is_map(fragment) and fragment !== root do
-    target =
+  # An embedded resource without a dialect inherits from the pointer document,
+  # not from the entry selected by compile_fragment/2.
+  defp resolve_pointer_dialect(fragment, resource, document, {root, vocabs}, %{draft: "draft2020_12"} = ctx)
+       when is_map(fragment) do
+    source =
       case resource do
-        %{"$schema" => uri} when is_binary(uri) and resource !== root -> Map.put_new(fragment, "$schema", uri)
-        _ -> fragment
+        %{"$schema" => uri} when is_binary(uri) -> resource
+        _ -> document
       end
 
-    if needs_pointer_dialect_check?(target) do
-      with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
-           :ok <- validate_required_vocabularies(target, ctx.draft) do
-        resolve_dialect(target, ctx.loader, vocabs, ctx.draft)
-      end
-    else
+    if fragment === root and source === root do
       {:ok, vocabs}
+    else
+      # Reuse the resolved root dialect only when it supplies the inherited dialect.
+      # Targets with their own $schema fall back to @default_vocabs_list like JIT.
+      {target, fallback} =
+        case {fragment, source} do
+          {%{"$schema" => _}, _} ->
+            {fragment, @default_vocabs_list}
+
+          {_, ^root} ->
+            {fragment, vocabs}
+
+          {_, %{"$schema" => uri}} when is_binary(uri) ->
+            {Map.put(fragment, "$schema", uri), @default_vocabs_list}
+
+          _ ->
+            {fragment, @default_vocabs_list}
+        end
+
+      if needs_pointer_dialect_check?(target) do
+        with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
+             :ok <- validate_required_vocabularies(target, ctx.draft) do
+          # Only an explicit dialect on the original fragment is independent of its location.
+          if is_binary(Map.get(fragment, "$schema")) and fragment === root do
+            {:ok, vocabs}
+          else
+            resolve_dialect(target, ctx.loader, fallback, ctx.draft)
+          end
+        end
+      else
+        {:ok, fallback}
+      end
     end
   end
 
-  defp resolve_pointer_dialect(_fragment, _resource, _root, vocabs, _ctx), do: {:ok, vocabs}
+  defp resolve_pointer_dialect(_fragment, _resource, _document, {_root, vocabs}, _ctx), do: {:ok, vocabs}
 
   # JIT checks required vocabularies even when the target inherits its dialect.
   defp needs_pointer_dialect_check?(%{"$schema" => _}), do: true
