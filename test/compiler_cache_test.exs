@@ -331,6 +331,56 @@ defmodule JSONSchex.Test.CompilerReuse do
     assert JSONSchex.valid?(compiled, 2)
   end
 
+  test "an entry's standard dialect does not disable format checks on a sibling pointer target" do
+    for ref <- ["#/target", @root <> "#/target"] do
+      document = %{
+        "entry" => %{"$schema" => "https://json-schema.org/draft/2020-12/schema", "$ref" => ref},
+        "target" => %{"format" => "email"}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", base_uri: @root)
+      assert Map.has_key?(compiled.local_refs, "#/target") == (ref == "#/target")
+      assert :ok = JSONSchex.validate(compiled, "user@example.com")
+      assert JSONSchex.valid?(compiled, "user@example.com")
+      assert {:error, [%{rule: :format}]} = JSONSchex.validate(compiled, "bad")
+      refute JSONSchex.valid?(compiled, "bad")
+    end
+  end
+
+  test "a core-only entry cannot supply cached rules for the document's own definition" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    defs = %{"Value" => %{"const" => 1}}
+    pointer = "#/$defs/Value"
+    opts = [entry: "#/entry", base_uri: @root, loader: loader]
+
+    for ref <- [pointer, @root <> pointer] do
+      entry = %{"$schema" => @custom, "$defs" => defs, "$ref" => ref}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(%{"entry" => entry, "$defs" => defs}, opts)
+      assert :ok = JSONSchex.validate(compiled, 1)
+      assert JSONSchex.valid?(compiled, 1)
+      assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, 2)
+      refute JSONSchex.valid?(compiled, 2)
+    end
+  end
+
+  test "fragment pointers through an undeclared embedded resource inherit the document dialect" do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    pointer = "#/child/target"
+    opts = [entry: "#/entry", base_uri: @root, loader: loader]
+
+    for ref <- [pointer, @root <> pointer] do
+      document = %{
+        "$schema" => @custom,
+        "entry" => %{"$ref" => ref},
+        "child" => %{"$id" => "child.json", "target" => %{"const" => 1}}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, opts)
+      assert :ok = JSONSchex.validate(compiled, 2)
+      assert JSONSchex.valid?(compiled, 2)
+    end
+  end
+
   test "a pointer target can declare its own dialect without an $id" do
     loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
     pointer = "#/$defs/Value"
