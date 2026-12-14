@@ -463,29 +463,46 @@ defmodule JSONSchex.Compiler do
   # An embedded resource without a dialect inherits from the pointer document,
   # not from the entry selected by compile_fragment/2.
   defp resolve_pointer_dialect(fragment, resource, document, {root, vocabs}, %{draft: "draft2020_12"} = ctx)
-       when is_map(fragment) and fragment !== root do
+       when is_map(fragment) do
     source =
       case resource do
         %{"$schema" => uri} when is_binary(uri) -> resource
         _ -> document
       end
 
-    # Reuse the resolved root dialect only when it supplies the inherited dialect.
-    # Otherwise inherit just the URI, leaving any inline vocabulary on the target.
-    {target, fallback} =
-      case source do
-        ^root -> {fragment, vocabs}
-        %{"$schema" => uri} when is_binary(uri) -> {Map.put_new(fragment, "$schema", uri), @default_vocabs_list}
-        _ -> {fragment, @default_vocabs_list}
-      end
-
-    if needs_pointer_dialect_check?(target) do
-      with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
-           :ok <- validate_required_vocabularies(target, ctx.draft) do
-        resolve_dialect(target, ctx.loader, fallback, ctx.draft)
-      end
+    if fragment === root and source === root do
+      {:ok, vocabs}
     else
-      {:ok, fallback}
+      # Reuse the resolved root dialect only when it supplies the inherited dialect.
+      # Targets with their own $schema fall back to @default_vocabs_list like JIT.
+      {target, fallback} =
+        case {fragment, source} do
+          {%{"$schema" => _}, _} ->
+            {fragment, @default_vocabs_list}
+
+          {_, ^root} ->
+            {fragment, vocabs}
+
+          {_, %{"$schema" => uri}} when is_binary(uri) ->
+            {Map.put(fragment, "$schema", uri), @default_vocabs_list}
+
+          _ ->
+            {fragment, @default_vocabs_list}
+        end
+
+      if needs_pointer_dialect_check?(target) do
+        with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
+             :ok <- validate_required_vocabularies(target, ctx.draft) do
+          # Only an explicit dialect on the original fragment is independent of its location.
+          if is_binary(Map.get(fragment, "$schema")) and fragment === root do
+            {:ok, vocabs}
+          else
+            resolve_dialect(target, ctx.loader, fallback, ctx.draft)
+          end
+        end
+      else
+        {:ok, fallback}
+      end
     end
   end
 
