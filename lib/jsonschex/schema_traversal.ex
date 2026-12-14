@@ -44,6 +44,7 @@ defmodule JSONSchex.SchemaTraversal do
   def document_child_role(role, schema_context?, key, value \\ nil)
   def document_child_role(:document, _, "components", _), do: :components
   def document_child_role(:components, _, "schemas", _), do: :schema_map
+  def document_child_role(:components, _, "responses", value) when is_map(value), do: :named_responses
 
   # Lists propagate their role to each element. Named collections instead have
   # an extra level whose keys are arbitrary parameter or header names.
@@ -68,7 +69,7 @@ defmodule JSONSchex.SchemaTraversal do
   # Explicit entry selection takes precedence over the enclosing collection.
   @doc false
   defguard is_named_map(role, entries, path)
-           when role in [:schema_map, :dependencies_map, :named_parameters_or_headers] and
+           when role in [:schema_map, :dependencies_map, :named_parameters_or_headers, :named_responses] and
                   is_map(entries) and path != []
 
   # Property dependencies are lists of names, not schemas.
@@ -76,6 +77,7 @@ defmodule JSONSchex.SchemaTraversal do
   defguard is_traversable_entry(role, child) when role != :dependencies_map or is_map(child)
 
   @doc false
+  def named_child_role(:named_responses), do: :document
   def named_child_role(:named_parameters_or_headers), do: :parameter_or_header
   def named_child_role(role) when role in [:schema_map, :dependencies_map], do: :schema
 

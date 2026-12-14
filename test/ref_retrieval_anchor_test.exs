@@ -711,6 +711,37 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
       end
     end
 
+    for {draft, keyword, anchor} <- [{"draft7", "$id", "#hit"}, {"draft2020_12", "$anchor", "hit"}] do
+      test "response component names do not affect anchor discovery (#{draft})" do
+        target = %{unquote(keyword) => unquote(anchor), "const" => 1}
+
+        for name <- ["Other", "items"] do
+          doc = response_component_document(name, target)
+          assert {:ok, compiled} = JSONSchex.compile_fragment(doc, entry: @entry, draft: unquote(draft))
+          assert :ok = validate_local(compiled, 1)
+          assert {:error, [%{rule: :const}]} = validate_local(compiled, 2)
+        end
+      end
+    end
+
+    test "bundle_fragment resolves and rewrites response components regardless of sibling names" do
+      ref = %{"$ref" => "error.json"}
+      target = %{"$anchor" => "hit", "$ref" => "error.json", "default" => ref}
+      loader = fn "/api/error.json" -> {:ok, %{document: %{"const" => 1}, base_uri: "/mirror/error.json"}} end
+      opts = [entry: @entry, base_uri: "/api/openapi.json", loader: loader]
+
+      for name <- ["Other", "items"] do
+        doc = response_component_document(name, target)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        schema = get_in(bundle, ~w(components responses default content application/json schema))
+        assert schema["$ref"] == "/mirror/error.json"
+        assert schema["default"] == ref
+        assert {:ok, compiled} = JSONSchex.compile(bundle)
+        assert :ok = validate_local(compiled, 1)
+        assert {:error, [%{rule: :const}]} = validate_local(compiled, 2)
+      end
+    end
+
     test "compile_fragment does not let an instance anchor override a component anchor" do
       schemas = %{
         "Entry" => %{"$ref" => "#real"},
@@ -881,6 +912,16 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         assert {:error, [%{rule: :type}]} = validate_local(compiled, "1")
       end
     end
+  end
+
+  defp response_component_document(name, target) do
+    response = %{"description" => "err", "content" => %{"application/json" => %{"schema" => target}}}
+    %{
+      "components" => %{
+        "schemas" => %{"Entry" => %{"$ref" => "#hit"}},
+        "responses" => %{"default" => response, name => %{"description" => "other"}}
+      }
+    }
   end
 
   defp response_document(response_schema, schemas) do

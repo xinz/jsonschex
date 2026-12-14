@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix OpenAPI fragment resolution when a response component is named `items` or another JSON Schema keyword. Both drafts now discover anchors under `components.responses.default`, and Draft 2020-12 bundling correctly rewrites redirected `$ref` values there. ([#44](https://github.com/xinz/jsonschex/pull/44))
+
 Fix `JSONSchex.compile_fragment/2` skipping anchors and resources when `:entry` selects a schema inside `default`, `const`, `enum`, or `examples`. Draft 7 and Draft 2020-12 now follow the selected path without scanning unrelated instance data. ([#43](https://github.com/xinz/jsonschex/pull/43))
 
 Fix Draft 7 anchor resolution in remote documents loaded with `base_uri: ""`. When a `$ref` selects a subresource by its relative `$id`, fragment references such as `#n` now resolve against the remote document's anchors instead of the caller's. ([#42](https://github.com/xinz/jsonschex/pull/42))
