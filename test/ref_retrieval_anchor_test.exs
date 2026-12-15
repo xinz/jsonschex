@@ -714,14 +714,102 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
     for {draft, keyword, anchor} <- [{"draft7", "$id", "#hit"}, {"draft2020_12", "$anchor", "hit"}] do
       test "response component names do not affect anchor discovery (#{draft})" do
         target = %{unquote(keyword) => unquote(anchor), "const" => 1}
+        opts = [entry: @entry, draft: unquote(draft)]
 
         for name <- ["Other", "items"] do
           doc = response_component_document(name, target)
-          assert {:ok, compiled} = JSONSchex.compile_fragment(doc, entry: @entry, draft: unquote(draft))
-          assert :ok = validate_local(compiled, 1)
-          assert {:error, [%{rule: :const}]} = validate_local(compiled, 2)
+          assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+          assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+          assert {:ok, bundled} = JSONSchex.compile(bundle, draft: unquote(draft))
+
+          for compiled <- [direct, bundled] do
+            assert :ok = validate_local(compiled, 1)
+            assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_local(compiled, 2)
+          end
         end
       end
+    end
+
+    test "bundle_fragment ignores Draft 7 instance data and $ref siblings with matching fragment $id" do
+      fake = %{"$id" => "#hit", "const" => 2}
+      target = %{"$id" => "#hit", "const" => 1}
+
+      for name <- ["Other", "items"] do
+        doc =
+          response_component_document(name, target)
+          |> put_in(~w(components schemas Entry type), "string")
+          |> put_in(~w(components schemas Data), %{
+            "default" => fake,
+            "const" => fake,
+            "examples" => [fake],
+            "enum" => [fake]
+          })
+          |> put_in(~w(components schemas IgnoredSibling), %{
+            "$ref" => "#/components/schemas/Data",
+            "$id" => "#hit",
+            "definitions" => %{"Nested" => fake}
+          })
+
+        opts = [entry: @entry, draft: "draft7"]
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, bundled} = JSONSchex.compile(bundle, draft: "draft7")
+
+        for compiled <- [direct, bundled] do
+          assert :ok = validate_local(compiled, 1)
+          assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_local(compiled, 2)
+        end
+      end
+
+      # Instance-only fragment $id must not resolve in either direct or bundled compilation.
+      instance_only =
+        response_component_document("Other", %{"default" => fake})
+        |> Map.put("$schema", "http://json-schema.org/draft-07/schema#")
+
+      assert {:ok, direct} = JSONSchex.compile_fragment(instance_only, entry: @entry)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(instance_only, entry: @entry)
+      assert {:ok, bundled} = JSONSchex.compile(bundle)
+
+      for compiled <- [direct, bundled] do
+        assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found"}}]} =
+                 validate_local(compiled, 2)
+      end
+    end
+
+    test "bundle_fragment preserves Draft 7 response fragment $id with base_uri and redirected external refs" do
+      ref = %{"$ref" => "error.json"}
+      target = %{"$id" => "#hit", "allOf" => [ref], "default" => ref}
+      loader = fn "/api/error.json" -> {:ok, %{document: %{"const" => 1}, base_uri: "/mirror/error.json"}} end
+      opts = [entry: @entry, base_uri: "/api/openapi.json", loader: loader, draft: "draft7"]
+
+      for name <- ["Other", "items"] do
+        doc = response_component_document(name, target)
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        schema = get_in(bundle, ~w(components responses default content application/json schema))
+        assert schema["allOf"] == [%{"$ref" => "/mirror/error.json"}]
+        assert schema["default"] == ref
+        assert {:ok, bundled} = JSONSchex.compile(bundle, draft: "draft7")
+
+        for compiled <- [direct, bundled] do
+          assert :ok = validate_local(compiled, 1)
+          assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_local(compiled, 2)
+        end
+      end
+    end
+
+    test "bundle_fragment keeps Draft 2020-12 anchor bundling under $defs without indexing fragment $id" do
+      anchor_doc = response_component_document("items", %{"$anchor" => "hit", "const" => 1})
+      assert {:ok, anchor_bundle} = JSONSchex.bundle_fragment(anchor_doc, entry: @entry, draft: "draft2020_12")
+      assert anchor_bundle["$ref"] == "#hit"
+      assert Map.has_key?(anchor_bundle, "$defs")
+      refute Map.has_key?(anchor_bundle, "definitions")
+
+      id_doc = response_component_document("Other", %{"$id" => "#hit", "const" => 1})
+      assert {:ok, id_bundle} = JSONSchex.bundle_fragment(id_doc, entry: @entry, draft: "draft2020_12")
+      refute Map.has_key?(id_bundle, "$defs")
+      assert {:ok, bundled} = JSONSchex.compile(id_bundle, draft: "draft2020_12")
+      assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found"}}]} = validate_local(bundled, 1)
     end
 
     test "bundle_fragment resolves and rewrites response components regardless of sibling names" do

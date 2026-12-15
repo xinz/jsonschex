@@ -3,7 +3,31 @@ defmodule JSONSchex.Test.SchemaTraversal do
 
   doctest JSONSchex.ScopeScanner
 
+  alias JSONSchex.Draft7.ScopeRules
   alias JSONSchex.{SchemaTraversal, ScopeScanner}
+
+  test "known schema positions take precedence over draft-specific shape inference" do
+    value = %{"$defs" => %{"child" => true}}
+
+    refute ScopeRules.schema_candidate?(value)
+    refute SchemaTraversal.schema_context?(value, :document, "draft7")
+    assert SchemaTraversal.schema_context?(value, :schema, "draft7")
+    assert SchemaTraversal.schema_context?(value, :document)
+    assert SchemaTraversal.schema_context?(value, :document, "draft2020_12")
+
+    refute ScopeRules.schema_candidate?(false)
+    assert SchemaTraversal.schema_context?(false, :schema, "draft7")
+    assert ScopeRules.schema_candidate?(%{"dependencies" => %{"a" => ["b"]}})
+  end
+
+  test "Draft 7 scope filtering keeps extensions and only active additionalItems" do
+    schema = %{"$defs" => %{}, "additionalItems" => false, "extension" => 1}
+    tuple = Map.put(schema, "items", [true])
+
+    assert ScopeRules.schema_for_scope(schema) == %{"extension" => 1}
+    assert ScopeRules.schema_for_scope(tuple) == Map.delete(tuple, "$defs")
+    assert ScopeRules.schema_for_scope(Map.put(tuple, "$ref", "#target")) == %{"$ref" => "#target"}
+  end
 
   test "scanner dispatch defaults to Draft 2020-12 and preserves draft-specific ref semantics" do
     uri = "https://example.test/root"
@@ -32,6 +56,28 @@ defmodule JSONSchex.Test.SchemaTraversal do
     # The pointer belongs to the containing document, which has no root definitions.
     assert ScopeScanner.scan_document(document, nil, draft: "draft7", schema_path: ["entry"]) ==
              {%{}, MapSet.new(["#/definitions/child"])}
+  end
+
+  test "path-aware scope traversal visits the same children at their actual list and map locations" do
+    schema = %{
+      "allOf" => [false, %{"const" => 1}],
+      "items" => [true, false],
+      "additionalItems" => %{},
+      "not" => false,
+      "dependencies" => %{"property" => ["other"], "schema" => true},
+      "definitions" => %{"a/b" => %{"type" => "integer"}}
+    }
+
+    for draft <- ["draft7", "draft2020_12"] do
+      children = SchemaTraversal.reduce_scope_subschemas(schema, [], &[&1 | &2], draft)
+      located = SchemaTraversal.reduce_scope_subschemas(schema, [], fn child, path, acc ->
+        route = Enum.map(path, fn key -> if is_integer(key), do: Access.at(key), else: key end)
+        assert get_in(schema, route) == child
+        [child | acc]
+      end, draft)
+
+      assert located == children
+    end
   end
 
   test "both draft scanners retain duplicate-identity precedence and raw registry entries" do

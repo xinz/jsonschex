@@ -218,8 +218,8 @@ document = %{
 - Supply `:base_uri` for relative external references. If omitted, a URI/path in `:entry` supplies that base.
 - `:loader` follows the same [loader contract](guide/loader.md#loader-contract) as `JSONSchex.compile/2`. Wrapper keys are atoms, and `:base_uri` is optional.
 
-`JSONSchex.bundle_fragment/2` accepts the same entry options and returns `{:ok, raw_schema}` with reachable external resources mounted under `$defs`.
-Compile the complete returned schema with `JSONSchex.compile/2`. Generated `jsonschex_` definition keys are collision-safe internal storage names, not stable reference paths; resources retain their identity through `$id` and anchors.
+`JSONSchex.bundle_fragment/2` accepts the same entry options and returns `{:ok, raw_schema}` with reachable external resources mounted under `definitions` (Draft 7) or `$defs` (Draft 2020-12).
+Compile the complete returned schema with `JSONSchex.compile/2` using the same draft. Generated `jsonschex_` definition keys are collision-safe internal storage names, not stable reference paths; resources retain their identity through `$id` and anchors.
 
 ### Resolve selected references
 
