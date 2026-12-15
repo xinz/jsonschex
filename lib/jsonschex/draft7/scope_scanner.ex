@@ -1,34 +1,9 @@
 defmodule JSONSchex.Draft7.ScopeScanner do
   @moduledoc false
 
+  alias JSONSchex.Draft7.ScopeRules
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
-
-  @schema_map_keywords ~w(properties patternProperties definitions dependencies)
-  @schema_list_keywords ~w(allOf anyOf oneOf)
-  @single_schema_keywords ~w(additionalProperties contains items not propertyNames if then else)
-
-  @string_value_keywords ~w(
-    $id $schema $ref $comment type title description format pattern contentEncoding contentMediaType
-  )
-
-  @numeric_value_keywords ~w(
-    minimum maximum exclusiveMinimum exclusiveMaximum multipleOf
-    minLength maxLength minItems maxItems minProperties maxProperties
-  )
-
-  @list_value_keywords ~w(required enum examples)
-  @boolean_value_keywords ~w(uniqueItems readOnly writeOnly)
-
-
-  # These newer-draft names are only used to prune ignored schema annotations,
-  # not to register anchors or execute their reference semantics.
-  @ignored_scope_keywords ~w(
-    $defs $anchor $dynamicAnchor $dynamicRef $vocabulary
-    prefixItems dependentSchemas dependentRequired
-    contentSchema unevaluatedItems unevaluatedProperties minContains maxContains deprecated
-  )
-
 
   def scan_schema(schema, opts \\ []) do
     base_uri = Keyword.get(opts, :base_uri)
@@ -42,11 +17,9 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     document |> do_scan_document(base_uri, new_state(), :document, path, owner) |> finish(opts)
   end
 
-
   defp new_state(fallback_resources \\ %{}) do
     %{resources: %{}, fallback_resources: fallback_resources, refs: MapSet.new(), pending: []}
   end
-
 
   defp document_owner(document, base_uri) do
     %{key: :document, raw: document, base_uri: base_uri, priority: :ordinary,
@@ -54,7 +27,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
   end
 
   defp do_scan_schema(raw_schema, base_uri, state, owner) when is_map(raw_schema) do
-    schema = scope_schema(raw_schema)
+    schema = ScopeRules.schema_for_scope(raw_schema)
     {new_base_uri, owner, state} = enter_scope(schema, raw_schema, base_uri, state, owner)
 
     SchemaTraversal.reduce_scope_subschemas(schema, state, fn subschema, acc ->
@@ -79,8 +52,8 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   defp do_scan_document(raw_schema, base_uri, state, role, path, owner) when is_map(raw_schema) do
     role = if path == [], do: :schema, else: role
-    schema_context? = role == :schema or schema_candidate?(raw_schema)
-    schema = if schema_context?, do: scope_schema(raw_schema), else: raw_schema
+    schema_context? = SchemaTraversal.schema_context?(raw_schema, role, "draft7")
+    schema = if schema_context?, do: ScopeRules.schema_for_scope(raw_schema), else: raw_schema
     {new_base_uri, owner, state} = enter_scope(schema, raw_schema, base_uri, state, owner)
 
     state = Enum.reduce(schema, state, fn {key, value}, acc ->
@@ -208,7 +181,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     follow_refs(more ++ pending, [item | replay_candidates], seen, state, grew? or changed?)
   end
 
-
   defp discover_reference(owner, ref, state, seen) do
     with {:ok, target_owner, pointer} <- pointer_owner(ref, owner, state),
          {:unseen, seen} <- visit_owner(target_owner, pointer, seen) do
@@ -217,7 +189,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
       _ -> {[], state, seen, false}
     end
   end
-
 
   defp visit_owner(owner, pointer, seen) do
     # Hash only stable identity/priority fields. Strict owner comparison handles
@@ -230,7 +201,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
       else: {:unseen, Map.put(seen, key, [owner | owners])}
   end
 
-
   defp discover_target(owner, pointer, state, seen) do
     case ResourceContext.resolve(owner.raw, owner.base_uri, pointer, draft: "draft7") do
       {:ok, context} ->
@@ -242,7 +212,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     end
   end
 
-
   defp scan_reached_target(context, owner, fallbacks) do
     owner = Enum.reduce(context.resources, owner, fn {raw, parent_base}, acc ->
       resource_owner(raw, parent_base, acc)
@@ -250,7 +219,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
     do_scan_schema(context.target, context.inherited_base, new_state(fallbacks), owner)
   end
-
 
   defp merge_discovery(state, discovered, owner, ancestors) do
     # Weak paths stay weak through new IDs and references to ordinary resources.
@@ -269,12 +237,10 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     %{state | resources: resources, fallback_resources: fallbacks}
   end
 
-
   defp resources_grew?(before, updated) do
     map_size(updated.resources) > map_size(before.resources) or
       map_size(updated.fallback_resources) > map_size(before.fallback_resources)
   end
-
 
   defp pointer_owner(ref, owner, state) do
     case URIUtil.split_fragment(ref) do
@@ -291,7 +257,6 @@ defmodule JSONSchex.Draft7.ScopeScanner do
           else: lookup_pointer_owner(ref_base, pointer, owner.priority, state)
     end
   end
-
 
   defp lookup_pointer_owner(base_uri, pointer, priority, state) do
     # Entering an ordinary resource cannot promote a fallback-derived reference.
@@ -312,56 +277,10 @@ defmodule JSONSchex.Draft7.ScopeScanner do
     end
   end
 
-
-  # Infer schema context only when no schema slot or selected-entry boundary applies.
-  # This is a best-effort shape heuristic, not schema validation: ordinary document
-  # maps can share these shapes, such as a string-valued "title". Conversely, a
-  # map-valued "$ref" or "prefixItems" may just be a document name.
-  defp schema_candidate?(map) do
-    Enum.any?(map, fn
-      {key, value} when key in @string_value_keywords ->
-        is_binary(value) or (key == "type" and is_list(value))
-      {key, value} when key in @schema_map_keywords ->
-        schema_map_candidate?(key, value)
-      {key, value} when key in @schema_list_keywords or key in @list_value_keywords ->
-        is_list(value)
-      {key, value} when key in @single_schema_keywords ->
-        is_map(value) or is_boolean(value) or (key == "items" and is_list(value))
-      {key, value} when key in @numeric_value_keywords ->
-        is_number(value)
-      {key, value} when key in @boolean_value_keywords ->
-        is_boolean(value)
-      {"const", _value} ->
-        true
-
-      _ ->
-        false
-    end)
-  end
-
-  # A schema-map candidate contains named schemas, not keyword values; dependencies
-  # also permits property-name arrays. This shape is evidence, not a certain boundary.
-  defp schema_map_candidate?(keyword, value) when is_map(value) do
-    Enum.all?(value, fn {_name, child} ->
-      is_map(child) or is_boolean(child) or (keyword == "dependencies" and is_list(child))
-    end)
-  end
-  defp schema_map_candidate?(_keyword, _value), do: false
-
-  # Selected routes need only the $ref sibling rule, not full schema filtering.
-  # Keep the raw ID value so the caller's binary guard remains authoritative.
-
+  # Along a selected path, only the $ref sibling rule affects $id resolution.
+  # Draft 7 ignores $id alongside $ref.
   defp scope_id(%{"$ref" => _}), do: nil
   defp scope_id(schema), do: Map.get(schema, "$id")
-
-  # Filter discovery only; registry entries retain raw content for explicit pointers.
-  defp scope_schema(%{"$ref" => _} = schema), do: Map.take(schema, ["$ref"])
-
-  defp scope_schema(schema) do
-    schema = Map.drop(schema, @ignored_scope_keywords)
-
-    if is_list(Map.get(schema, "items")), do: schema, else: Map.delete(schema, "additionalItems")
-  end
 
   defp collect_refs(schema, state, owner) do
     case Map.get(schema, "$ref") do

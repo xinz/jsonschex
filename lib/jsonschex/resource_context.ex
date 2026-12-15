@@ -94,6 +94,17 @@ defmodule JSONSchex.ResourceContext do
     end
   end
 
+  # Discovery and rewriting must agree on which IDs can establish a base.
+  @doc false
+  def effective_base(schema, parent, draft) do
+    case resource_id(schema, draft) do
+      id when is_binary(id) ->
+        parent |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
+      _ ->
+        URIUtil.strip_empty_fragment(parent)
+    end
+  end
+
   defp resource_id(%{"$ref" => _}, "draft7"), do: nil
   defp resource_id(map, _draft) when is_map(map), do: Map.get(map, "$id")
   defp resource_id(_value, _draft), do: nil

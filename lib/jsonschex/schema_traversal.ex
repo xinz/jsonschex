@@ -114,6 +114,14 @@ defmodule JSONSchex.SchemaTraversal do
     end
   end
 
+  # Known schema slots and explicit entries take precedence over shape inference.
+  @doc false
+  @spec schema_context?(term(), atom(), String.t()) :: boolean()
+  def schema_context?(value, role, draft \\ "draft2020_12")
+  def schema_context?(_value, :schema, _draft), do: true
+  def schema_context?(value, _role, "draft7"), do: JSONSchex.Draft7.ScopeRules.schema_candidate?(value)
+  def schema_context?(value, _role, _draft), do: schema_candidate?(value)
+
   @doc false
   def schema_candidate?(map) when is_map(map) do
     Enum.any?(map, fn
@@ -197,20 +205,22 @@ defmodule JSONSchex.SchemaTraversal do
   end
 
   @doc false
+  # A three-argument reducer receives (child, relative_path, acc). Keep the
+  # ordinary two-argument traversal free of path and array-index allocation.
   def reduce_scope_subschemas(schema, acc, reducer, draft \\ "draft2020_12")
 
   def reduce_scope_subschemas(schema, acc, reducer, draft) when is_map(schema) do
     acc = reduce_schema_lists(schema, @schema_list_keywords, acc, reducer)
     acc = reduce_schema_maps(schema, @schema_map_keywords ++ @definition_keywords, acc, reducer)
     acc = reduce_schemas_at_keys(schema, @single_schema_keywords ++ @conditional_keywords, acc, reducer)
-    acc = reduce_schema_map(Map.get(schema, "dependencies"), acc, reducer)
+    acc = reduce_schema_map(Map.get(schema, "dependencies"), "dependencies", acc, reducer)
 
     case Map.get(schema, "items") do
       items when is_list(items) ->
-        acc = reduce_schema_list(items, acc, reducer)
+        acc = reduce_schema_list(items, "items", acc, reducer)
 
         if draft == "draft7" do
-          reduce_schema(Map.get(schema, "additionalItems"), acc, reducer)
+          reduce_schema(Map.get(schema, "additionalItems"), "additionalItems", acc, reducer)
         else
           acc
         end
@@ -246,23 +256,29 @@ defmodule JSONSchex.SchemaTraversal do
 
   defp reduce_schema_lists(schema, keywords, acc, reducer) do
     Enum.reduce(keywords, acc, fn keyword, inner_acc ->
-      reduce_schema_list(Map.get(schema, keyword), inner_acc, reducer)
+      reduce_schema_list(Map.get(schema, keyword), keyword, inner_acc, reducer)
     end)
   end
 
   defp reduce_schema_maps(schema, keywords, acc, reducer) do
     Enum.reduce(keywords, acc, fn keyword, inner_acc ->
-      reduce_schema_map(Map.get(schema, keyword), inner_acc, reducer)
+      reduce_schema_map(Map.get(schema, keyword), keyword, inner_acc, reducer)
     end)
   end
 
   defp reduce_schemas_at_keys(schema, keywords, acc, reducer) do
     Enum.reduce(keywords, acc, fn keyword, inner_acc ->
-      reduce_schema(Map.get(schema, keyword), inner_acc, reducer)
+      reduce_schema(Map.get(schema, keyword), keyword, inner_acc, reducer)
     end)
   end
 
-  defp reduce_schema_map(value, acc, reducer) when is_map(value) do
+  defp reduce_schema_map(value, keyword, acc, reducer) when is_map(value) and is_function(reducer, 3) do
+    Enum.reduce(value, acc, fn {key, child}, inner ->
+      if schema?(child), do: reducer.(child, [keyword, key], inner), else: inner
+    end)
+  end
+
+  defp reduce_schema_map(value, _keyword, acc, reducer) when is_map(value) do
     value
     |> Map.values()
     |> Enum.reduce(acc, fn subschema, inner_acc ->
@@ -270,15 +286,30 @@ defmodule JSONSchex.SchemaTraversal do
     end)
   end
 
-  defp reduce_schema_map(_value, acc, _reducer), do: acc
+  defp reduce_schema_map(_value, _keyword, acc, _reducer), do: acc
 
-  defp reduce_schema_list(value, acc, reducer) when is_list(value) do
+  defp reduce_schema_list(value, keyword, acc, reducer) when is_list(value) and is_function(reducer, 3) do
+    {result, _} = Enum.reduce(value, {acc, 0}, fn child, {inner, index} ->
+      next = if schema?(child), do: reducer.(child, [keyword, index], inner), else: inner
+      {next, index + 1}
+    end)
+
+    result
+  end
+
+  defp reduce_schema_list(value, _keyword, acc, reducer) when is_list(value) do
     Enum.reduce(value, acc, fn subschema, inner_acc ->
       reduce_schema(subschema, inner_acc, reducer)
     end)
   end
 
-  defp reduce_schema_list(_value, acc, _reducer), do: acc
+  defp reduce_schema_list(_value, _keyword, acc, _reducer), do: acc
+
+  defp reduce_schema(child, keyword, acc, reducer) when is_function(reducer, 3) do
+    if schema?(child), do: reducer.(child, [keyword], acc), else: acc
+  end
+
+  defp reduce_schema(child, _keyword, acc, reducer), do: reduce_schema(child, acc, reducer)
 
   defp reduce_schema(subschema, acc, reducer) when is_map(subschema) or is_boolean(subschema),
     do: reducer.(subschema, acc)

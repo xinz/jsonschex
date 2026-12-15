@@ -130,7 +130,7 @@ Key notes on `:loader` with `defvalidator`:
 
 - **When the loader runs:** `$ref` targets not already present in the schema's local `$defs`/registry are resolved through `:loader` at validation time (or at compile time when resolving a custom `$schema` meta-schema). For schemas containing `$ref`, the diagnostic function (`validate_order/1`) delegates directly to `JSONSchex.validate/2` so the loader is never called twice for the same input.
 - **Preserved reference context:** Nested `$ref` and `$dynamicRef` fallbacks keep the root registry, enclosing `$id` resource boundaries, `:base_uri`, dynamic scope stack, and containing fragment document intact.
-- **Avoid runtime fetches when possible:** If external schemas are known ahead of time, pre-bundle them (for example with `JSONSchex.bundle_fragment/2`) or inline them under `$defs` so validation has no runtime loader overhead.
+- **Avoid runtime fetches when possible:** If external schemas are known ahead of time, pre-bundle them (for example with `JSONSchex.bundle_fragment/2`) or inline them under `definitions` (Draft 7) or `$defs` (Draft 2020-12) so validation has no runtime loader overhead.
 
 See [Loader and remote `$ref` handling](loader.md) for the full loader return contract, `:base_uri` wrapper maps, and caching patterns.
 

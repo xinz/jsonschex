@@ -140,7 +140,20 @@ defmodule JSONSchex.Compiler do
   Bundles a JSON Schema fragment into a standalone raw schema document.
   """
   @spec bundle_fragment(map() | boolean(), keyword()) :: {:ok, map() | boolean()} | {:error, Error.t()}
-  defdelegate bundle_fragment(document, opts), to: Bundle, as: :bundle
+  def bundle_fragment(document, opts) when (is_map(document) or is_boolean(document)) and is_list(opts) do
+    with {:ok, draft} <- select_draft(document, opts) do
+      Bundle.bundle(document, opts, draft)
+    end
+  end
+
+  def bundle_fragment(_document, _opts) do
+    {:error,
+     Fragment.error(
+       "invalid_document",
+       nil,
+       "JSONSchex.bundle_fragment/2 expects the document to be a map or boolean"
+     )}
+  end
 
   defp compile_root_schema(raw_schema, context_document, init_base, opts, scope_mode) do
     loader = Keyword.get(opts, :loader)

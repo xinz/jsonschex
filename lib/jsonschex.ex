@@ -120,24 +120,33 @@ defmodule JSONSchex do
   Bundles a JSON Schema fragment from a containing document into a standalone raw schema.
 
   This uses the same entrypoint and reference-context options as `compile_fragment/2`,
-  follows only the schema graph reachable from the entrypoint, mounts reachable
-  external resources under `$defs`, and returns a raw JSON Schema map or boolean
-  that can be compiled later with `compile/2`. External refs in unrelated containing-
-  document subtrees, inactive definitions, examples, and extension data are not loaded.
+  follows only the schema graph reachable from the entrypoint, and returns a raw
+  JSON Schema map or boolean. Compile the bundle with `compile/2` using the same
+  draft. External refs in unrelated subtrees of the containing document, inactive
+  definitions, examples, and extension data are not loaded.
 
   ## Generated definitions
 
-  A map bundle may contain generated entries under `$defs` whose names start with
-  `jsonschex_`. These entries are required storage locations for containing-document
-  context, external resources, and reachable anchors. Their exact keys are internal,
+  A map bundle may contain generated entries under `definitions` (Draft 7) or
+  `$defs` (Draft 2020-12) whose names start with `jsonschex_`. These entries store
+  the containing document, external resources, and reachable anchors. Their keys are internal,
   may receive a numeric suffix to avoid a caller-owned definition, and are not a
   stable API. Resources retain their reference identity through `$id` and anchors;
   callers should compile the complete returned bundle and must not construct refs to
   generated paths such as `#/$defs/jsonschex_external_1`.
 
-  Existing caller-owned `$defs` entries are preserved. If generated resources are
-  required, an existing `$defs` value must be a map; otherwise bundling returns an
-  `invalid_defs` error instead of replacing it.
+  Generated keys never overwrite caller-owned definitions. The destination must
+  be a map; otherwise bundling returns an `invalid_defs` error.
+
+  In Draft 7, a `$ref` ignores its siblings. The bundler can wrap the reference
+  in `allOf` and move inactive keywords into a `jsonschex_raw_` extension, updating
+  pointers to keep the original data addressable without applying its constraints.
+  Reachable fragment IDs that are not already visible in the bundle are placed in
+  their owning resource's `definitions`, so local pointers keep the same root.
+  A fragment-only ID such as `#hit` requires a visible owner, otherwise bundling
+  returns `missing_anchor_owner`. Qualified IDs such as `other.json#hit` can stand
+  alone: if `other.json` has no resource root, the bundler stores each referenced
+  target under the bundle root with its resolved ID.
 
   When an anchor can only be discovered through opaque containing-document data,
   a unique declaration is treated as the anchor target because JSONSchex has no

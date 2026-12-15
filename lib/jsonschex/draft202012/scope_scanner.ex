@@ -47,7 +47,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp do_scan_document(schema, base_uri, owner, acc, role, path) when is_map(schema) do
     role = if path == [], do: :schema, else: role
-    schema_context? = role == :schema or SchemaTraversal.schema_candidate?(schema)
+    schema_context? = SchemaTraversal.schema_context?(schema, role)
     {new_base_uri, owner, acc} = enter_scope(schema, base_uri, owner, acc)
 
     Enum.reduce(schema, acc, fn {key, value}, acc ->
