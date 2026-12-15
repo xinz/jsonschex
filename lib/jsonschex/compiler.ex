@@ -28,7 +28,7 @@ defmodule JSONSchex.Compiler do
   alias JSONSchex.URIUtil
   alias JSONSchex.Compiler.Fragment
   alias JSONSchex.Compiler.Fragment.Bundle
-  alias JSONSchex.Compiler.Cache
+  alias JSONSchex.Compiler.{Cache, DialectContext}
 
   import JSONSchex.Types,
     only: [
@@ -190,10 +190,10 @@ defmodule JSONSchex.Compiler do
 
   defp compile_root_schema(raw_schema, root, opts) do
     with {:ok, draft} <- select_draft(root.document, opts) do
+      loader = Keyword.get(opts, :loader)
       ctx = %{
-        loader: Keyword.get(opts, :loader),
-        fallback_source: root.fallback_source,
-        document_dialect: document_dialect(root.fallback_source, draft),
+        loader: loader,
+        dialect: DialectContext.new(root.fallback_source, draft, is_function(loader)),
         format_assertion: Keyword.get(opts, :format_assertion, false),
         content_assertion: Keyword.get(opts, :content_assertion, false),
         draft: draft
@@ -203,18 +203,16 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp document_dialect(%{"$schema" => uri}, "draft2020_12") when is_binary(uri), do: uri
-  defp document_dialect(_document, _draft), do: nil
-
   defp compile_root_with_draft(raw_schema, root, ctx) do
     %{document: context_document, base_uri: init_base, scope_mode: scope_mode} = root
     loader = ctx.loader
     {entry_base, pointer_root} = entry_context(context_document, init_base, scope_mode, ctx.draft)
-    dialect_schema = entry_dialect_schema(raw_schema, pointer_root, ctx.document_dialect)
+    dialect_schema = DialectContext.entry_schema(raw_schema, pointer_root, ctx.dialect)
 
     with :ok <- validate_required_vocabularies(raw_schema, ctx.draft),
          {:ok, root_vocabs} <- resolve_dialect(dialect_schema, loader, @default_vocabs_list, ctx.draft),
-         ctx = with_document_vocabs(ctx, raw_schema, dialect_schema, root_vocabs),
+         dialect = DialectContext.with_root_vocabs(ctx.dialect, raw_schema, dialect_schema, root_vocabs),
+         ctx = %{ctx | dialect: dialect},
          {:ok, root_compiled} <- compile_schema_node(raw_schema, entry_base, root_vocabs, ctx) do
       {global_scopes, explicit_refs, resources} = scan_context(context_document, init_base, scope_mode, ctx.draft)
       scope_cache = if map_size(global_scopes) == 0, do: %{}, else: Cache.build(root_compiled)
@@ -241,8 +239,8 @@ defmodule JSONSchex.Compiler do
               {:cont, Map.put(acc_defs, id, root_compiled)}
 
             true ->
-              source = dialect_source(Map.fetch!(resources, id).raw, ctx.fallback_source)
-              {target, fallback} = dialect_inputs(sub_raw, source, compiled_root, ctx.draft)
+              resource = Map.fetch!(resources, id).raw
+              {target, fallback} = DialectContext.scope_inputs(sub_raw, resource, compiled_root, ctx.draft, ctx.dialect)
 
               # Sharing a URI does not guarantee the same node or inherited dialect.
               if id == root_compiled.source_id and sub_raw === raw_schema and target === dialect_schema do
@@ -250,7 +248,7 @@ defmodule JSONSchex.Compiler do
               else
                 with :ok <- validate_required_vocabularies(sub_raw, ctx.draft),
                      {:ok, vocabs} <- resolve_dialect(target, loader, fallback, ctx.draft),
-                     scope_ctx = with_resolved_dialect(ctx, target, vocabs),
+                     scope_ctx = with_target_dialect(ctx, target, vocabs),
                      {:ok, compiled} <- compile_scope(sub_raw, id, vocabs, root_vocabs, scope_ctx, scope_cache) do
                   owner_id = scope_owner_id(compiled, sub_raw, id, root_compiled)
                   scope = %{compiled | raw: sub_raw, owner_id: owner_id}
@@ -401,13 +399,6 @@ defmodule JSONSchex.Compiler do
   defp entry_context(context_document, init_base, _scope_mode, _draft),
     do: {init_base, context_document}
 
-  # An entry that establishes its own resource also owns its structural pointer
-  # cache. Inherit the document dialect for compilation only, keeping raw intact.
-  defp entry_dialect_schema(%{"$id" => _} = entry, entry, uri) when is_binary(uri),
-    do: Map.put_new(entry, "$schema", uri)
-
-  defp entry_dialect_schema(entry, _pointer_root, _uri), do: entry
-
   # Modes describe the discovery scope: a schema tree or its containing document.
   # The document path marks the selected schema, not the limit of discovery.
   defp scan_context(context_document, base_uri, :schema, draft),
@@ -510,51 +501,23 @@ defmodule JSONSchex.Compiler do
     end)
   end
 
-  # A new resource without $schema falls back to the document, not its parent.
-  # Never invoke a loader just to decide whether a structural cache is safe.
-  defp with_document_vocabs(ctx, raw, dialect_schema, root_vocabs) do
-    vocabs =
-      cond do
-        raw === ctx.fallback_source -> root_vocabs
-        ctx.document_dialect == nil -> @default_vocabs_list
-        ctx.document_dialect == Dialect.builtin_schema_uri() -> Dialect.default_active_vocabularies()
-        not is_function(ctx.loader) -> @default_vocabs_list
-        true -> :unknown
-      end
-
-    with_resolved_dialect(Map.put(ctx, :document_vocabs, vocabs), dialect_schema, root_vocabs)
+  defp with_target_dialect(%{dialect: dialect} = ctx, target, vocabs) do
+    case DialectContext.with_resolved_dialect(dialect, target, vocabs) do
+      ^dialect -> ctx
+      updated -> %{ctx | dialect: updated}
+    end
   end
 
-  # An independent entry may not have loaded the document's custom dialect.
-  # A later scope or pointer can establish it for its own structural subtree.
-  defp with_resolved_dialect(%{document_vocabs: :unknown, document_dialect: uri} = ctx, %{"$schema" => uri}, vocabs),
-    do: %{ctx | document_vocabs: vocabs}
-  defp with_resolved_dialect(ctx, _target, _vocabs), do: ctx
-
-  # Named scopes and pointers inherit from the same lexical resource, not
-  # from the selected entry. Only the dialect lookup sees an inherited $schema.
-  defp dialect_source(%{"$schema" => uri} = resource, _document) when is_binary(uri), do: resource
-  defp dialect_source(_resource, document), do: document
-
-  defp dialect_inputs(raw, _source, {_root, vocabs}, "draft7"), do: {raw, vocabs}
-  defp dialect_inputs(%{"$schema" => _} = raw, _source, _root, "draft2020_12"), do: {raw, @default_vocabs_list}
-  defp dialect_inputs(raw, root, {root, vocabs}, "draft2020_12"), do: {raw, vocabs}
-  defp dialect_inputs(raw, %{"$schema" => uri}, _root, "draft2020_12") when is_binary(uri),
-    do: {Map.put(raw, "$schema", uri), @default_vocabs_list}
-  defp dialect_inputs(raw, _source, _root, "draft2020_12"), do: {raw, @default_vocabs_list}
-
-  defp resolve_pointer_dialect(fragment, resource, {root, vocabs} = compiled_root, %{draft: "draft2020_12"} = ctx)
+  defp resolve_pointer_dialect(fragment, resource, {_root, vocabs} = compiled_root, %{draft: "draft2020_12"} = ctx)
        when is_map(fragment) do
-    source = dialect_source(resource, ctx.fallback_source)
+    case DialectContext.pointer_inputs(fragment, resource, compiled_root, ctx.dialect) do
+      :reuse_root ->
+        {:ok, vocabs, ctx}
 
-    if fragment === root and source === root do
-      {:ok, vocabs, ctx}
-    else
-      {target, fallback} = dialect_inputs(fragment, source, compiled_root, ctx.draft)
-
-      with {:ok, target_vocabs} <- check_pointer_dialect(fragment, target, fallback, compiled_root, ctx) do
-        {:ok, target_vocabs, with_resolved_dialect(ctx, target, target_vocabs)}
-      end
+      {target, fallback} ->
+        with {:ok, target_vocabs} <- check_pointer_dialect(fragment, target, fallback, compiled_root, ctx) do
+          {:ok, target_vocabs, with_target_dialect(ctx, target, target_vocabs)}
+        end
     end
   end
 
@@ -682,7 +645,7 @@ defmodule JSONSchex.Compiler do
          local_refs: local_refs,
          source_id: base,
          raw: schema,
-         document_dialect: ctx.document_dialect,
+         document_dialect: ctx.dialect.document_dialect,
          owner_id: owner_id,
          dynamic_anchor: if(ctx.draft == "draft2020_12" and is_binary(dynamic_anchor), do: dynamic_anchor),
          loader: ctx.loader,
@@ -755,7 +718,7 @@ defmodule JSONSchex.Compiler do
   # them as pointer targets if crossing an $id boundary preserves that choice.
   defp skip_definition_cache?(%Schema{owner_id: nil}, _base, _vocabs, _ctx), do: false
   defp skip_definition_cache?(%Schema{source_id: source}, base, vocabs, ctx),
-    do: URIUtil.same_base?(source, base) == false and vocabs !== ctx.document_vocabs
+    do: URIUtil.same_base?(source, base) == false and DialectContext.compatible_vocabs?(ctx.dialect, vocabs) == false
 
   # Ordinary ASCII names need neither JSON Pointer escaping nor URI encoding.
   # Delegate every other byte to the canonical encoder, including ~, /, %, and #.
