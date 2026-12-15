@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.bundle_fragment/2` for Draft 7 so bundled schemas resolve fragment `$id` targets and local JSON Pointers against the correct resources without activating ignored `$ref` siblings. Generated resources now use `definitions` for Draft 7 and continue to use `$defs` for Draft 2020-12. ([#48](https://github.com/xinz/jsonschex/pull/48))
+
 Fix `\S` inside character classes in `pattern` and `patternProperties` for Draft 7 and Draft 2020-12. `\S` now follows ECMA-262 Unicode whitespace rules both inside and outside character classes, and common forms such as `[\s\S]` avoid unnecessary range expansion. ([#47](https://github.com/xinz/jsonschex/pull/47))
 
 Fix Draft 2020-12 `$vocabulary` handling when a loader returns a custom meta-schema in a `%{document: schema}` wrapper, with or without `:base_uri`. Wrapped and unwrapped meta-schemas now enable the same vocabularies and reject the same unsupported required vocabularies. ([#46](https://github.com/xinz/jsonschex/pull/46))
