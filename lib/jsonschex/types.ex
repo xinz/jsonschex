@@ -10,7 +10,9 @@ defmodule JSONSchex.Types do
     For registered reference targets, `raw`, `owner_id`, and `local_refs`
     describe the owning resource's JSON Pointer root, O(1) identity token, and
     pointer cache, not necessarily the selected node. Structural children
-    inherit that reference context during validation. `dynamic_anchor` retains
+    inherit that reference context during validation. `document_dialect` keeps
+    the containing document's Draft 2020-12 `$schema` URI available when a
+    pointer starts at an embedded resource. `dynamic_anchor` retains
     the selected node's own `$dynamicAnchor` name, independently of its owning
     resource.
 
@@ -28,6 +30,7 @@ defmodule JSONSchex.Types do
             # Used for error reporting context
             source_id: String.t() | nil,
             raw: map() | boolean() | nil,
+            document_dialect: String.t() | nil,
             owner_id: term() | nil,
             loader:
               (String.t() ->
@@ -47,6 +50,7 @@ defmodule JSONSchex.Types do
       :defs,
       :source_id,
       :raw,
+      :document_dialect,
       :owner_id,
       :dynamic_anchor,
       :loader,
@@ -74,6 +78,7 @@ defmodule JSONSchex.Types do
             scope_stack: list(scope_entry()),
             source_id: String.t() | nil,
             raw: map() | nil,
+            document_dialect: String.t() | nil,
             owner_id: term() | nil,
             local_refs: map(),
             resource_defs: map() | nil
@@ -82,6 +87,7 @@ defmodule JSONSchex.Types do
       :root_schema,
       :source_id,
       :raw,
+      :document_dialect,
       :owner_id,
       :resource_defs,
       local_refs: %{},
@@ -104,6 +110,7 @@ defmodule JSONSchex.Types do
         scope_stack: [id || ""],
         source_id: id,
         raw: root_schema.raw,
+        document_dialect: root_schema.document_dialect,
         owner_id: root_schema.owner_id,
         local_refs: root_schema.local_refs
       }

@@ -163,6 +163,7 @@ defmodule JSONSchex.Compiler do
     with {:ok, draft} <- select_draft(context_document, opts) do
       ctx = %{
         loader: loader,
+        document_dialect: document_dialect(context_document, draft),
         format_assertion: format_assertion,
         content_assertion: content_assertion,
         draft: draft
@@ -171,6 +172,9 @@ defmodule JSONSchex.Compiler do
       compile_root_with_draft(raw_schema, context_document, init_base, scope_mode, ctx)
     end
   end
+
+  defp document_dialect(%{"$schema" => uri}, "draft2020_12") when is_binary(uri), do: uri
+  defp document_dialect(_document, _draft), do: nil
 
   defp compile_root_with_draft(raw_schema, context_document, init_base, scope_mode, ctx) do
     loader = ctx.loader
@@ -192,61 +196,41 @@ defmodule JSONSchex.Compiler do
           local_refs: local_refs
       }
 
+      compiled_root = {raw_schema, root_vocabs}
+
       full_defs =
         Enum.reduce_while(global_scopes, root_compiled.defs, fn {id, sub_raw}, acc_defs ->
-          if Map.has_key?(acc_defs, id) do
-            {:cont, acc_defs}
-          else
-            # A selected entry can inherit an ancestor's URI without representing
-            # that resource. Only reuse root_compiled when compiling the whole
-            # schema or when the scope entry is the selected raw schema itself.
-            if id == root_compiled.source_id and
-                 (scope_mode == :schema or sub_raw === raw_schema) do
+          cond do
+            Map.has_key?(acc_defs, id) ->
+              {:cont, acc_defs}
+
+            id == root_compiled.source_id and scope_mode == :schema ->
               {:cont, Map.put(acc_defs, id, root_compiled)}
-            else
-              case validate_required_vocabularies(sub_raw, ctx.draft) do
-                :ok ->
-                  case resolve_dialect(sub_raw, loader, root_vocabs, ctx.draft) do
-                    {:ok, sub_vocabs} ->
-                      compile_scope(sub_raw, id, sub_vocabs, root_vocabs, ctx, scope_cache)
-                      |> case do
-                        {:ok, compiled_sub} ->
-                          sub_owner_id =
-                            cond do
-                              compiled_sub.owner_id != nil and sub_raw === compiled_sub.raw ->
-                                compiled_sub.owner_id
 
-                              sub_raw === root_compiled.raw and
-                                  URIUtil.same_base?(id, root_compiled.source_id) ->
-                                root_owner_id
+            true ->
+              source = dialect_source(Map.fetch!(resources, id).raw, context_document)
+              {target, fallback} = dialect_inputs(sub_raw, source, compiled_root, ctx.draft)
 
-                              URIUtil.fragment(id) == nil ->
-                                new_owner_id()
-
-                              true ->
-                                nil
-                            end
-
-                          compiled_sub = %{compiled_sub | raw: sub_raw, owner_id: sub_owner_id}
-                          {:cont, Map.put(acc_defs, id, compiled_sub)}
-
-                        {:error, error} ->
-                          {:halt, {:error, error}}
-                      end
-
-                    {:error, error} ->
-                      {:halt, {:error, error}}
-                  end
-
-                {:error, _msg} = error ->
-                  {:halt, error}
+              # A fragment may share its owner's URI, or inherit a dialect when
+              # addressed by its own ID. Neither permits unconditional root reuse.
+              if id == root_compiled.source_id and sub_raw === raw_schema and target === sub_raw do
+                {:cont, Map.put(acc_defs, id, root_compiled)}
+              else
+                with :ok <- validate_required_vocabularies(sub_raw, ctx.draft),
+                     {:ok, vocabs} <- resolve_dialect(target, loader, fallback, ctx.draft),
+                     {:ok, compiled} <- compile_scope(sub_raw, id, vocabs, root_vocabs, ctx, scope_cache) do
+                  owner_id = scope_owner_id(compiled, sub_raw, id, root_compiled)
+                  scope = %{compiled | raw: sub_raw, owner_id: owner_id}
+                  {:cont, Map.put(acc_defs, id, scope)}
+                else
+                  {:error, _} = error -> {:halt, error}
+                end
               end
-            end
           end
         end)
 
       resolved_runtime_defs =
-        resolve_refs(context_document, MapSet.to_list(explicit_refs), {raw_schema, root_vocabs}, ctx, init_base, local_defs)
+        resolve_refs(context_document, MapSet.to_list(explicit_refs), compiled_root, ctx, init_base, local_defs)
 
       case merge_defs(full_defs, resolved_runtime_defs) do
         {:error, _} = error ->
@@ -346,6 +330,15 @@ defmodule JSONSchex.Compiler do
 
       {:ok, requested} ->
         {:error, %Error{rule: :invalid_draft, path: [], value: requested}}
+    end
+  end
+
+  defp scope_owner_id(compiled, raw, id, root) do
+    cond do
+      compiled.owner_id != nil and raw === compiled.raw -> compiled.owner_id
+      raw === root.raw and URIUtil.same_base?(id, root.source_id) -> root.owner_id
+      URIUtil.fragment(id) == nil -> new_owner_id()
+      true -> nil
     end
   end
 
@@ -477,53 +470,47 @@ defmodule JSONSchex.Compiler do
     end)
   end
 
-  # An embedded resource without a dialect inherits from the pointer document,
-  # not from the entry selected by compile_fragment/2.
-  defp resolve_pointer_dialect(fragment, resource, document, {root, vocabs}, %{draft: "draft2020_12"} = ctx)
+  # Named scopes and pointers inherit from the same lexical resource, not
+  # from the selected entry. Only the dialect lookup sees an inherited $schema.
+  defp dialect_source(%{"$schema" => uri} = resource, _document) when is_binary(uri), do: resource
+  defp dialect_source(_resource, document), do: document
+
+  defp dialect_inputs(raw, _source, {_root, vocabs}, "draft7"), do: {raw, vocabs}
+  defp dialect_inputs(%{"$schema" => _} = raw, _source, _root, "draft2020_12"), do: {raw, @default_vocabs_list}
+  defp dialect_inputs(raw, root, {root, vocabs}, "draft2020_12"), do: {raw, vocabs}
+  defp dialect_inputs(raw, %{"$schema" => uri}, _root, "draft2020_12") when is_binary(uri),
+    do: {Map.put(raw, "$schema", uri), @default_vocabs_list}
+  defp dialect_inputs(raw, _source, _root, "draft2020_12"), do: {raw, @default_vocabs_list}
+
+  defp resolve_pointer_dialect(fragment, resource, document, {root, vocabs} = compiled_root, %{draft: "draft2020_12"} = ctx)
        when is_map(fragment) do
-    source =
-      case resource do
-        %{"$schema" => uri} when is_binary(uri) -> resource
-        _ -> document
-      end
+    source = dialect_source(resource, document)
 
     if fragment === root and source === root do
       {:ok, vocabs}
     else
-      # Reuse the resolved root dialect only when it supplies the inherited dialect.
-      # Targets with their own $schema fall back to @default_vocabs_list like JIT.
-      {target, fallback} =
-        case {fragment, source} do
-          {%{"$schema" => _}, _} ->
-            {fragment, @default_vocabs_list}
-
-          {_, ^root} ->
-            {fragment, vocabs}
-
-          {_, %{"$schema" => uri}} when is_binary(uri) ->
-            {Map.put(fragment, "$schema", uri), @default_vocabs_list}
-
-          _ ->
-            {fragment, @default_vocabs_list}
-        end
-
-      if needs_pointer_dialect_check?(target) do
-        with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
-             :ok <- validate_required_vocabularies(target, ctx.draft) do
-          # Only an explicit dialect on the original fragment is independent of its location.
-          if is_binary(Map.get(fragment, "$schema")) and fragment === root do
-            {:ok, vocabs}
-          else
-            resolve_dialect(target, ctx.loader, fallback, ctx.draft)
-          end
-        end
-      else
-        {:ok, fallback}
-      end
+      {target, fallback} = dialect_inputs(fragment, source, compiled_root, ctx.draft)
+      check_pointer_dialect(fragment, target, fallback, compiled_root, ctx)
     end
   end
 
   defp resolve_pointer_dialect(_fragment, _resource, _document, {_root, vocabs}, _ctx), do: {:ok, vocabs}
+
+  defp check_pointer_dialect(fragment, target, fallback, {root, vocabs}, ctx) do
+    if needs_pointer_dialect_check?(target) do
+      with {:ok, _draft} <- select_draft(target, draft: ctx.draft),
+           :ok <- validate_required_vocabularies(target, ctx.draft) do
+        # Only an explicit dialect on the original fragment is independent of its location.
+        if is_binary(Map.get(fragment, "$schema")) and fragment === root do
+          {:ok, vocabs}
+        else
+          resolve_dialect(target, ctx.loader, fallback, ctx.draft)
+        end
+      end
+    else
+      {:ok, fallback}
+    end
+  end
 
   # JIT checks required vocabularies even when the target inherits its dialect.
   defp needs_pointer_dialect_check?(%{"$schema" => _}), do: true
@@ -631,6 +618,7 @@ defmodule JSONSchex.Compiler do
          local_refs: local_refs,
          source_id: base,
          raw: schema,
+         document_dialect: ctx.document_dialect,
          owner_id: owner_id,
          dynamic_anchor: if(ctx.draft == "draft2020_12" and is_binary(dynamic_anchor), do: dynamic_anchor),
          loader: ctx.loader,
