@@ -1010,7 +1010,7 @@ defmodule JSONSchex.Validator.Reference do
           content_assertion: validation_context.root_schema.content_assertion,
           draft: draft
         ]
-        case Compiler.compile(fragment_to_compile, opts) do
+        case Compiler.compile_reference_target(fragment_to_compile, opts, owner.document_dialect) do
           {:ok, compiled_fragment} ->
             # A source transition must carry the owning resource, not the selected
             # leaf, so subsequent pointers resolve against the same URI and raw root.

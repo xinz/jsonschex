@@ -98,7 +98,14 @@ defmodule JSONSchex.Compiler do
   def compile(raw_schema, opts \\ [])
 
   def compile(raw_schema, opts) when is_map(raw_schema) do
-    compile_root_schema(raw_schema, raw_schema, Keyword.get(opts, :base_uri), opts, :schema)
+    root = %{
+      document: raw_schema,
+      base_uri: Keyword.get(opts, :base_uri),
+      scope_mode: :schema,
+      fallback_source: raw_schema
+    }
+
+    compile_root_schema(raw_schema, root, opts)
   end
 
   def compile(value, opts) when is_boolean(value) do
@@ -112,6 +119,25 @@ defmodule JSONSchex.Compiler do
     end
   end
 
+  # A JIT target is the root for scanning and pointer lookup, but not a new
+  # document. Even nil is meaningful: the original document had no $schema.
+  @doc false
+  @spec compile_reference_target(map() | boolean(), keyword(), String.t() | nil) ::
+          {:ok, Schema.t()} | {:error, Error.t()}
+  def compile_reference_target(target, opts, document_dialect) when is_map(target) do
+    root = %{
+      document: target,
+      base_uri: Keyword.get(opts, :base_uri),
+      scope_mode: :schema,
+      fallback_source: if(is_binary(document_dialect), do: %{"$schema" => document_dialect})
+    }
+
+    compile_root_schema(target, root, opts)
+  end
+
+  def compile_reference_target(target, opts, _document_dialect) when is_boolean(target),
+    do: compile(target, opts)
+
   @doc """
   Compiles a JSON Schema fragment while preserving its surrounding reference context.
 
@@ -123,7 +149,14 @@ defmodule JSONSchex.Compiler do
   @spec compile_fragment(map() | boolean(), keyword()) :: {:ok, Schema.t()} | {:error, Error.t()}
   def compile_fragment(document, opts) when (is_map(document) or is_boolean(document)) and is_list(opts) do
     with {:ok, entry_schema, base_uri, path} <- Fragment.entry_with_path(document, opts) do
-      compile_root_schema(entry_schema, document, base_uri, opts, {:document, path})
+      root = %{
+        document: document,
+        base_uri: base_uri,
+        scope_mode: {:document, path},
+        fallback_source: document
+      }
+
+      compile_root_schema(entry_schema, root, opts)
     end
   end
 
@@ -155,28 +188,26 @@ defmodule JSONSchex.Compiler do
      )}
   end
 
-  defp compile_root_schema(raw_schema, context_document, init_base, opts, scope_mode) do
-    loader = Keyword.get(opts, :loader)
-    format_assertion = Keyword.get(opts, :format_assertion, false)
-    content_assertion = Keyword.get(opts, :content_assertion, false)
-
-    with {:ok, draft} <- select_draft(context_document, opts) do
+  defp compile_root_schema(raw_schema, root, opts) do
+    with {:ok, draft} <- select_draft(root.document, opts) do
       ctx = %{
-        loader: loader,
-        document_dialect: document_dialect(context_document, draft),
-        format_assertion: format_assertion,
-        content_assertion: content_assertion,
+        loader: Keyword.get(opts, :loader),
+        fallback_source: root.fallback_source,
+        document_dialect: document_dialect(root.fallback_source, draft),
+        format_assertion: Keyword.get(opts, :format_assertion, false),
+        content_assertion: Keyword.get(opts, :content_assertion, false),
         draft: draft
       }
 
-      compile_root_with_draft(raw_schema, context_document, init_base, scope_mode, ctx)
+      compile_root_with_draft(raw_schema, root, ctx)
     end
   end
 
   defp document_dialect(%{"$schema" => uri}, "draft2020_12") when is_binary(uri), do: uri
   defp document_dialect(_document, _draft), do: nil
 
-  defp compile_root_with_draft(raw_schema, context_document, init_base, scope_mode, ctx) do
+  defp compile_root_with_draft(raw_schema, root, ctx) do
+    %{document: context_document, base_uri: init_base, scope_mode: scope_mode} = root
     loader = ctx.loader
     {entry_base, pointer_root} = entry_context(context_document, init_base, scope_mode, ctx.draft)
     dialect_schema = entry_dialect_schema(raw_schema, pointer_root, ctx.document_dialect)
@@ -209,7 +240,7 @@ defmodule JSONSchex.Compiler do
               {:cont, Map.put(acc_defs, id, root_compiled)}
 
             true ->
-              source = dialect_source(Map.fetch!(resources, id).raw, context_document)
+              source = dialect_source(Map.fetch!(resources, id).raw, ctx.fallback_source)
               {target, fallback} = dialect_inputs(sub_raw, source, compiled_root, ctx.draft)
 
               # Sharing a URI does not guarantee the same node or inherited dialect.
@@ -458,7 +489,7 @@ defmodule JSONSchex.Compiler do
               :error -> {base_uri, fragment}
             end
 
-          with {:ok, target_vocabs} <- resolve_pointer_dialect(fragment, resource, document, compiled_root, ctx),
+          with {:ok, target_vocabs} <- resolve_pointer_dialect(fragment, resource, compiled_root, ctx),
                candidates = if(target_vocabs === vocabs, do: local_defs, else: %{}),
                {:ok, compiled_sub} <- compile_ref_target(fragment, pointer, parent_base, target_vocabs, ctx, candidates) do
             # Eager targets need the same URI/raw-root pairing as JIT targets;
@@ -489,9 +520,9 @@ defmodule JSONSchex.Compiler do
     do: {Map.put(raw, "$schema", uri), @default_vocabs_list}
   defp dialect_inputs(raw, _source, _root, "draft2020_12"), do: {raw, @default_vocabs_list}
 
-  defp resolve_pointer_dialect(fragment, resource, document, {root, vocabs} = compiled_root, %{draft: "draft2020_12"} = ctx)
+  defp resolve_pointer_dialect(fragment, resource, {root, vocabs} = compiled_root, %{draft: "draft2020_12"} = ctx)
        when is_map(fragment) do
-    source = dialect_source(resource, document)
+    source = dialect_source(resource, ctx.fallback_source)
 
     if fragment === root and source === root do
       {:ok, vocabs}
@@ -501,7 +532,7 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp resolve_pointer_dialect(_fragment, _resource, _document, {_root, vocabs}, _ctx), do: {:ok, vocabs}
+  defp resolve_pointer_dialect(_fragment, _resource, {_root, vocabs}, _ctx), do: {:ok, vocabs}
 
   defp check_pointer_dialect(fragment, target, fallback, {root, vocabs}, ctx) do
     if needs_pointer_dialect_check?(target) do

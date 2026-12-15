@@ -1,8 +1,9 @@
 defmodule JSONSchex.Test.CompilerReuse do
   use ExUnit.Case, async: true
 
-  alias JSONSchex.Types.{Error, Schema}
+  alias JSONSchex.Types.{Error, Schema, ValidationContext}
   alias JSONSchex.URIUtil
+  alias JSONSchex.Validator.Reference
 
   @root "https://example.test/root.json"
   @standard "https://json-schema.org/draft/2020-12/schema"
@@ -504,6 +505,82 @@ defmodule JSONSchex.Test.CompilerReuse do
       assert_const_checked(overridden)
     end
   end
+
+  describe "nested resources compiled through JIT" do
+    for mode <- [:schema, :fragment] do
+      test "#{mode} compilation keeps the document dialect in JIT scopes and pointers" do
+        loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+        opts = [base_uri: @root, loader: loader]
+        ref = "child.json#/$defs/extra"
+
+        for {document_uri, target_uri} <- [{nil, @custom}, {@custom, @standard}],
+            keyword <- ["$ref", "$dynamicRef"] do
+          document = nested_dialect_document(document_uri, target_uri, keyword)
+          result =
+            case unquote(mode) do
+              :schema ->
+                JSONSchex.compile(Map.put(document, keyword, ref), opts)
+
+              :fragment ->
+                document = Map.put(document, "entry", %{keyword => ref})
+                JSONSchex.compile_fragment(document, [entry: "#/entry"] ++ opts)
+            end
+
+          assert {:ok, compiled} = result
+          assert_nested_const(compiled, document_uri)
+
+          child = Map.fetch!(compiled.defs, "https://example.test/child.json")
+          refute Map.has_key?(child.local_refs, "#/$defs/extra")
+          assert {:ok, jit, _} = Reference.resolve_ref(ref, ValidationContext.from_root_schema(compiled))
+          assert jit.document_dialect == document_uri
+          assert (rule(jit, :minimum) != nil) == (target_uri == @standard)
+
+          nested_uri = "https://example.test/nested.json"
+          expected = Map.fetch!(compiled.defs, nested_uri)
+          for target <- [Map.fetch!(jit.defs, nested_uri), Map.fetch!(jit.local_refs, "#/properties/nested")] do
+            assert target.document_dialect == document_uri
+            assert target.rules === expected.rules
+            assert_nested_const(target, document_uri)
+          end
+        end
+      end
+    end
+
+    test "a remotely loaded document supplies the JIT fallback even when it has no dialect" do
+      for {document_uri, target_uri} <- [{nil, @custom}, {@custom, @standard}] do
+        document = nested_dialect_document(document_uri, target_uri, "$ref")
+        loader = fn
+          @custom -> {:ok, %{"$vocabulary" => %{@core => true}}}
+          "https://example.test/remote.json" -> {:ok, Map.put(document, "$ref", "child.json#/$defs/extra")}
+        end
+
+        caller = %{"$schema" => target_uri, "$ref" => "https://example.test/remote.json"}
+        assert {:ok, compiled} = JSONSchex.compile(caller, loader: loader)
+        assert_nested_const(compiled, document_uri)
+      end
+    end
+  end
+
+  defp nested_dialect_document(document_uri, target_uri, keyword) do
+    # Use a property rather than a structural $defs cache for the inner pointer.
+    extra = %{
+      "$id" => "target.json",
+      "$schema" => target_uri,
+      "minimum" => 0,
+      "properties" => %{"nested" => %{"$id" => "nested.json", "const" => 1}},
+      keyword => "#/properties/nested"
+    }
+    child = %{"$id" => "child.json", "$defs" => %{"extra" => extra}}
+    document = %{"$defs" => %{"child" => child}}
+    if document_uri, do: Map.put(document, "$schema", document_uri), else: document
+  end
+
+  defp assert_nested_const(compiled, @custom) do
+    assert :ok = JSONSchex.validate(compiled, 2)
+    assert JSONSchex.valid?(compiled, 2)
+  end
+
+  defp assert_nested_const(compiled, nil), do: assert_const_checked(compiled)
 
   defp compile_entry(document) do
     loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
