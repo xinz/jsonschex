@@ -105,6 +105,103 @@ defmodule JSONSchex.Compiler.ECMARegexTest do
       assert Regex.match?(regex, " ")
     end
 
+    test "non-whitespace inside character classes matches the ECMA complement" do
+      assert {:ok, standalone} = ECMARegex.compile(~S"^\S$")
+      assert {:ok, positive} = ECMARegex.compile(~S"^[\S]$")
+      assert {:ok, negative} = ECMARegex.compile(~S"^[^\S]$")
+      assert {:ok, expanded_positive} = ECMARegex.compile(~S"^[a\S]$")
+      assert {:ok, expanded_negative} = ECMARegex.compile(~S"^[^a\S]$")
+      assert byte_size(Regex.source(expanded_positive)) > byte_size(Regex.source(positive))
+
+      chars = [
+        "\t", "\n", "\u00A0", "\u1680", "\u2000", "\u200A", "\u2028", "\u2029",
+        "\u202F", "\u205F", "\u3000", "\uFEFF", "\0", "\u0085", "\u180E", "\u200B", "a", "😀"
+      ]
+
+      for char <- chars do
+        expected = Regex.match?(standalone, char)
+        assert Regex.match?(positive, char) == expected
+        assert Regex.match?(negative, char) != expected
+        assert Regex.match?(expanded_positive, char) == expected
+        assert Regex.match?(expanded_negative, char) != expected
+      end
+    end
+
+    test "standalone non-whitespace classes reuse the compact ECMA shorthands" do
+      assert {:ok, classes} = ECMARegex.compile(~S"^[\S]+[^\S]$")
+      assert {:ok, shorthands} = ECMARegex.compile(~S"^\S+\s$")
+      assert Regex.source(classes) == Regex.source(shorthands)
+    end
+
+    test "complementary pairs stay compact and match everything or nothing" do
+      for pair <- [~S"\s\S", ~S"\S\s"] do
+        any = "^[" <> pair <> "]+$"
+        none = "[^" <> pair <> "]"
+        assert {:ok, positive} = ECMARegex.compile(any)
+        assert {:ok, negative} = ECMARegex.compile(none)
+        assert byte_size(Regex.source(positive)) <= byte_size(any)
+        assert byte_size(Regex.source(negative)) <= byte_size(none)
+        assert Regex.match?(positive, "a\n\u00A0\uFEFF😀")
+        refute Regex.match?(negative, "a\n\u00A0\uFEFF😀")
+      end
+    end
+
+    test "only an unescaped opening bracket outside a class starts a fast path" do
+      assert {:ok, escaped} = ECMARegex.compile(~S"^\[\S\]$")
+      assert Regex.match?(escaped, "[a]")
+      refute Regex.match?(escaped, "[\uFEFF]")
+
+      assert {:ok, mixed} = ECMARegex.compile(~S"^[ [\S]$")
+      assert Regex.match?(mixed, " ")
+      assert Regex.match?(mixed, "[")
+      refute Regex.match?(mixed, "\u00A0")
+    end
+
+    test "mixed classes apply negation to the union of their members" do
+      assert {:ok, mixed} = ECMARegex.compile(~S"^[ \S]+$")
+      assert {:ok, negated} = ECMARegex.compile(~S"^[^\S ]+$")
+
+      assert Regex.match?(mixed, "a 😀")
+      refute Regex.match?(mixed, "a\u00A0")
+      assert Regex.match?(negated, "\u00A0\uFEFF")
+      refute Regex.match?(negated, "\uFEFF ")
+    end
+
+    test "non-whitespace cannot be a range endpoint next to a hyphen" do
+      for source <- [~S"[\S-a]", ~S"[a-\S]"] do
+        assert {:error, _} = ECMARegex.compile(source)
+      end
+
+      for source <- [~S"[\S-]", ~S"[-\S]", ~S"[\S\-]"] do
+        assert {:ok, regex} = ECMARegex.compile(source)
+        assert Regex.match?(regex, "-")
+        refute Regex.match?(regex, "\u00A0")
+      end
+    end
+
+    test "pattern and patternProperties agree on ECMA non-whitespace classes" do
+      for draft <- ["draft7", "draft2020_12"],
+          {source, matches_space} <- [
+            {~S"^[\S]$", false},
+            {~S"^[^\S]$", true},
+            {~S"^[a\S]$", false},
+            {~S"^[^a\S]$", true}
+          ] do
+        assert {:ok, pattern} = JSONSchex.compile(%{"pattern" => source}, draft: draft)
+        schema = %{"patternProperties" => %{source => true}, "additionalProperties" => false}
+        assert {:ok, properties} = JSONSchex.compile(schema, draft: draft)
+
+        for char <- ["\u00A0", "\uFEFF", "a"] do
+          expected = if char == "a", do: not matches_space, else: matches_space
+
+          for {compiled, input} <- [{pattern, char}, {properties, %{char => 1}}] do
+            assert JSONSchex.valid?(compiled, input) == expected
+            assert (JSONSchex.validate(compiled, input) == :ok) == expected
+          end
+        end
+      end
+    end
+
     test "invalid regex returns error" do
       assert {:error, _} = ECMARegex.compile("([a-z]")
     end
@@ -133,7 +230,12 @@ defmodule JSONSchex.Compiler.ECMARegexTest do
         {~S"^[\\s]$", "\\", true},
         {~S"^[\\s]$", "s", true},
         {~S"^[\\s]$", " ", false},
-        {~S"^[\\s]$", "\u2028", false}
+        {~S"^[\\s]$", "\u2028", false},
+        {~S"^[\\S]$", "\\", true},
+        {~S"^[\\S]$", "S", true},
+        {~S"^[\\S]$", "a", false},
+        {~S"^[\\\S]$", "a", true},
+        {~S"^[\\\S]$", "\uFEFF", false}
       ]
 
       for {pattern, input, expected} <- cases do

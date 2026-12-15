@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `\S` inside character classes in `pattern` and `patternProperties` for Draft 7 and Draft 2020-12. `\S` now follows ECMA-262 Unicode whitespace rules both inside and outside character classes, and common forms such as `[\s\S]` avoid unnecessary range expansion. ([#47](https://github.com/xinz/jsonschex/pull/47))
+
 Fix Draft 2020-12 `$vocabulary` handling when a loader returns a custom meta-schema in a `%{document: schema}` wrapper, with or without `:base_uri`. Wrapped and unwrapped meta-schemas now enable the same vocabularies and reject the same unsupported required vocabularies. ([#46](https://github.com/xinz/jsonschex/pull/46))
 
 Fix Draft 2020-12 eager JSON Pointer compilation in `JSONSchex.compile_fragment/2` inheriting the selected entry's dialect instead of the target's, enclosing resource's, or containing document's dialect. Targets without an applicable `$schema` now use the default vocabularies, avoid reusing incompatible entry `$defs` caches, and align with JIT resolution. ([#45](https://github.com/xinz/jsonschex/pull/45))
