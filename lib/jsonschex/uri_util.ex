@@ -111,6 +111,9 @@ defmodule JSONSchex.URIUtil do
   @doc """
   Returns only the fragment portion of a URI or reference, without the leading `#`.
 
+  The fragment is returned verbatim without percent-decoding or normalization;
+  an empty fragment (`"#"`) returns `nil`.
+
   ## Examples
 
       iex> JSONSchex.URIUtil.fragment("https://example.com/schema#meta")

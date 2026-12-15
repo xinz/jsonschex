@@ -145,6 +145,11 @@ Understanding how `:base_uri` and `$id` interact is crucial for correct referenc
 - Each `$id` in a nested schema updates the base URI for that subtree
 - Anchors like `$anchor` and `$dynamicAnchor` are registered under the current base URI
 
+### Fragment Encoding
+
+- **JSON Pointer fragments** (leading `/` or `%2F`/`%2f`, such as `#/$defs/a%2Fb` or `#%2F$defs%2Ffoo`) are percent-decoded once per RFC 6901 during pointer resolution.
+- **Named anchor fragments** (`$anchor`, `$dynamicAnchor`, and Draft 7 fragment `$id`s) are matched verbatim against the declared name without RFC 3986 percent-encoding normalization (for example, `#%6Fk` does not match `$anchor: "ok"`), consistent with simple string URI comparison used for `$id` and `$ref` base URIs.
+
 ### Scoping Rules
 
 When JSONSchex encounters a schema with an `$id`:
