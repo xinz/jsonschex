@@ -94,6 +94,15 @@ defmodule JSONSchex.Compiler.ECMARegex do
   @ecma_whitespace "[" <> @ecma_whitespace_class_body <> "]"
   @ecma_non_whitespace "[^" <> @ecma_whitespace_class_body <> "]"
 
+  # A negated class cannot be nested. Inline the gaps between ECMA whitespace
+  # ranges so the enclosing class still controls union and negation. Digits are
+  # already in the complement; keeping a set escape at both ends makes PCRE
+  # reject invalid range endpoints such as [a-\S] and [\S-a].
+  @ecma_non_whitespace_class_body ~S"\d\x{0}-\x{8}\x{E}-\x{1F}\x{21}-\x{9F}\x{A1}-\x{167F}" <>
+                                    ~S"\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}" <>
+                                    ~S"\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}" <>
+                                    ~S"\x{FF00}-\x{10FFFF}\d"
+
   def compile(pattern) do
     pattern
     |> translate_ecma_pattern(false, <<>>)
@@ -134,7 +143,7 @@ defmodule JSONSchex.Compiler.ECMARegex do
   end
 
   defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, true, acc) do
-    translate_ecma_pattern(rest, true, <<acc::binary, "\\S">>)
+    translate_ecma_pattern(rest, true, <<acc::binary, @ecma_non_whitespace_class_body>>)
   end
 
   defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, false, acc) do
@@ -143,6 +152,26 @@ defmodule JSONSchex.Compiler.ECMARegex do
 
   defp translate_ecma_pattern(<<?\\, c, rest::binary>>, in_class, acc) do
     translate_ecma_pattern(rest, in_class, <<acc::binary, ?\\, c>>)
+  end
+
+  # Only mixed classes need the full non-whitespace range expansion.
+  defp translate_ecma_pattern(<<"[\\S]", rest::binary>>, false, acc) do
+    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_non_whitespace>>)
+  end
+
+  defp translate_ecma_pattern(<<"[^\\S]", rest::binary>>, false, acc) do
+    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_whitespace>>)
+  end
+
+  # A set and its complement cover every character in both ECMA and PCRE.
+  defp translate_ecma_pattern(<<"[", pair::binary-size(4), "]", rest::binary>>, false, acc)
+       when pair in ["\\s\\S", "\\S\\s"] do
+    translate_ecma_pattern(rest, false, <<acc::binary, "[\\s\\S]">>)
+  end
+
+  defp translate_ecma_pattern(<<"[^", pair::binary-size(4), "]", rest::binary>>, false, acc)
+       when pair in ["\\s\\S", "\\S\\s"] do
+    translate_ecma_pattern(rest, false, <<acc::binary, "[^\\s\\S]">>)
   end
 
   defp translate_ecma_pattern(<<"[^]", rest::binary>>, false, acc) do
