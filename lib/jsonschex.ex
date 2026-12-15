@@ -82,6 +82,13 @@ defmodule JSONSchex do
   containing document. Without a new resource boundary, the containing document
   remains the pointer root.
 
+  In Draft 2020-12, a reference target uses its own `$schema`, then its owning
+  resource's `$schema`, then the containing document's `$schema`. If none is
+  declared, the default vocabularies apply. When the selected entry establishes
+  its own `$id` resource, its rules and local `$defs` inherit the document's
+  `$schema` unless the entry declares its own. An entry's dialect does not
+  affect unrelated targets in the document.
+
   ## Options
 
   - `:entry` — JSON Pointer or URI-reference style entrypoint (`#/...`, `/...`, or `path-or-uri#/...`). If it includes a base URI/path and `:base_uri` is omitted, that base is used for relative reference resolution.

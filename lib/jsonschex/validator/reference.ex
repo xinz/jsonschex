@@ -565,6 +565,7 @@ defmodule JSONSchex.Validator.Reference do
     %{context |
       source_id: schema.source_id,
       raw: schema.raw,
+      document_dialect: schema.document_dialect,
       owner_id: schema.owner_id,
       local_refs: local_refs_for(schema, context.root_schema),
       resource_defs: resource_defs,
@@ -599,7 +600,7 @@ defmodule JSONSchex.Validator.Reference do
   # A retrieval base need not be registered by $id. An empty reference still
   # belongs to the current raw root, rather than an external load or URI pointer.
   defp resolve_missing_ref("", validation_context) do
-    resolve_jit(validation_context.raw, "", validation_context)
+    resolve_jit("", validation_context)
   end
 
   defp resolve_missing_ref(ref_string, validation_context) do
@@ -614,7 +615,7 @@ defmodule JSONSchex.Validator.Reference do
         resolve_registry_base_match(validation_context, base_schema, fragment)
 
       :halt ->
-        resolve_jit(validation_context.raw, uri_to_load, validation_context)
+        resolve_jit(uri_to_load, validation_context)
     end
   end
 
@@ -641,7 +642,7 @@ defmodule JSONSchex.Validator.Reference do
     if same_owner?(base_schema, validation_context) do
       case Map.get(validation_context.local_refs, local_ref) do
         %Schema{} = target -> resolve_target({target, :local}, validation_context)
-        _ -> resolve_jit(validation_context.raw, local_ref, validation_context)
+        _ -> resolve_jit(local_ref, validation_context)
       end
     else
       updated_context =
@@ -678,14 +679,7 @@ defmodule JSONSchex.Validator.Reference do
           # Compile the pointer target against the matched resource base, but keep
           # the current validation context so reference entry records the resource
           # transition and preserves dynamic scope semantics.
-          resolve_jit(
-            base_schema.raw,
-            local_ref,
-            updated_context,
-            base_schema.source_id,
-            base_schema.owner_id,
-            origin
-          )
+          resolve_jit(local_ref, updated_context, base_schema, origin)
       end
     end
   end
@@ -996,31 +990,27 @@ defmodule JSONSchex.Validator.Reference do
     resolve_registry_base_match(validation_context, compiled_schema, fragment)
   end
 
-  # Only local pointers inherit the caller's base and owner. An explicitly
-  # supplied nil base belongs to an anonymous resource, not the caller.
-  defp resolve_jit(raw_root, pointer, context) do
-    resolve_jit(raw_root, pointer, context, context.source_id, context.owner_id, :registry)
-  end
+  # Local pointers use the active owner. A registry pointer must take its base
+  # and document dialect from the matched resource, never from the caller.
+  defp resolve_jit(pointer, context), do: resolve_jit(pointer, context, context, :registry)
 
-  defp resolve_jit(raw_root, pointer, validation_context, compile_base_uri, raw_owner_id, target_origin) do
+  defp resolve_jit(pointer, validation_context, owner, target_origin) do
+    raw_root = owner.raw
+    draft = validation_context.root_schema.draft
+
     case ExJSONPointer.resolve(raw_root, pointer) do
       {:ok, found_fragment} when is_map(found_fragment) or is_boolean(found_fragment) ->
-        {base_uri, resource} = pointer_context(
-          raw_root,
-          pointer,
-          compile_base_uri,
-          validation_context.root_schema.draft
-        )
+        {base_uri, resource} = pointer_context(raw_root, pointer, owner.source_id, draft)
         fragment_is_resource? = found_fragment === resource
-        fragment_to_compile = inherit_enclosing_dialect(found_fragment, resource, raw_root)
+        fragment_to_compile = inherit_enclosing_dialect(found_fragment, resource, owner, draft)
         opts = [
           loader: validation_context.root_schema.loader,
           base_uri: base_uri,
           format_assertion: validation_context.root_schema.format_assertion,
           content_assertion: validation_context.root_schema.content_assertion,
-          draft: validation_context.root_schema.draft
+          draft: draft
         ]
-        case Compiler.compile(fragment_to_compile, opts) do
+        case Compiler.compile_reference_target(fragment_to_compile, opts, owner.document_dialect) do
           {:ok, compiled_fragment} ->
             # A source transition must carry the owning resource, not the selected
             # leaf, so subsequent pointers resolve against the same URI and raw root.
@@ -1029,11 +1019,12 @@ defmodule JSONSchex.Validator.Reference do
             owner_id =
               if fragment_is_resource? or resource !== raw_root,
                 do: compiled_fragment.owner_id,
-                else: raw_owner_id
+                else: owner.owner_id
 
             compiled_fragment = %{
               compiled_fragment
               | raw: resource,
+                document_dialect: owner.document_dialect,
                 owner_id: owner_id,
                 local_refs: local_refs
             }
@@ -1071,14 +1062,18 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  defp inherit_enclosing_dialect(fragment, resource, raw_root)
+  defp inherit_enclosing_dialect(fragment, resource, owner, draft)
        when is_map(fragment) and not is_map_key(fragment, "$schema") do
+    # An intermediate pointer root can itself be an embedded resource.
     dialect =
-      (is_map(resource) && Map.get(resource, "$schema")) ||
-        (is_map(raw_root) && Map.get(raw_root, "$schema"))
+      case resource do
+        %{"$schema" => uri} when is_binary(uri) -> uri
+        _ when draft == "draft7" -> Map.get(owner.raw, "$schema")
+        _ -> owner.document_dialect
+      end
 
     if is_binary(dialect), do: Map.put(fragment, "$schema", dialect), else: fragment
   end
 
-  defp inherit_enclosing_dialect(fragment, _resource, _raw_root), do: fragment
+  defp inherit_enclosing_dialect(fragment, _resource, _owner, _draft), do: fragment
 end

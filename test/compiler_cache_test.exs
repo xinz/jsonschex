@@ -1,10 +1,12 @@
 defmodule JSONSchex.Test.CompilerReuse do
   use ExUnit.Case, async: true
 
-  alias JSONSchex.Types.{Error, Schema}
+  alias JSONSchex.Types.{Error, Schema, ValidationContext}
   alias JSONSchex.URIUtil
+  alias JSONSchex.Validator.Reference
 
   @root "https://example.test/root.json"
+  @standard "https://json-schema.org/draft/2020-12/schema"
   @custom "https://example.test/custom-dialect"
   @core "https://json-schema.org/draft/2020-12/vocab/core"
   @unknown "https://example.test/unknown-vocabulary"
@@ -315,6 +317,382 @@ defmodule JSONSchex.Test.CompilerReuse do
         end
       end
     end
+  end
+
+  describe "fragment scope dialects" do
+    test "sibling anchors and the document ID do not inherit the entry's format policy" do
+      target = %{"$anchor" => "static", "$dynamicAnchor" => "dynamic", "format" => "email"}
+      document = %{"$id" => @root, "format" => "email", "target" => target}
+
+      for keyword <- ["$ref", "$dynamicRef"],
+          ref <- ["#/target", @root <> "#/target", "#static", @root <> "#static", "#dynamic", @root <> "#dynamic"] do
+        entry = %{"$schema" => @standard, keyword => ref}
+        assert_format_checked(Map.put(document, "entry", entry))
+      end
+
+      for ref <- ["#", @root <> "#", @root] do
+        entry = %{"$schema" => @standard, "$ref" => ref}
+        assert_format_checked(Map.put(document, "entry", entry))
+      end
+    end
+
+    test "a core-only entry cannot supply structural cache entries for named resources" do
+      child = %{"$id" => "child.json", "$anchor" => "value", "const" => 1}
+
+      pointer = "#/entry/$defs/Child"
+
+      for ref <- [pointer, @root <> pointer, "child.json", "child.json#value"] do
+        entry = %{"$schema" => @custom, "$defs" => %{"Child" => child}, "$ref" => ref}
+        compiled = compile_entry(%{"entry" => entry})
+        assert compiled.defs["#/$defs/Child"].rules == []
+        assert_const_checked(compiled)
+      end
+    end
+
+    test "an undeclared resource and its anchors inherit the document dialect" do
+      child = %{"$id" => "child.json", "const" => 1, "target" => %{"$dynamicAnchor" => "hit", "const" => 1}}
+
+      for ref <- ["#/child", "child.json", "#/child/target", "child.json#hit"] do
+        document = %{"$schema" => @custom, "child" => child, "entry" => %{"$dynamicRef" => ref}}
+        compiled = compile_entry(document)
+        assert :ok = JSONSchex.validate(compiled, 2)
+        assert JSONSchex.valid?(compiled, 2)
+      end
+    end
+
+    test "resource-qualified and local JIT pointers retain the originating document dialect" do
+      child = %{
+        "$id" => "child.json",
+        "target" => %{"$anchor" => "hit", "const" => 1},
+        "through" => %{"$anchor" => "through", "$ref" => "#/target"}
+      }
+
+      for ref <- ["child.json#/target", "child.json#hit", "child.json#through", "child.json#/through"] do
+        document = %{"$schema" => @custom, "child" => child, "entry" => %{"$ref" => ref}}
+        compiled = compile_entry(document)
+        assert compiled.defs["https://example.test/child.json"].raw === child
+        assert :ok = JSONSchex.validate(compiled, 2)
+        assert JSONSchex.valid?(compiled, 2)
+      end
+    end
+
+    test "an intermediate pointer root is not the containing document" do
+      child = %{"$id" => "child.json", "target" => %{"$anchor" => "hit", "const" => 1}}
+      parent = %{"$id" => "parent.json", "$schema" => @custom, "child" => child}
+
+      for ref <- ["#/parent/child/target", "parent.json#/child/target", "child.json#/target", "child.json#hit"] do
+        compiled = compile_entry(%{"parent" => parent, "entry" => %{"$ref" => ref}})
+        assert_const_checked(compiled)
+      end
+    end
+
+    test "a remote pointer inherits from the loaded document, not the caller" do
+      for {caller, remote} <- [{@custom, @standard}, {@standard, @custom}] do
+        loader = fn
+          @custom -> {:ok, %{"$vocabulary" => %{@core => true}}}
+          "https://example.test/remote.json" ->
+            {:ok, %{
+              "$schema" => remote,
+              "$ref" => "child.json#/target",
+              "$defs" => %{"child" => %{"$id" => "child.json", "target" => %{"const" => 1}}}
+            }}
+        end
+
+        document = %{"$schema" => caller, "entry" => %{"$ref" => "remote.json"}}
+        assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", base_uri: @root, loader: loader)
+
+        if remote == @custom do
+          assert :ok = JSONSchex.validate(compiled, 2)
+          assert JSONSchex.valid?(compiled, 2)
+        else
+          assert_const_checked(compiled)
+        end
+      end
+    end
+
+    test "a target's own dialect takes precedence over its resource, then the document" do
+      child = %{
+        "$id" => "child.json",
+        "$schema" => @custom,
+        "inherited" => %{"$anchor" => "inherited", "const" => 1},
+        "override" => %{"$dynamicAnchor" => "override", "$schema" => @standard, "const" => 1}
+      }
+
+      for name <- ["inherited", "override"], ref <- ["#/child/" <> name, "child.json#" <> name] do
+        document = %{"$schema" => @standard, "child" => child, "entry" => %{"$ref" => ref}}
+        compiled = compile_entry(document)
+
+        if name == "inherited" do
+          assert :ok = JSONSchex.validate(compiled, 2)
+          assert JSONSchex.valid?(compiled, 2)
+        else
+          assert_const_checked(compiled)
+        end
+      end
+    end
+
+    test "the entry's own ID and anchor use the same inherited dialect as a pointer to it" do
+      entry = %{"$id" => "entry.json", "$anchor" => "entry", "const" => 1}
+      document = %{"$schema" => @custom, "entry" => entry, "other" => %{"$ref" => "#/entry"}}
+      compiled = compile_entry(document)
+      assert compiled.defs["#/entry"].rules == []
+      assert compiled.raw === entry
+      assert :ok = JSONSchex.validate(compiled, 2)
+      assert JSONSchex.valid?(compiled, 2)
+
+      for id <- ["https://example.test/entry.json", "https://example.test/entry.json#entry"] do
+        registered = Map.fetch!(compiled.defs, id)
+        assert :ok = JSONSchex.validate(registered, 2)
+        assert JSONSchex.valid?(registered, 2)
+      end
+    end
+
+    test "a resource entry's cached definitions inherit the same dialect as anchors and JIT pointers" do
+      for {dialect, rule, input} <- [{@standard, %{"format" => "email"}, "bad"}, {@custom, %{"const" => 1}, 2}],
+          keyword <- ["$ref", "$dynamicRef"],
+          ref <- ["#/$defs/v", "entry.json#/$defs/v", "#hit", "entry.json#hit", "#/other", "entry.json#/other"] do
+        entry = %{
+          "$id" => "entry.json",
+          "$defs" => %{"v" => Map.put(rule, "$anchor", "hit")},
+          "other" => rule,
+          keyword => ref
+        }
+
+        compiled = compile_entry(%{"$schema" => dialect, "entry" => entry})
+        registered = Map.fetch!(compiled.defs, "https://example.test/entry.json")
+        assert compiled.owner_id == registered.owner_id
+        assert compiled.raw === entry
+        assert Map.fetch!(compiled.local_refs, "#/$defs/v").rules == []
+        assert compiled.local_refs === registered.local_refs
+
+        for candidate <- [compiled, %{compiled | local_refs: %{}}] do
+          assert :ok = JSONSchex.validate(candidate, input)
+          assert JSONSchex.valid?(candidate, input)
+        end
+      end
+    end
+
+    test "registering a resource entry reuses its inherited dialect without reloading it" do
+      loader = fn @custom ->
+        send(self(), :loaded)
+        {:ok, %{"$vocabulary" => %{@core => true}}}
+      end
+
+      entry = %{"$id" => "entry.json", "const" => 1}
+      document = %{"$schema" => @custom, "entry" => entry}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", base_uri: @root, loader: loader)
+      assert compiled.rules == []
+      assert compiled.defs[compiled.source_id].raw === entry
+      assert_received :loaded
+      refute_received :loaded
+    end
+
+    test "an independent entry uses its own dialect or the document's, not an intermediate resource's" do
+      loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+      opts = [entry: "#/parent/entry", base_uri: @root, loader: loader]
+      entry = %{"$id" => "entry.json", "const" => 1}
+      parent = %{"$id" => "dir/parent.json", "$schema" => @standard, "entry" => entry}
+      document = %{"$schema" => @custom, "parent" => parent}
+
+      assert {:ok, inherited} = JSONSchex.compile_fragment(document, opts)
+      assert inherited.source_id == "https://example.test/dir/entry.json"
+      assert inherited.raw === entry
+      assert :ok = JSONSchex.validate(inherited, 2)
+      assert JSONSchex.valid?(inherited, 2)
+
+      explicit = put_in(document, ~w(parent entry $schema), @standard)
+      assert {:ok, overridden} = JSONSchex.compile_fragment(explicit, opts)
+      assert_const_checked(overridden)
+    end
+  end
+
+  describe "nested resources compiled through JIT" do
+    for mode <- [:schema, :fragment] do
+      test "#{mode} compilation keeps the document dialect in JIT scopes and pointers" do
+        loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+        opts = [base_uri: @root, loader: loader]
+        ref = "child.json#/$defs/extra"
+
+        for {document_uri, target_uri} <- [{nil, @custom}, {@custom, @standard}],
+            keyword <- ["$ref", "$dynamicRef"] do
+          document = nested_dialect_document(document_uri, target_uri, keyword)
+          assert {:ok, compiled} = compile_with_ref(unquote(mode), document, keyword, ref, opts)
+          assert_nested_const(compiled, document_uri)
+
+          child = Map.fetch!(compiled.defs, "https://example.test/child.json")
+          refute Map.has_key?(child.local_refs, "#/$defs/extra")
+          assert {:ok, jit, _} = Reference.resolve_ref(ref, ValidationContext.from_root_schema(compiled))
+          assert jit.document_dialect == document_uri
+          assert (rule(jit, :minimum) != nil) == (target_uri == @standard)
+
+          nested_uri = "https://example.test/nested.json"
+          expected = Map.fetch!(compiled.defs, nested_uri)
+          for target <- [Map.fetch!(jit.defs, nested_uri), Map.fetch!(jit.local_refs, "#/properties/nested")] do
+            assert target.document_dialect == document_uri
+            assert target.rules === expected.rules
+            assert_nested_const(target, document_uri)
+          end
+        end
+      end
+    end
+
+    test "a remotely loaded document supplies the JIT fallback even when it has no dialect" do
+      for {document_uri, target_uri} <- [{nil, @custom}, {@custom, @standard}] do
+        document = nested_dialect_document(document_uri, target_uri, "$ref")
+        loader = fn
+          @custom -> {:ok, %{"$vocabulary" => %{@core => true}}}
+          "https://example.test/remote.json" -> {:ok, Map.put(document, "$ref", "child.json#/$defs/extra")}
+        end
+
+        caller = %{"$schema" => target_uri, "$ref" => "https://example.test/remote.json"}
+        assert {:ok, compiled} = JSONSchex.compile(caller, loader: loader)
+        assert_nested_const(compiled, document_uri)
+      end
+    end
+  end
+
+  describe "structural $defs pointer caching across resource boundaries" do
+    for mode <- [:schema, :fragment] do
+      test "#{mode} compilation does not reuse the parent dialect for a named child" do
+        loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+        opts = [base_uri: @root, loader: loader]
+        pointer = "#/$defs/child"
+
+        for {document_uri, parent_uri} <- [{nil, @custom}, {@custom, @standard}],
+            keyword <- ["$ref", "$dynamicRef"],
+            ref <- ["child.json", "#/$defs/parent/$defs/child", "parent.json" <> pointer, "parent.json"] do
+          parent = %{
+            "$id" => "parent.json",
+            "$schema" => parent_uri,
+            "$defs" => %{"child" => %{"$id" => "child.json", "const" => 1}},
+            keyword => pointer
+          }
+          document = %{"$defs" => %{"parent" => parent}}
+          document = if document_uri, do: Map.put(document, "$schema", document_uri), else: document
+          assert {:ok, compiled} = compile_with_ref(unquote(mode), document, keyword, ref, opts)
+          assert_nested_const(compiled, document_uri)
+
+          registered = Map.fetch!(compiled.defs, "https://example.test/parent.json")
+          assert_nested_const(%{registered | local_refs: %{}}, document_uri)
+        end
+      end
+
+      test "#{mode} compilation preserves the eager child pointer when merging JIT caches" do
+        loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+        opts = [base_uri: @root, loader: loader]
+        ref = "child.json#/$defs/extra"
+
+        for {document_uri, target_uri} <- [{nil, @custom}, {@custom, @standard}],
+            keyword <- ["$ref", "$dynamicRef"] do
+          document = nested_dialect_document(document_uri, target_uri, keyword, "$defs")
+          assert {:ok, compiled} = compile_with_ref(unquote(mode), document, keyword, ref, opts)
+          assert_nested_const(compiled, document_uri)
+          assert {:ok, jit, _} = Reference.resolve_ref(ref, ValidationContext.from_root_schema(compiled))
+          eager = Map.fetch!(jit.defs, "#/$defs/nested")
+          cached = Map.fetch!(jit.local_refs, "#/$defs/nested")
+          assert cached.rules === eager.rules
+          assert_nested_const(jit, document_uri)
+          assert_nested_const(%{jit | local_refs: %{}}, document_uri)
+        end
+      end
+    end
+
+    test "a standard parent cannot disable default format checks through an escaped definition name" do
+      parent = %{
+        "$id" => "parent.json",
+        "$schema" => @standard,
+        "$defs" => %{"a/b" => %{"$id" => "child.json", "format" => "email"}},
+        "$ref" => "#/$defs/a~1b"
+      }
+      document = %{"parent" => parent, "entry" => %{"$ref" => "parent.json"}}
+      assert_format_checked(document)
+    end
+
+    test "named and eager scopes can establish the document's custom vocabulary after an anonymous entry" do
+      for explicit? <- [false, true] do
+        parent = %{
+          "$id" => "parent.json",
+          "$defs" => %{"child" => %{"$id" => "child.json", "const" => 1}},
+          "$ref" => "#/$defs/child"
+        }
+        parent = if explicit?, do: Map.put(parent, "$schema", @custom), else: parent
+        document = %{"$schema" => @custom, "parent" => parent, "entry" => %{"$ref" => "#/parent"}}
+        compiled = compile_entry(document)
+
+        for key <- ["https://example.test/parent.json", "#/parent"] do
+          registered = Map.fetch!(compiled.defs, key)
+          cached = Map.fetch!(registered.local_refs, "#/$defs/child")
+          assert cached === Map.fetch!(registered.defs, "#/$defs/child")
+          assert_nested_const(registered, @custom)
+        end
+      end
+    end
+
+    test "same-resource definitions and compatible child resources retain their structural cache" do
+      for dialect <- [nil, @custom, @standard] do
+        loader = fn @custom ->
+          send(self(), :loaded)
+          {:ok, %{"$vocabulary" => %{@core => true}}}
+        end
+        defs = %{"local" => %{"const" => 1}, "a/b" => %{"$id" => "child.json", "const" => 1}}
+        raw = if dialect, do: %{"$schema" => dialect, "$defs" => defs}, else: %{"$defs" => defs}
+        assert {:ok, compiled} = JSONSchex.compile(raw, base_uri: @root, loader: loader)
+        assert Map.fetch!(compiled.local_refs, "#/$defs/local") === Map.fetch!(compiled.defs, "#/$defs/local")
+        assert Map.fetch!(compiled.local_refs, "#/$defs/a~1b") === Map.fetch!(compiled.defs, "#/$defs/a/b")
+        if dialect == @custom, do: assert_received(:loaded)
+        refute_received :loaded
+      end
+    end
+  end
+
+  defp compile_with_ref(:schema, document, keyword, ref, opts),
+    do: JSONSchex.compile(Map.put(document, keyword, ref), opts)
+
+  defp compile_with_ref(:fragment, document, keyword, ref, opts) do
+    document = Map.put(document, "entry", %{keyword => ref})
+    JSONSchex.compile_fragment(document, [entry: "#/entry"] ++ opts)
+  end
+
+  defp nested_dialect_document(document_uri, target_uri, keyword, slot \\ "properties") do
+    # The property path isolates JIT inheritance from the structural $defs cache.
+    extra = %{
+      "$id" => "target.json",
+      "$schema" => target_uri,
+      "minimum" => 0,
+      slot => %{"nested" => %{"$id" => "nested.json", "const" => 1}},
+      keyword => "#/#{slot}/nested"
+    }
+    child = %{"$id" => "child.json", "$defs" => %{"extra" => extra}}
+    document = %{"$defs" => %{"child" => child}}
+    if document_uri, do: Map.put(document, "$schema", document_uri), else: document
+  end
+
+  defp assert_nested_const(compiled, @custom) do
+    assert :ok = JSONSchex.validate(compiled, 2)
+    assert JSONSchex.valid?(compiled, 2)
+  end
+
+  defp assert_nested_const(compiled, nil), do: assert_const_checked(compiled)
+
+  defp compile_entry(document) do
+    loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+    assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", base_uri: @root, loader: loader)
+    compiled
+  end
+
+  defp assert_format_checked(document) do
+    compiled = compile_entry(document)
+    assert :ok = JSONSchex.validate(compiled, "user@example.com")
+    assert JSONSchex.valid?(compiled, "user@example.com")
+    assert {:error, [%{rule: :format}]} = JSONSchex.validate(compiled, "bad")
+    refute JSONSchex.valid?(compiled, "bad")
+  end
+
+  defp assert_const_checked(compiled) do
+    assert :ok = JSONSchex.validate(compiled, 1)
+    assert JSONSchex.valid?(compiled, 1)
+    assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = JSONSchex.validate(compiled, 2)
+    refute JSONSchex.valid?(compiled, 2)
   end
 
   test "fragment pointers inherit the containing document's dialect, not the selected entry's" do
