@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix Draft 2020-12 dialect inheritance for fragment entries, named resources, anchors, and JSON Pointers. JIT compilation now preserves the containing document's dialect, and cached `$defs` no longer apply incompatible parent vocabularies across `$id` boundaries. Recompile any persisted schemas after upgrading. ([#49](https://github.com/xinz/jsonschex/pull/49))
+
 Fix `JSONSchex.bundle_fragment/2` for Draft 7 so bundled schemas resolve fragment `$id` targets and local JSON Pointers against the correct resources without activating ignored `$ref` siblings. Generated resources now use `definitions` for Draft 7 and continue to use `$defs` for Draft 2020-12. ([#48](https://github.com/xinz/jsonschex/pull/48))
 
 Fix `\S` inside character classes in `pattern` and `patternProperties` for Draft 7 and Draft 2020-12. `\S` now follows ECMA-262 Unicode whitespace rules both inside and outside character classes, and common forms such as `[\s\S]` avoid unnecessary range expansion. ([#47](https://github.com/xinz/jsonschex/pull/47))
