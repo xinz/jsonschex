@@ -435,12 +435,73 @@ defmodule JSONSchex.Test.CompilerReuse do
       document = %{"$schema" => @custom, "entry" => entry, "other" => %{"$ref" => "#/entry"}}
       compiled = compile_entry(document)
       assert compiled.defs["#/entry"].rules == []
+      assert compiled.raw === entry
+      assert :ok = JSONSchex.validate(compiled, 2)
+      assert JSONSchex.valid?(compiled, 2)
 
       for id <- ["https://example.test/entry.json", "https://example.test/entry.json#entry"] do
         registered = Map.fetch!(compiled.defs, id)
         assert :ok = JSONSchex.validate(registered, 2)
         assert JSONSchex.valid?(registered, 2)
       end
+    end
+
+    test "a resource entry's cached definitions inherit the same dialect as anchors and JIT pointers" do
+      for {dialect, rule, input} <- [{@standard, %{"format" => "email"}, "bad"}, {@custom, %{"const" => 1}, 2}],
+          keyword <- ["$ref", "$dynamicRef"],
+          ref <- ["#/$defs/v", "entry.json#/$defs/v", "#hit", "entry.json#hit", "#/other", "entry.json#/other"] do
+        entry = %{
+          "$id" => "entry.json",
+          "$defs" => %{"v" => Map.put(rule, "$anchor", "hit")},
+          "other" => rule,
+          keyword => ref
+        }
+
+        compiled = compile_entry(%{"$schema" => dialect, "entry" => entry})
+        registered = Map.fetch!(compiled.defs, "https://example.test/entry.json")
+        assert compiled.owner_id == registered.owner_id
+        assert compiled.raw === entry
+        assert Map.fetch!(compiled.local_refs, "#/$defs/v").rules == []
+        assert compiled.local_refs === registered.local_refs
+
+        for candidate <- [compiled, %{compiled | local_refs: %{}}] do
+          assert :ok = JSONSchex.validate(candidate, input)
+          assert JSONSchex.valid?(candidate, input)
+        end
+      end
+    end
+
+    test "registering a resource entry reuses its inherited dialect without reloading it" do
+      loader = fn @custom ->
+        send(self(), :loaded)
+        {:ok, %{"$vocabulary" => %{@core => true}}}
+      end
+
+      entry = %{"$id" => "entry.json", "const" => 1}
+      document = %{"$schema" => @custom, "entry" => entry}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(document, entry: "#/entry", base_uri: @root, loader: loader)
+      assert compiled.rules == []
+      assert compiled.defs[compiled.source_id].raw === entry
+      assert_received :loaded
+      refute_received :loaded
+    end
+
+    test "an independent entry uses its own dialect or the document's, not an intermediate resource's" do
+      loader = fn @custom -> {:ok, %{"$vocabulary" => %{@core => true}}} end
+      opts = [entry: "#/parent/entry", base_uri: @root, loader: loader]
+      entry = %{"$id" => "entry.json", "const" => 1}
+      parent = %{"$id" => "dir/parent.json", "$schema" => @standard, "entry" => entry}
+      document = %{"$schema" => @custom, "parent" => parent}
+
+      assert {:ok, inherited} = JSONSchex.compile_fragment(document, opts)
+      assert inherited.source_id == "https://example.test/dir/entry.json"
+      assert inherited.raw === entry
+      assert :ok = JSONSchex.validate(inherited, 2)
+      assert JSONSchex.valid?(inherited, 2)
+
+      explicit = put_in(document, ~w(parent entry $schema), @standard)
+      assert {:ok, overridden} = JSONSchex.compile_fragment(explicit, opts)
+      assert_const_checked(overridden)
     end
   end
 

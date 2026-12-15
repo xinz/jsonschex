@@ -179,9 +179,10 @@ defmodule JSONSchex.Compiler do
   defp compile_root_with_draft(raw_schema, context_document, init_base, scope_mode, ctx) do
     loader = ctx.loader
     {entry_base, pointer_root} = entry_context(context_document, init_base, scope_mode, ctx.draft)
+    dialect_schema = entry_dialect_schema(raw_schema, pointer_root, ctx.document_dialect)
 
     with :ok <- validate_required_vocabularies(raw_schema, ctx.draft),
-         {:ok, root_vocabs} <- resolve_dialect(raw_schema, loader, @default_vocabs_list, ctx.draft),
+         {:ok, root_vocabs} <- resolve_dialect(dialect_schema, loader, @default_vocabs_list, ctx.draft),
          {:ok, root_compiled} <- compile_schema_node(raw_schema, entry_base, root_vocabs, ctx) do
       {global_scopes, explicit_refs, resources} = scan_context(context_document, init_base, scope_mode, ctx.draft)
       scope_cache = if map_size(global_scopes) == 0, do: %{}, else: Cache.build(root_compiled)
@@ -211,9 +212,8 @@ defmodule JSONSchex.Compiler do
               source = dialect_source(Map.fetch!(resources, id).raw, context_document)
               {target, fallback} = dialect_inputs(sub_raw, source, compiled_root, ctx.draft)
 
-              # A fragment may share its owner's URI, or inherit a dialect when
-              # addressed by its own ID. Neither permits unconditional root reuse.
-              if id == root_compiled.source_id and sub_raw === raw_schema and target === sub_raw do
+              # Sharing a URI does not guarantee the same node or inherited dialect.
+              if id == root_compiled.source_id and sub_raw === raw_schema and target === dialect_schema do
                 {:cont, Map.put(acc_defs, id, root_compiled)}
               else
                 with :ok <- validate_required_vocabularies(sub_raw, ctx.draft),
@@ -367,6 +367,13 @@ defmodule JSONSchex.Compiler do
 
   defp entry_context(context_document, init_base, _scope_mode, _draft),
     do: {init_base, context_document}
+
+  # An entry that establishes its own resource also owns its structural pointer
+  # cache. Inherit the document dialect for compilation only, keeping raw intact.
+  defp entry_dialect_schema(%{"$id" => _} = entry, entry, uri) when is_binary(uri),
+    do: Map.put_new(entry, "$schema", uri)
+
+  defp entry_dialect_schema(entry, _pointer_root, _uri), do: entry
 
   # Modes describe the discovery scope: a schema tree or its containing document.
   # The document path marks the selected schema, not the limit of discovery.

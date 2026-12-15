@@ -84,8 +84,10 @@ defmodule JSONSchex do
 
   In Draft 2020-12, a reference target uses its own `$schema`, then its owning
   resource's `$schema`, then the containing document's `$schema`. If none is
-  declared, the default vocabularies apply. A dialect declared only on the
-  selected entry does not affect unrelated targets in the document.
+  declared, the default vocabularies apply. When the selected entry establishes
+  its own `$id` resource, its rules and local `$defs` inherit the document's
+  `$schema` unless the entry declares its own. An entry's dialect does not
+  affect unrelated targets in the document.
 
   ## Options
 
