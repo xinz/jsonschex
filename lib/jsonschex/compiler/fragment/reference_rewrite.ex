@@ -1,21 +1,27 @@
 defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   @moduledoc false
 
+  alias JSONSchex.Compiler.Fragment.PointerRoutes
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
 
   # Rewriting runs only after discovery. It never loads or registers resources.
-  defstruct [:draft, :redirects, :relocations, :context_slot, pointers: %{}, route: %{}]
+  defstruct [:draft, :redirects, :relocations, :context_slot, pointers: %{}, route: %{}, targets: %{}]
 
   @type relocations :: %{optional(String.t()) => %{slot: String.t(), keys: [String.t()], root?: boolean()}}
 
-  @spec new(map(), relocations()) :: %__MODULE__{}
-  def new(graph, relocations) do
+  @spec new(map(), relocations(), map()) :: %__MODULE__{}
+  def new(graph, relocations, entry) do
     redirects = Map.reject(graph.base_aliases, fn {base, target} -> base == target end)
     plan = %__MODULE__{draft: graph.draft, redirects: redirects, relocations: relocations}
 
     if graph.draft == "draft7" and (map_size(redirects) > 0 or map_size(relocations) > 0) do
-      %{plan | pointers: pointer_routes(graph.visited_refs, redirects)}
+      {routes, targets} =
+        PointerRoutes.build(graph, redirects, entry, fn base, fragment ->
+          relocate_pointer(fragment, Map.get(relocations, base)) != fragment
+        end)
+
+      %{plan | pointers: routes, targets: targets}
     else
       plan
     end
@@ -34,26 +40,6 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
         if Enum.any?(keys, &Map.has_key?(routes, &1)), do: slot
       nil -> nil
     end
-  end
-
-  # Only an explicitly reached pointer can turn instance data into a schema.
-  # Index the selected paths by resource so unrelated examples stay untouched.
-  defp pointer_routes(refs, redirects) do
-    Enum.reduce(refs, %{}, fn {{uri, _scope}, _}, routes ->
-      {base, fragment} = URIUtil.split_fragment(uri)
-
-      with true <- URIUtil.pointer_fragment?(fragment),
-           {:ok, tokens} <- ExJSONPointer.decode_path("#" <> fragment) do
-        add_route(routes, [Map.get(redirects, base, base) | tokens])
-      else
-        _ -> routes
-      end
-    end)
-  end
-
-  defp add_route(routes, []), do: Map.put(routes, :selected, true)
-  defp add_route(routes, [key | rest]) do
-    Map.put(routes, key, add_route(Map.get(routes, key, %{}), rest))
   end
 
   def resource(value, base, plan, role, path \\ nil)
@@ -85,6 +71,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   end
 
   defp merge_routes(route, route), do: route
+
   defp merge_routes(left, right) do
     Map.merge(left, right, fn _key, a, b -> merge_routes(a, b) end)
   end
@@ -105,7 +92,10 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   def rewrite(data, base, plan, :instance, _) when is_map(data) do
     parent = ResourceContext.effective_base(data, base, plan.draft)
-    Map.new(data, fn {key, value} -> {key, rewrite(value, parent, child(plan, key), :instance)} end)
+
+    data
+    |> Map.new(fn {key, value} -> {key, rewrite(value, parent, child(plan, key), :instance)} end)
+    |> put_copies(parent, plan)
   end
 
   def rewrite(entries, base, plan, role, path) when SchemaTraversal.is_named_map(role, entries, path) do
@@ -138,13 +128,14 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   def rewrite(list, base, plan, role, path) when is_list(list) do
     path = SchemaTraversal.list_path(list, path)
     routes =
-      plan.route
-      |> Map.delete(:selected)
-      |> Enum.reduce(%{}, fn {token, route}, acc ->
-        case SchemaTraversal.list_path(list, [token]) do
-          [index] -> Map.update(acc, index, route, &merge_routes(&1, route))
-          _ -> acc
-        end
+      Enum.reduce(plan.route, %{}, fn
+        {token, route}, acc when is_binary(token) ->
+          case SchemaTraversal.list_path(list, [token]) do
+            [index] -> Map.update(acc, index, route, &merge_routes(&1, route))
+            _ -> acc
+          end
+
+        _, acc -> acc
       end)
 
     Enum.with_index(list, fn value, index ->
@@ -173,25 +164,53 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
         {"$dynamicRef", rewrite_ref(ref, base, plan)}
 
       {key, value} ->
-        if ref_object? or (schema? and SchemaTraversal.instance_annotation?(key, value)) do
-          {key, rewrite(value, base, child(plan, key), :instance)}
-        else
-          child_role = SchemaTraversal.document_child_role(role, schema?, key, value)
-          rest = SchemaTraversal.child_path(path, key)
-          {key, rewrite(value, base, child(plan, key), child_role, rest)}
+        cond do
+          schema? and SchemaTraversal.instance_annotation?(key, value) ->
+            {key, value}
+          ref_object? ->
+            {key, rewrite(value, base, child(plan, key), :instance)}
+          true ->
+            child_role = SchemaTraversal.document_child_role(role, schema?, key, value)
+            rest = SchemaTraversal.child_path(path, key)
+            {key, rewrite(value, base, child(plan, key), child_role, rest)}
         end
     end)
+    |> put_copies(base, plan)
   end
+
+  # A copy starts off the owner's route, but its nested $id resources still
+  # need the complete pointer plan to mount their own executable targets.
+  defp put_copies(schema, base, %{route: %{copies: copies}} = plan) do
+    plan = %{plan | route: %{}, context_slot: nil}
+    Enum.reduce(copies, schema, fn {slot, raw}, acc ->
+      Map.put(acc, slot, rewrite(raw, base, plan, :schema))
+    end)
+  end
+
+  defp put_copies(schema, _base, _plan), do: schema
 
   defp rewrite_ref(ref, current_base, plan) do
     {base, fragment} = URIUtil.split_fragment(URIUtil.resolve(current_base, ref))
     target = Map.get(plan.redirects, base, base)
-    pointer = relocate_pointer(fragment, Map.get(plan.relocations, target))
+    pointer =
+      fragment
+      |> executable_pointer(target, plan.targets)
+      |> relocate_pointer(Map.get(plan.relocations, target))
 
     cond do
       target != base -> URIUtil.join_fragment(target, pointer)
       pointer != fragment -> URIUtil.join_fragment(URIUtil.base(ref), pointer)
       true -> ref
+    end
+  end
+
+  defp executable_pointer(fragment, _base, targets) when map_size(targets) == 0, do: fragment
+  defp executable_pointer(fragment, base, targets) do
+    with true <- URIUtil.pointer_fragment?(fragment),
+         {:ok, tokens} <- ExJSONPointer.decode_path("#" <> fragment) do
+      Map.get(targets, {base, tokens}, fragment)
+    else
+      _ -> fragment
     end
   end
 

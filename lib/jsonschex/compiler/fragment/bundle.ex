@@ -67,7 +67,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     reached = reached_bases(graph)
     {relocations, hidden} = layout.plan(document, base_uri, context, entry, graph.external_resources, reached)
 
-    rewrite = ReferenceRewrite.new(graph, relocations)
+    rewrite = ReferenceRewrite.new(graph, relocations, entry)
     assembly = %{layout: layout, rewrite: rewrite, entry_slot: ReferenceRewrite.entry_slot(rewrite, context.entry_base)}
     resources = promote_resources(graph, hidden)
 

@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix a Draft 7 regression in `JSONSchex.bundle_fragment/2` that could cause bundled schemas to accept invalid input or reject valid input. Bundling now preserves the original `const`, `enum`, `default`, and `examples` values when JSON Pointers select their contents as schemas, while still rewriting references inside nested `$id` resources. Regenerate affected bundles from their original source documents. ([#51](https://github.com/xinz/jsonschex/pull/51))
+
 Fix a Draft 7 regression in `JSONSchex.bundle_fragment/2` that could cause validation to skip constraints or recurse indefinitely. Bundling a nested entry now preserves references to the original resource root and resolves cross-resource JSON Pointers even when the entry has a fragment `$id`. Regenerate affected bundles from their original source documents. ([#50](https://github.com/xinz/jsonschex/pull/50))
 
 Fix Draft 2020-12 dialect inheritance for fragment entries, named resources, anchors, and JSON Pointers. JIT compilation now preserves the containing document's dialect, and cached `$defs` no longer apply incompatible parent vocabularies across `$id` boundaries. Recompile any persisted schemas after upgrading. ([#49](https://github.com/xinz/jsonschex/pull/49))

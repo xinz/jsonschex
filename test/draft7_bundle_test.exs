@@ -305,6 +305,350 @@ defmodule JSONSchex.Test.Draft7Bundle do
     end
   end
 
+  describe "explicit pointers into instance values" do
+    test "const and enum compare the original value while its schema reference follows relocation" do
+      original = %{"$ref" => "#/properties/v"}
+      opts = [entry: "#/definitions/E", draft: "draft7"]
+
+      for {keyword, literal, suffix, rule} <- [{"const", original, "", :const}, {"enum", [original], "/0", :enum}] do
+        target = %{
+          keyword => literal,
+          "allOf" => [%{"$ref" => "#/properties/t/" <> keyword <> suffix}]
+        }
+
+        doc = %{
+          "properties" => %{"v" => true, "t" => target},
+          "definitions" => %{"E" => %{"$ref" => "#/properties/t"}}
+        }
+
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        [%{"$ref" => pointer}] = bundle["allOf"]
+        assert {:ok, bundled_target} = ExJSONPointer.resolve(bundle, pointer)
+        assert bundled_target[keyword] === literal
+        [%{"$ref" => executable}] = bundled_target["allOf"]
+        assert {:ok, %{"$ref" => moved} = rewritten} = ExJSONPointer.resolve(bundle, executable)
+        refute rewritten == original
+        assert {:ok, true} = ExJSONPointer.resolve(bundle, moved)
+
+        for compiled <- compile_both(doc, opts) do
+          assert :ok = JSONSchex.validate(compiled, original)
+          assert JSONSchex.valid?(compiled, original)
+          assert {:error, [%{rule: ^rule, context: %{contrast: ^literal}}]} = JSONSchex.validate(compiled, rewritten)
+          refute JSONSchex.valid?(compiled, rewritten)
+        end
+      end
+    end
+
+    test "a pointer crossing ignored ref siblings does not rewrite the original const" do
+      original = %{"$ref" => "#/definitions/v"}
+      doc = %{
+        "$ref" => "#/definitions/t/const",
+        "definitions" => %{"t" => %{"const" => original}, "v" => %{"const" => 1}}
+      }
+
+      opts = [entry: "#", draft: "draft7"]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert Enum.any?(Map.values(bundle), fn
+        %{"definitions" => %{"t" => %{"const" => ^original}}} -> true
+        _ -> false
+      end)
+      assert_parity(doc, opts)
+    end
+
+    test "a chain of executable literals preserves both values independently" do
+      original = %{"$ref" => "#/default"}
+      link = %{"$ref" => "#/properties/v"}
+      doc = %{
+        "default" => link,
+        "properties" => %{
+          "v" => true,
+          "t" => %{"const" => original, "allOf" => [%{"$ref" => "#/properties/t/const"}]}
+        },
+        "entry" => %{"$ref" => "#/properties/t"}
+      }
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      [ref] = bundle["allOf"]
+      target = pointer_target(bundle, ref)
+      assert target["const"] === original
+      assert Enum.any?(Map.values(bundle), &match?(%{"default" => ^link}, &1))
+      for compiled <- compile_both(doc, @opts) do
+        assert :ok = JSONSchex.validate(compiled, original)
+        assert JSONSchex.valid?(compiled, original)
+        assert {:error, [%{rule: :const, context: %{contrast: ^original}}]} = JSONSchex.validate(compiled, link)
+        refute JSONSchex.valid?(compiled, link)
+      end
+    end
+
+    test "unchanged literal chains and cycles do not create executable copies" do
+      original = %{"$ref" => "#/definitions/d/default"}
+      target = %{"const" => original, "allOf" => [%{"$ref" => "#/definitions/t/const"}]}
+      defs = %{"t" => target, "d" => %{"default" => %{"$ref" => "#/definitions/value"}}, "value" => true}
+      doc = %{"required" => ["tag"], "entry" => %{"$ref" => "#/definitions/t"}, "definitions" => defs}
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      assert bundle["definitions"] === defs
+      for compiled <- compile_both(doc, @opts), do: assert(JSONSchex.valid?(compiled, original))
+
+      # Inspect the layout only: this cycle has no terminating validation branch.
+      cyclic = put_in(doc, ~w(definitions d default $ref), "#/definitions/t/const")
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(cyclic, @opts)
+      assert bundle["definitions"] === cyclic["definitions"]
+    end
+
+    test "positive and negative array indices share one executable target" do
+      link = %{"$ref" => "#/properties/x"}
+      for {field, value, pointers} <- [
+            {"allOf", [%{"const" => link}], ["#/allOf/0/const", "#/allOf/-1/const"]},
+            {"examples", [link], ["#/examples/0", "#/examples/-1"]}
+          ] do
+        doc = %{
+          field => value,
+          "properties" => %{"x" => %{"const" => 1}},
+          "entry" => %{"allOf" => Enum.map(pointers, &%{"$ref" => &1})}
+        }
+
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+        assert [ref, ref] = bundle["allOf"]
+        assert pointer_target(bundle, pointer_target(bundle, ref)) == %{"const" => 1}
+        for compiled <- compile_both(doc, @opts) do
+          assert :ok = JSONSchex.validate(compiled, 1)
+          assert JSONSchex.valid?(compiled, 1)
+          assert {:error, [first, second]} = JSONSchex.validate(compiled, 2)
+          assert %{rule: :const, context: %{contrast: 1}} = first
+          assert first == second
+          refute JSONSchex.valid?(compiled, 2)
+        end
+      end
+    end
+
+    test "a copied root literal alone does not expose the displaced slot on the context copy" do
+      tree = %{
+        "$id" => "tree.json",
+        "default" => %{"$ref" => "remote.json"},
+        "entry" => %{"$ref" => "#/default"}
+      }
+      doc = %{"$id" => @base, "definitions" => %{"tree" => tree}}
+      loader = fn "https://e.test/remote.json" ->
+        {:ok, %{document: %{"const" => 1}, base_uri: "https://cdn.test/value.json"}}
+      end
+      opts = [entry: "#/definitions/tree/entry", draft: "draft7", loader: loader]
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      context_tree = get_in(bundle, ~w(definitions jsonschex_context_document definitions tree))
+      [ref] = bundle["allOf"]
+      assert pointer_target(context_tree, ref) == %{"$ref" => "https://cdn.test/value.json"}
+      assert map_size(context_tree) == map_size(tree) + 1
+      assert_parity(doc, opts)
+    end
+
+    test "a nested resource rewrites an explicitly selected extension without changing the literal" do
+      inner = %{"$id" => "inner.json", "x" => %{"$ref" => "v"}, "allOf" => [%{"$ref" => "#/x"}]}
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default"}]}
+      opts = nested_redirect_opts()
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["default"] === inner
+      assert_parity(doc, opts)
+    end
+
+    test "const still compares the original nested resource when its extension is redirected" do
+      inner = %{"$id" => "inner.json", "x" => %{"$ref" => "v"}, "allOf" => [%{"$ref" => "#/x"}]}
+      doc = %{"$id" => @base, "const" => inner, "allOf" => [%{"$ref" => "#/const"}]}
+      opts = nested_redirect_opts(inner)
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["const"] === inner
+      [ref] = bundle["allOf"]
+      rewritten = pointer_target(bundle, ref)
+      assert rewritten["x"] == %{"$ref" => "https://cdn.test/v"}
+      for compiled <- compile_both(doc, opts) do
+        assert :ok = JSONSchex.validate(compiled, inner)
+        assert JSONSchex.valid?(compiled, inner)
+        refute JSONSchex.valid?(compiled, rewritten)
+      end
+    end
+
+    test "not cannot accept a match through a nested resource's redirected extension" do
+      inner = %{"$id" => "inner.json", "x" => %{"$ref" => "v"}, "allOf" => [%{"$ref" => "#/x"}]}
+      doc = %{"$id" => @base, "default" => inner, "not" => %{"$ref" => "#/default"}}
+
+      for compiled <- compile_both(doc, nested_redirect_opts()) do
+        assert {:error, [%{rule: :not}]} = JSONSchex.validate(compiled, 1)
+        refute JSONSchex.valid?(compiled, 1)
+        assert :ok = JSONSchex.validate(compiled, 2)
+        assert JSONSchex.valid?(compiled, 2)
+      end
+    end
+
+    test "a nested resource rewrites only explicitly selected ref siblings" do
+      link = %{"$ref" => "v"}
+      property = %{"$ref" => "#/properties/p/x", "x" => link, "ignored" => link}
+      inner = %{
+        "$id" => "inner.json",
+        "properties" => %{"p" => property},
+        "allOf" => [%{"$ref" => "#/properties/p"}]
+      }
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default"}]}
+      opts = nested_redirect_opts()
+
+      assert_parity(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["default"] === inner
+      [ref] = bundle["allOf"]
+      copy = pointer_target(bundle, ref)
+      assert get_in(copy, ~w(properties p ignored)) === link
+    end
+
+    test "an outside caller can select a literal owned by a nested resource" do
+      inner = %{"$id" => "inner.json", "default" => %{"$ref" => "v"}}
+      doc = %{
+        "$id" => @base,
+        "default" => inner,
+        "allOf" => [%{"$ref" => "#/default"}, %{"$ref" => "inner.json#/default"}]
+      }
+      opts = nested_redirect_opts()
+
+      assert_parity(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["default"] === inner
+      [outer_ref, inner_ref] = bundle["allOf"]
+      copy = pointer_target(bundle, outer_ref)
+      assert copy["default"] === inner["default"]
+      assert pointer_target(copy, inner_ref) == %{"$ref" => "https://cdn.test/v"}
+    end
+
+    test "an ordinary pointer keeps its address when only its target's contents change" do
+      inner = %{"$id" => "inner.json", "x" => %{"$ref" => "v"}}
+      caller = %{"$ref" => "inner.json#/x"}
+      doc = %{
+        "$id" => @base,
+        "default" => inner,
+        "examples" => [caller],
+        "allOf" => [%{"$ref" => "#/default"}, %{"$ref" => "#/examples/0"}]
+      }
+      opts = nested_redirect_opts()
+
+      assert_parity(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert [_, %{"$ref" => "#/examples/0"}] = bundle["allOf"]
+      assert bundle["examples"] === [caller]
+    end
+
+    test "unselected extensions and ignored siblings do not force a nested copy" do
+      link = %{"$ref" => "v"}
+      inner = %{
+        "$id" => "inner.json",
+        "x" => %{"$ref" => "#/y", "ignored" => link},
+        "y" => true,
+        "unselected" => link,
+        "allOf" => [%{"$ref" => "#/x"}]
+      }
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default"}, link]}
+      opts = nested_redirect_opts()
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert [%{"$ref" => "#/default"}, %{"$ref" => "https://cdn.test/v"}] = bundle["allOf"]
+      assert bundle["default"] === inner
+      assert_parity(doc, opts)
+    end
+
+    test "an executable literal mounts rewritten pointers in its own resource" do
+      opts = nested_redirect_opts()
+
+      for refs <- [[%{"$ref" => "#/default"}], [%{"$ref" => "#/default"}, %{"$ref" => "v"}]] do
+        inner = %{"$id" => "inner.json", "default" => %{"$ref" => "v"}, "allOf" => refs}
+        doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default"}]}
+
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert bundle["default"] === inner
+        for compiled <- compile_both(doc, opts) do
+          assert :ok = JSONSchex.validate(compiled, 1)
+          assert JSONSchex.valid?(compiled, 1)
+          assert {:error, errors} = JSONSchex.validate(compiled, 2)
+          assert length(errors) == length(refs)
+          assert Enum.all?(errors, &match?(%{rule: :const, context: %{contrast: 1}}, &1))
+          refute JSONSchex.valid?(compiled, 2)
+        end
+      end
+    end
+
+    test "an unchanged target needs no copy even if the containing keyword moves" do
+      value = %{"$ref" => "#/definitions/value"}
+      doc = %{
+        "definitions" => %{"value" => %{"const" => 1}},
+        "default" => value,
+        "entry" => %{"$ref" => "#/default"}
+      }
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      [ref] = bundle["allOf"]
+      assert String.ends_with?(ref["$ref"], "/default")
+      assert pointer_target(bundle, ref) == value
+      assert_parity(doc, @opts)
+    end
+
+    test "an encoded pointer distinguishes the property named const from its literal keyword" do
+      original = %{"$ref" => "#/properties/v"}
+      target = %{"const" => original, "allOf" => [%{"$ref" => "#%2Fproperties%2Fconst%2Fconst"}]}
+      doc = %{
+        "properties" => %{"const" => target, "v" => true},
+        "entry" => %{"$ref" => "#/properties/const"}
+      }
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      [ref] = bundle["allOf"]
+      assert pointer_target(bundle, ref)["const"] === original
+      for compiled <- compile_both(doc, @opts) do
+        assert :ok = JSONSchex.validate(compiled, original)
+        assert JSONSchex.valid?(compiled, original)
+      end
+    end
+
+    test "multiple targets avoid caller keys and retain the base inherited inside a literal" do
+      value = %{
+        "$id" => "dir/owner.json",
+        "selected" => %{"allOf" => [%{"$ref" => "a"}, %{"$ref" => "b"}]}
+      }
+      doc = %{
+        "jsonschex_target_0" => "caller",
+        "default" => value,
+        "examples" => [%{"$ref" => "c"}],
+        "allOf" => [%{"$ref" => "#/default/selected"}, %{"$ref" => "#/examples/0"}]
+      }
+      loader = fn
+        "https://e.test/dir/a" -> {:ok, %{document: %{"const" => 1}, base_uri: "https://cdn.test/a"}}
+        "https://e.test/dir/b" -> {:ok, true}
+        "https://e.test/c" -> {:ok, %{document: true, base_uri: "https://cdn.test/c"}}
+      end
+
+      opts = [entry: "#", base_uri: @base, draft: "draft7", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["jsonschex_target_0"] == "caller"
+      assert bundle["default"] === value
+      assert bundle["examples"] === doc["examples"]
+      [first, second] = bundle["allOf"]
+      refute first == second
+      assert_parity(doc, opts)
+    end
+
+    test "default and examples keep selected and unselected values intact across redirects" do
+      link = %{"$ref" => "value.json"}
+      loader = fn "https://e.test/value.json" ->
+        {:ok, %{document: %{"const" => 1}, base_uri: "https://cdn.test/value.json"}}
+      end
+
+      opts = [entry: "#", base_uri: @base, draft: "draft7", loader: loader]
+      for {key, value, path} <- [{"default", %{"selected" => link, "data" => link}, "selected"},
+                                 {"examples", [link, link], "-1"}] do
+        doc = %{key => value, "allOf" => [%{"$ref" => "#/" <> key <> "/" <> path}]}
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert bundle[key] === value
+        assert_parity(doc, opts)
+      end
+    end
+  end
+
   test "only explicitly referenced annotation data follows displaced pointer targets" do
     link = %{"$ref" => "#/definitions/x"}
     doc = %{
@@ -316,14 +660,13 @@ defmodule JSONSchex.Test.Draft7Bundle do
     opts = Keyword.put(@opts, :entry, "#")
     assert_parity(doc, opts)
     assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
-    assert {:ok, raw} = ExJSONPointer.resolve(bundle, "#/jsonschex_raw_0/default/data")
-    assert raw == link
+    assert Enum.any?(Map.values(bundle), &match?(%{"default" => %{"selected" => ^link, "data" => ^link}}, &1))
 
     for index <- ["1", "-1"] do
       array_doc = %{"$ref" => "#/examples/" <> index, "examples" => [link, link], "definitions" => doc["definitions"]}
       assert_parity(array_doc, opts)
       assert {:ok, array_bundle} = JSONSchex.bundle_fragment(array_doc, opts)
-      assert [^link, _] = get_in(array_bundle, ~w(jsonschex_raw_0 examples))
+      assert Enum.any?(Map.values(array_bundle), &match?(%{"examples" => [^link, ^link]}, &1))
     end
   end
 
@@ -557,13 +900,14 @@ defmodule JSONSchex.Test.Draft7Bundle do
     }
 
     assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
-    assert get_in(bundle, ~w(definitions frag default selected)) == link
+    assert bundle["definitions"]["frag"]["default"] == %{"selected" => link, "explicit" => explicit}
+    assert bundle["definitions"]["other"]["default"] == %{"selected" => link}
 
-    assert get_in(bundle, ~w(definitions frag default explicit)) ==
-             %{"$ref" => @base <> "#/jsonschex_raw_0/properties/y"}
-
-    assert get_in(bundle, ~w(definitions other default selected)) ==
-             %{"$ref" => @base <> "#/jsonschex_raw_0/properties/x"}
+    [other_ref, frag_ref] = bundle["allOf"]
+    other_target = pointer_target(bundle["definitions"]["other"], other_ref)
+    frag_target = pointer_target(bundle, frag_ref)
+    assert pointer_target(bundle, other_target) == %{"const" => 1}
+    assert pointer_target(bundle, frag_target) == %{"type" => "integer"}
 
     assert_parity(doc, @opts)
   end
@@ -583,7 +927,9 @@ defmodule JSONSchex.Test.Draft7Bundle do
     opts = Keyword.put(@opts, :loader, loader)
     assert_parity(doc, opts)
     assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
-    assert get_in(bundle, ~w(definitions child default selected $ref)) == "https://cdn.test/value.json"
+    assert bundle["definitions"]["child"]["default"] == child["default"]
+    [ref] = bundle["allOf"]
+    assert pointer_target(bundle["definitions"]["child"], ref) == %{"$ref" => "https://cdn.test/value.json"}
     assert bundle["definitions"]["ignored"] == ignored
   end
 
@@ -601,9 +947,11 @@ defmodule JSONSchex.Test.Draft7Bundle do
     }
 
     assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
-    [example] = get_in(bundle, ~w(definitions child examples))
-    moved = %{"$ref" => @base <> "#/jsonschex_raw_0/properties/x"}
-    assert example == %{"parent" => moved, "child" => moved, "data" => link}
+    assert bundle["definitions"]["child"]["examples"] == child["examples"]
+    [parent_ref, child_ref] = bundle["allOf"]
+    moved = pointer_target(bundle, parent_ref)
+    assert pointer_target(bundle["definitions"]["child"], child_ref) == moved
+    assert pointer_target(bundle, moved) == %{"const" => 1}
     for compiled <- compile_both(doc, @opts) do
       assert :ok = JSONSchex.validate(compiled, 1)
       refute JSONSchex.valid?(compiled, 2)
@@ -912,6 +1260,21 @@ defmodule JSONSchex.Test.Draft7Bundle do
         Process.demonitor(monitor, [:flush])
         flunk("Validation did not terminate within 1 second")
     end
+  end
+
+  defp nested_redirect_opts(value \\ 1) do
+    loader = fn "https://e.test/v" ->
+      {:ok, %{document: %{"const" => value}, base_uri: "https://cdn.test/v"}}
+    end
+
+    [entry: "#", draft: "draft7", loader: loader]
+  end
+
+  # Follow generated pointers without depending on the layout's storage keys.
+  defp pointer_target(resource, %{"$ref" => ref}) do
+    [_, fragment] = String.split(ref, "#", parts: 2)
+    assert {:ok, target} = ExJSONPointer.resolve(resource, "#" <> fragment)
+    target
   end
 
   defp fragment_entry_document(properties) do
