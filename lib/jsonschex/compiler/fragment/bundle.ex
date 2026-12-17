@@ -554,8 +554,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp reachable_target(resolved, state) do
     case find_target(resolved, state) do
-      {:ok, target, target_base} ->
-        {:ok, target, target_base, state}
+      {:ok, _, _, _} = found ->
+        found
 
       {:embedded_anchor, base, target, target_base} ->
         state = register_embedded_owner(state, base)
@@ -567,9 +567,12 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       {nil, base} ->
         with {:ok, state} <- resolve_unindexed_resource(base, state) do
           case find_target(resolved, state) do
-            {:ok, target, target_base} -> {:ok, target, target_base, state}
-            {:ambiguous_anchor, anchor_uri, candidate_count} -> ambiguous_anchor_error(anchor_uri, candidate_count)
-            _ -> {:ok, nil, nil, state}
+            {:ok, _, _, _} = found ->
+              found
+            {:ambiguous_anchor, anchor_uri, candidate_count} ->
+              ambiguous_anchor_error(anchor_uri, candidate_count)
+            _ ->
+              {:ok, nil, nil, state}
           end
         end
 
@@ -633,20 +636,40 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
-  defp find_resource_target(resource, inherited_base, _effective_base, nil, _state) do
-    {:ok, resource, inherited_base}
+  defp find_resource_target(resource, inherited_base, _effective_base, nil, state) do
+    {:ok, resource, inherited_base, state}
   end
 
   defp find_resource_target(resource, inherited_base, effective_base, fragment, state) do
     if URIUtil.pointer_fragment?(fragment) do
       case ResourceContext.resolve(resource, inherited_base, fragment, draft: state.draft) do
-        {:ok, %{target: target, inherited_base: target_base}} -> {:ok, target, target_base}
+        {:ok, context} ->
+          {:ok, context.target, context.inherited_base, index_pointer_resources(state, resource, context)}
+
         :error -> nil
       end
     else
-      find_anchor(URIUtil.join_fragment(effective_base, fragment), state)
+      case find_anchor(URIUtil.join_fragment(effective_base, fragment), state) do
+        {:ok, target, parent} -> {:ok, target, parent, state}
+        other -> other
+      end
     end
   end
+
+  # A pointer may cross an otherwise hidden resource before selecting a leaf.
+  # Remember its identity for subsequent references, without indexing siblings.
+  defp index_pointer_resources(%State{draft: "draft2020_12"} = state, resource, %{target: target, resources: resources})
+       when is_map(target) or is_boolean(target) do
+    Enum.reduce(resources, state, fn
+      {^resource, _}, acc -> acc
+      {^target, _}, acc -> acc
+      {raw, parent}, acc ->
+        base = ResourceContext.effective_base(raw, parent, state.draft)
+        put_resource_root(acc, base, raw, parent, :pointer)
+    end)
+  end
+
+  defp index_pointer_resources(state, _resource, _context), do: state
 
   defp find_anchor(anchor_uri, state) do
     case Map.get(state.anchors, anchor_uri) do

@@ -41,13 +41,16 @@ defmodule JSONSchex.ScopeScanner do
   The `:draft` option defaults to `"draft2020_12"`. Use `"draft7"` to ignore
   `$ref` siblings and newer-draft annotations and scan tuple `additionalItems`.
   Both drafts honor `:base_uri` as the initial URI for resolving resource IDs;
-  omitting it retains the default `nil` base. Draft 7 also expands the registry
-  through explicitly referenced pointer targets, including targets in other
-  registered resources. Ancestor `$id` resources crossed by those pointers are
-  registered as fallback identities without traversing their unrelated siblings or
-  annotations. Ordinary discovery retains precedence, and no external schemas are
-  loaded. Pointers awaiting a newly discovered resource are retried only
-  when the registry grows. Additional discovery does not add root-document aliases
+  omitting it retains the default `nil` base. Draft 2020-12 discovers scopes in
+  extension fields and instance data explicitly reached through `$ref` or
+  `$dynamicRef` pointers. A named `$dynamicRef` follows the outermost matching
+  binding only if the static target declares that `$dynamicAnchor`.
+  Draft 7 also expands the registry through explicitly referenced pointer targets,
+  including targets in other registered resources. Ancestor `$id` resources
+  crossed by those pointers are registered as fallback identities without
+  traversing their unrelated siblings or annotations. Ordinary discovery
+  retains precedence, and no external schemas are loaded. Pointers awaiting
+  a newly discovered resource are retried only when the registry grows. Additional discovery does not add root-document aliases
   to `refs`.
 
   The compiler's `:with_resource_contexts` option adds a third tuple element
@@ -86,7 +89,10 @@ defmodule JSONSchex.ScopeScanner do
   Both drafts skip instance-data annotations (`const`, `default`, `enum`, and
   `examples`) in schema context. If `:schema_path` enters such a value, only the
   selected path is followed, inheriting ancestor IDs until schema scanning resumes
-  at the entry. The compiler's `:with_resource_contexts` option has the same
+  at the entry. In Draft 2020-12, pointers reachable from the entry can also
+  select schemas inside these values. Only the selected targets contribute
+  scopes; references found there do not become eager root-document aliases.
+  The compiler's `:with_resource_contexts` option has the same
   three-element result as `scan_schema/2`.
   """
   @spec scan_document(term(), String.t() | nil, keyword()) :: scan_result() | contextual_scan_result()

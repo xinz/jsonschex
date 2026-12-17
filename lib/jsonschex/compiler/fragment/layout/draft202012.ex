@@ -2,11 +2,13 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
   @moduledoc false
 
   alias JSONSchex.Compiler.Fragment.ReferenceRewrite
+  alias JSONSchex.Draft202012.ScopeScanner
+  alias JSONSchex.URIUtil
 
   # Draft 2020-12 evaluates $ref siblings, so the entry can share the root
   # with generated definitions without moving any pointer targets.
   def defs_key(), do: "$defs"
-  def anchor_groups(_bundle, anchors), do: {:ok, %{[] => anchors}}
+
   def effective_entry(entry), do: entry
   def definitions_owner(%{"$defs" => _} = entry, _resource), do: entry
   def definitions_owner(_entry, resource), do: resource
@@ -35,6 +37,23 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
 
   def mount_resource(document, base, _relocations) when is_boolean(document) do
     %{"$id" => base, "$ref" => "#/$defs/value", "$defs" => %{"value" => document}}
+  end
+
+  # Remounting a visible anchor with its owner's $id would replace the whole
+  # embedded resource with the anchor leaf during standalone compilation.
+  def anchor_groups(bundle, anchors) do
+    base = URIUtil.resource_base(bundle["$id"])
+    embedded = for {uri, anchor} <- anchors, anchor.base not in ["", base], do: uri
+
+    remaining =
+      case embedded do
+        [] -> anchors
+        uris ->
+          {visible, _refs} = ScopeScanner.scan_schema(bundle)
+          Map.drop(anchors, Enum.filter(uris, &Map.has_key?(visible, &1)))
+      end
+
+    if map_size(remaining) == 0, do: {:ok, %{}}, else: {:ok, %{[] => remaining}}
   end
 
   def mount_anchor(target, base, bundle_base, _uri) when base in ["", bundle_base], do: target

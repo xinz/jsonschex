@@ -360,6 +360,22 @@ defmodule JSONSchex.Test.CompilerReuse do
       end
     end
 
+    test "anchors discovered in a literal use the document dialect, not the fragment entry's" do
+      target = %{"$ref" => "#hit", "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}
+      for {document_uri, entry_uri} <- [{@custom, @standard}, {@standard, @custom}] do
+        entry = %{"$schema" => entry_uri, "$ref" => "#/default"}
+        compiled = compile_entry(%{"$schema" => document_uri, "entry" => entry, "default" => target})
+        for candidate <- [compiled, %{compiled | local_refs: %{}}] do
+          if document_uri == @custom do
+            assert :ok = JSONSchex.validate(candidate, 2)
+            assert JSONSchex.valid?(candidate, 2)
+          else
+            assert_const_checked(candidate)
+          end
+        end
+      end
+    end
+
     test "resource-qualified and local JIT pointers retain the originating document dialect" do
       child = %{
         "$id" => "child.json",

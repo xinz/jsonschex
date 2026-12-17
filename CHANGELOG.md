@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix a Draft 2020-12 regression that could cause `ref_not_found` errors or let invalid input pass under `not` when JSON Pointers select schemas inside instance values or extension fields. Compilation now discovers anchors and embedded resources in those targets and respects `$dynamicRef` overrides. Regenerate affected bundles from their original source documents. ([#53](https://github.com/xinz/jsonschex/pull/53))
+
 Fix a Draft 2020-12 regression in `JSONSchex.bundle_fragment/2` that could leave remote references unresolved in standalone bundles and cause `not` to accept invalid input. When JSON Pointers select schemas inside `const`, `enum`, `default`, or `examples`, bundling now rewrites redirected references without changing the original values. Regenerate affected bundles from their original source documents. ([#52](https://github.com/xinz/jsonschex/pull/52))
 
 Fix a Draft 7 regression in `JSONSchex.bundle_fragment/2` that could cause bundled schemas to accept invalid input or reject valid input. Bundling now preserves the original `const`, `enum`, `default`, and `examples` values when JSON Pointers select their contents as schemas, while still rewriting references inside nested `$id` resources. Regenerate affected bundles from their original source documents. ([#51](https://github.com/xinz/jsonschex/pull/51))
