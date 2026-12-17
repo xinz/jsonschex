@@ -138,6 +138,81 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
     "unevaluatedProperties" => false
   }|
 
+  describe "array branch selection before contains" do
+    for keyword <- ["allOf", "anyOf", "oneOf"] do
+      @tag :performance
+      test "#{keyword} prefix checks scale with branches plus items, not their product" do
+        small = branch_reductions(unquote(keyword), 128, 128)
+        large = branch_reductions(unquote(keyword), 512, 512)
+        assert large < 6 * small, "quadrupling both dimensions used #{large} vs #{small} reductions"
+      end
+    end
+
+    @tag :performance
+    test "early contains matches and maxContains failures do not scan the remaining items" do
+      raw = array_branch(1, 1)
+      for {schema, expected} <- [{raw, true}, {Map.put(raw, "maxContains", 1), false}] do
+        {:ok, compiled} = JSONSchex.compile(schema)
+        short = validation_reductions(compiled, [1, 1], expected)
+        long = validation_reductions(compiled, [1, 1 | List.duplicate(0, 8_192)], expected)
+        assert long < 3 * short, "adding a tail used #{long} vs #{short} reductions"
+      end
+    end
+
+    test "shallow prefix checks precede an unbounded scan but not a maxContains cutoff" do
+      prefix = %{"prefixItems" => [%{"const" => 1}]}
+
+      for {keyword, name} <- [{"allOf", :allOf}, {"anyOf", :anyOf}, {"oneOf", :oneOf}],
+          branch <- [prefix, Map.put(prefix, "type", "array")] do
+        raw = %{keyword => [branch], "contains" => %{"const" => 1}}
+        assert {:ok, compiled} = JSONSchex.compile(raw)
+        assert Enum.map(compiled.rules, & &1.name) == [name, :contains]
+        assert_parity(compiled, [1, 2], true)
+        assert_parity(compiled, [2, 1], false)
+
+        assert {:ok, bounded} = JSONSchex.compile(Map.put(raw, "maxContains", 1))
+        assert Enum.map(bounded.rules, & &1.name) == [:contains, name]
+        assert_parity(bounded, [1, 1, 2], false)
+      end
+    end
+
+    test "a failing prefix cannot hide an indeterminate contains pattern under not" do
+      raw = %{
+        "contains" => %{"pattern" => "^(?:(a+)+b|a+!)$"},
+        "oneOf" => [%{"prefixItems" => [%{"const" => 1}]}]
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile(%{"not" => raw})
+      data = [String.duplicate("a", 25) <> "!"]
+      assert {:error, [%{rule: :indeterminate_pattern, path: [0]}]} = JSONSchex.validate(compiled, data)
+      refute JSONSchex.valid?(compiled, data)
+    end
+
+    test "contains can still reject before a remote reference or an expensive alternative" do
+      remote = %{"$ref" => "https://example.test/item"}
+      alternative = %{"prefixItems" => [remote]}
+
+      for sibling <- [remote, %{"oneOf" => [alternative]}] do
+        raw = Map.put(sibling, "contains", %{"const" => 1})
+        assert {:ok, compiled} = JSONSchex.compile(raw, loader: fn uri -> flunk("Unexpected load: #{uri}") end)
+        refute JSONSchex.valid?(compiled, [0, 0])
+      end
+    end
+
+    test "a matching prefix and contains contribute all indices to unevaluatedItems" do
+      raw = Map.put(array_branch(1, 2), "unevaluatedItems", false)
+      assert {:ok, compiled} = JSONSchex.compile(raw)
+      assert_parity(compiled, [1, 2, 2], true)
+      assert_parity(compiled, [-1, 2, 0, 2], false)
+      assert_parity(compiled, [1], false)
+
+      assert {:ok, bounded} = JSONSchex.compile(Map.merge(raw, %{"minContains" => 2, "maxContains" => 2}))
+      assert_parity(bounded, [-1, 2, 2], true)
+      assert_parity(bounded, [1, 2], false)
+      assert_parity(bounded, [1, 2, 2, 2], false)
+    end
+  end
+
   describe "evaluated-keys short-circuit path" do
 
     test "nested unevaluated* preserves outer/inner and sibling bottom-up scoping" do
@@ -1223,6 +1298,29 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       assert_parity(prefix_plus_contains, [1, 2, "mid", 4, 5], true)
       assert_parity(prefix_plus_contains, [1, 2, "mid", "bad", 5], false)
     end
+  end
+
+  defp array_branch(tag, target, keyword \\ "oneOf") do
+    # Opposite tags are alternatives, not simultaneous requirements.
+    tags = if keyword == "allOf", do: [tag], else: [tag, -tag]
+    checks = for value <- tags, do: %{"prefixItems" => [%{"const" => value}]}
+    %{keyword => checks, "contains" => %{"const" => target}}
+  end
+
+  defp branch_reductions(keyword, branch_count, item_count) do
+    branches = for i <- 1..branch_count, do: array_branch(i, i + branch_count, keyword)
+    # Only the last branch passes the prefix check and matches the last item.
+    data = [branch_count | List.duplicate(0, item_count - 2)] ++ [2 * branch_count]
+    {:ok, compiled} = JSONSchex.compile(%{"anyOf" => branches})
+    validation_reductions(compiled, data, true)
+  end
+
+  defp validation_reductions(compiled, data, expected) do
+    ^expected = JSONSchex.valid?(compiled, data)
+    {:reductions, before_count} = Process.info(self(), :reductions)
+    ^expected = JSONSchex.valid?(compiled, data)
+    {:reductions, after_count} = Process.info(self(), :reductions)
+    after_count - before_count
   end
 
   defp drain_loaded_messages do
