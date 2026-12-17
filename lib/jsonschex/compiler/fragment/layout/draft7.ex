@@ -21,7 +21,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   def plan(document, base, context, entry, external, reached) do
     moves =
       Enum.reduce(external, %{}, fn {uri, raw}, acc ->
-        add_resource(acc, uri, raw, %{}, false)
+        add_resource(acc, uri, raw, %{}, :resource)
       end)
 
     moves =
@@ -29,34 +29,43 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
         moves
       else
         uri = ResourceContext.effective_base(document, base, "draft7")
-        add_resource(moves, uri, document, %{}, false)
+        add_resource(moves, uri, document, %{}, :resource)
       end
 
-    moves = add_resource(moves, context.entry_base, context.resource, entry, context.path_in_resource != [])
+    mode =
+      cond do
+        context.path_in_resource == [] -> :resource
+        reached[URIUtil.resource_base(context.entry_base)] == :root -> :nested_with_root
+        true -> :nested
+      end
+
+    moves = add_resource(moves, context.entry_base, context.resource, entry, mode)
     {moves, displaced_resources(context, entry, moves, reached)}
   end
 
-  defp add_resource(moves, _uri, raw, _entry, _nested?) when is_boolean(raw), do: moves
+  defp add_resource(moves, _uri, raw, _entry, _mode) when is_boolean(raw), do: moves
 
-  defp add_resource(moves, uri, raw, entry, nested?) do
-    case displaced_keys(raw, entry, nested?) do
-      [] -> moves
+  defp add_resource(moves, uri, raw, entry, mode) do
+    # Even an unconstrained root needs a distinct target to avoid re-entering the entry.
+    case displaced_keys(raw, entry, mode) do
+      [] when mode != :nested_with_root -> moves
       keys ->
-        move = %{slot: storage_key(raw, entry, 0), keys: keys}
+        move = %{slot: storage_key(raw, entry, 0), keys: keys, root?: mode == :nested_with_root}
         Map.put(moves, URIUtil.resource_base(uri), move)
     end
   end
 
   # A Draft 7 reference object ignores its siblings, but a pointer may still
   # address them. Likewise, a fragment must not inherit its container's rules.
-  # Keep displaced keywords in an opaque extension and relocate only pointers
-  # into those keys. The original resource remains intact during discovery.
-  defp displaced_keys(raw, _entry, false) when not is_map_key(raw, "$ref"), do: []
-  defp displaced_keys(raw, entry, nested?) do
+  # When the original root is referenced, its displaced rules (including a
+  # rewritten $ref) run in the same slot without applying its $id twice.
+  defp displaced_keys(raw, _entry, :resource) when not is_map_key(raw, "$ref"), do: []
+  defp displaced_keys(raw, entry, mode) do
     Enum.filter(Map.keys(raw), fn
-      key when key in ["$schema", "$id", "$ref"] -> false
+      key when key in ["$schema", "$id"] -> false
+      "$ref" -> mode == :nested_with_root
       "definitions" -> Map.has_key?(raw, "$ref") or Map.has_key?(entry, "definitions")
-      key -> Dialect.keyword?(key) or (nested? and Map.has_key?(entry, key))
+      key -> Dialect.keyword?(key) or (mode != :resource and Map.has_key?(entry, key))
     end)
   end
 
@@ -64,15 +73,15 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   # was never in scope, and a child still visible through the entry needs no copy.
   defp displaced_resources(%{path_in_resource: [key | _]} = context, entry, moves, reached) do
     base = URIUtil.resource_base(context.entry_base)
-    reached = MapSet.delete(reached, base)
+    reached = Map.delete(reached, base)
 
     with %{keys: keys} <- Map.get(moves, base),
          false <- Map.has_key?(context.resource, "$ref"),
-         true <- MapSet.size(reached) > 0 do
+         true <- map_size(reached) > 0 do
       reached =
         if key in keys do
           {visible, _} = ScopeScanner.scan_schema(entry, base_uri: context.inherited_base)
-          Enum.reduce(Map.keys(visible), reached, &MapSet.delete(&2, &1))
+          Map.drop(reached, Map.keys(visible))
         else
           reached
         end
@@ -91,7 +100,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     base = ResourceContext.effective_base(schema, parent, "draft7")
     uri = URIUtil.resource_base(base)
 
-    if MapSet.member?(reached, uri) and uri != URIUtil.resource_base(parent) and is_nil(URIUtil.fragment(base)) do
+    if Map.has_key?(reached, uri) and uri != URIUtil.resource_base(parent) and is_nil(URIUtil.fragment(base)) do
       # Mounting this root also exposes its embedded resources.
       [uri | acc]
     else
@@ -121,6 +130,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
       wrap(resource)
     else
       entry = ReferenceRewrite.rewrite(entry, context.inherited_base, rewrite, :schema)
+      # In :nested_with_root, relocate/2 already moved the original $ref into its slot.
       resource |> Map.delete("$ref") |> Map.merge(entry) |> wrap()
     end
   end

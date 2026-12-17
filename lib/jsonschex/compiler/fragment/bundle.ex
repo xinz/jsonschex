@@ -64,19 +64,19 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
   defp assemble(document, entry, context, base_uri, path, layout, graph) do
-    {relocations, hidden} =
-      layout.plan(document, base_uri, context, entry, graph.external_resources, reached_bases(graph))
+    reached = reached_bases(graph)
+    {relocations, hidden} = layout.plan(document, base_uri, context, entry, graph.external_resources, reached)
 
     rewrite = ReferenceRewrite.new(graph, relocations)
-    assembly = %{layout: layout, rewrite: rewrite}
+    assembly = %{layout: layout, rewrite: rewrite, entry_slot: ReferenceRewrite.entry_slot(rewrite, context.entry_base)}
     resources = promote_resources(graph, hidden)
 
     # Only the assembled tree knows the actual definition keys after collisions
     # and the locations of nested resources inside the context and loaded roots.
     document
     |> layout.build_root(entry, context, rewrite)
-    |> put_entry_base_uri(context.entry_base)
-    |> put_context_document(document, context.resource, base_uri, assembly, path)
+    |> put_entry_base_uri(context, reached)
+    |> put_context_document(document, context, base_uri, assembly, path)
     |> put_external_resources(resources, assembly)
     |> put_reachable_anchors(graph.reachable_anchors, assembly)
   end
@@ -87,8 +87,17 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp put_bundle_base_uri(bundle, _base_uri), do: bundle
 
-  defp put_entry_base_uri(bundle, base) when is_binary(base), do: Map.put(bundle, "$id", base)
-  defp put_entry_base_uri(bundle, _base), do: Map.delete(bundle, "$id")
+  # A nested entry shares its owner's URI even when the pointer target stayed in place.
+  # A standalone qualified fragment must not claim a distinct resource's base.
+  defp put_entry_base_uri(bundle, %{path_in_resource: [_ | _], entry_base: uri}, reached)
+       when is_binary(uri) and map_size(reached) > 0 do
+    base = URIUtil.base(uri)
+    id = if base != "" and reached[base] in [:root, :pointer], do: base, else: uri
+    Map.put(bundle, "$id", id)
+  end
+
+  defp put_entry_base_uri(bundle, %{entry_base: uri}, _reached) when is_binary(uri), do: Map.put(bundle, "$id", uri)
+  defp put_entry_base_uri(bundle, _context, _reached), do: Map.delete(bundle, "$id")
 
   defp validate_generated_defs(bundle, defs_key) when is_map(bundle) do
     case Map.fetch(bundle, defs_key) do
@@ -107,13 +116,20 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp validate_generated_defs(_bundle, _defs_key), do: :ok
 
-  defp put_context_document(bundle, document, entry_resource, _base_uri, _assembly, _path)
+  defp put_context_document(bundle, document, %{resource: entry_resource}, _base_uri, _assembly, _path)
        when document == entry_resource do
     bundle
   end
 
-  defp put_context_document(bundle, document, _entry_resource, base_uri, %{layout: layout, rewrite: rewrite}, path)
-       when is_map(document) do
+  defp put_context_document(bundle, document, context, base_uri, assembly, path) when is_map(document) do
+    %{layout: layout, rewrite: rewrite, entry_slot: slot} = assembly
+
+    rewrite =
+      case context.path_in_resource do
+        [_ | _] = rest when is_binary(slot) -> %{rewrite | context_slot: {rest, slot, Map.fetch!(bundle, slot)}}
+        _ -> rewrite
+      end
+
     context_document =
       document
       |> ReferenceRewrite.resource(base_uri, rewrite, :document, path)
@@ -716,19 +732,24 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp base_uri_or_original(base_uri, _original_base) when is_binary(base_uri), do: base_uri
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
-  # A URI, a pointer and a named fragment all require the same resource root.
+  # Keep the strongest requirement per resource regardless of traversal order:
+  # roots need the original rules, pointers need the owner, anchors need only their name.
   defp reached_bases(%State{draft: "draft7"} = graph) do
-    Enum.reduce(graph.visited_refs, MapSet.new(), fn {{uri, _scope}, _}, acc ->
-      base = URIUtil.resource_base(uri)
+    Enum.reduce(graph.visited_refs, %{}, fn {{uri, _scope}, _}, acc ->
+      {base, fragment} = URIUtil.split_fragment(uri)
       base = Map.get(graph.base_aliases, base, base)
 
-      if Map.has_key?(graph.resource_roots, base) and not Map.has_key?(graph.external_resources, base),
-        do: MapSet.put(acc, base),
-        else: acc
+      cond do
+        not Map.has_key?(graph.resource_roots, base) or Map.has_key?(graph.external_resources, base) -> acc
+        is_nil(fragment) -> Map.put(acc, base, :root)
+        acc[base] == :root -> acc
+        URIUtil.pointer_fragment?(fragment) -> Map.put(acc, base, :pointer)
+        true -> Map.put_new(acc, base, :anchor)
+      end
     end)
   end
 
-  defp reached_bases(_graph), do: MapSet.new()
+  defp reached_bases(_graph), do: %{}
 
   defp promote_resources(%State{draft: "draft2020_12"} = graph, []), do: graph.external_resources
 

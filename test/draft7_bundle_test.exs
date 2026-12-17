@@ -21,6 +21,290 @@ defmodule JSONSchex.Test.Draft7Bundle do
     end
   end
 
+  describe "references to the selected entry's original resource root" do
+    test "constraints apply to the referenced child, not to the entry" do
+      opts = [entry: "#/definitions/E", draft: "draft7"]
+
+      for ref <- ["#", "", @base] do
+        doc = %{
+          "$id" => @base,
+          "required" => ["tag"],
+          "definitions" => %{"E" => %{"properties" => %{"child" => %{"$ref" => ref}}}}
+        }
+
+        for compiled <- compile_both(doc, opts) do
+          invalid = %{"tag" => 1, "child" => %{}}
+          valid = %{"child" => %{"tag" => 1}}
+          assert {:error, [%{rule: :required, path: ["child"], context: %{contrast: ["tag"]}}]} =
+                   JSONSchex.validate(compiled, invalid)
+          refute JSONSchex.valid?(compiled, invalid)
+          assert :ok = JSONSchex.validate(compiled, valid)
+          assert JSONSchex.valid?(compiled, valid)
+        end
+      end
+    end
+
+    test "an anonymous root ref still follows its relocated pointer and ignores siblings" do
+      doc = %{
+        "$ref" => "#/definitions/A",
+        "definitions" => %{
+          "A" => %{"const" => 1},
+          "E" => %{"allOf" => [%{"$ref" => "#"}]}
+        }
+      }
+
+      opts = [entry: "#/definitions/E", draft: "draft7"]
+      for root <- [doc, Map.put(doc, "const", 2)], compiled <- compile_both(root, opts) do
+        bounded_validation(fn -> assert_values(compiled) end)
+      end
+    end
+
+    test "an unconstrained root remains distinct even without displaced keywords" do
+      doc = %{"entry" => %{"$ref" => "#"}, "jsonschex_raw_0" => "caller"}
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      assert bundle["jsonschex_raw_0"] == "caller"
+
+      for compiled <- compile_both(doc, @opts) do
+        bounded_validation(fn ->
+          assert :ok = JSONSchex.validate(compiled, 2)
+          assert JSONSchex.valid?(compiled, 2)
+        end)
+      end
+    end
+
+    test "a resource can refer back to the original root without changing its own local refs" do
+      other = %{
+        "$id" => "other.json",
+        "type" => "object",
+        "properties" => %{
+          "parent" => %{"$ref" => @base},
+          "again" => %{"$ref" => @base <> "#pick"},
+          "next" => %{"$ref" => "#"}
+        }
+      }
+
+      doc = %{
+        "$id" => @base,
+        "const" => 1,
+        "definitions" => %{"other" => other},
+        "entry" => %{"$id" => "#pick", "allOf" => [%{"$ref" => "other.json"}]}
+      }
+
+      for compiled <- compile_both(doc, @opts) do
+        valid = %{"parent" => 1, "next" => %{"parent" => 1}, "again" => %{"parent" => 1}}
+        invalid = %{"parent" => 2}
+        assert :ok = JSONSchex.validate(compiled, valid)
+        assert JSONSchex.valid?(compiled, valid)
+        assert {:error, [%{rule: :const, path: ["parent"], context: %{contrast: 1}}]} =
+                 JSONSchex.validate(compiled, invalid)
+        refute JSONSchex.valid?(compiled, invalid)
+      end
+    end
+
+    test "context and remote helpers can refer back to an embedded root through its resource URI" do
+      opts = [entry: "#/definitions/tree/entry", draft: "draft7"]
+      doc = embedded_root_document(%{"$ref" => "sub/tree.json"})
+      remote = "https://remote.test/check.json"
+      loader = fn ^remote ->
+        {:ok, %{"properties" => %{"back" => %{"$ref" => "https://e.test/sub/tree.json"}}}}
+      end
+
+      remote_doc = put_in(doc, ~w(definitions tree entry properties outer $ref), remote)
+      cases = [{doc, opts}, {remote_doc, Keyword.put(opts, :loader, loader)}]
+
+      for {document, options} <- cases, compiled <- compile_both(document, options) do
+        valid = %{"outer" => %{"back" => %{"tag" => 1}}}
+        invalid = %{"outer" => %{"back" => %{}}}
+        assert :ok = JSONSchex.validate(compiled, valid)
+        assert JSONSchex.valid?(compiled, valid)
+        assert {:error, [%{rule: :required, path: ["back", "outer"], context: %{contrast: ["tag"]}}]} =
+                 JSONSchex.validate(compiled, invalid)
+        refute JSONSchex.valid?(compiled, invalid)
+      end
+    end
+
+    test "not rejects a match against the embedded root through the context document" do
+      opts = [entry: "#/definitions/tree/entry", draft: "draft7"]
+      doc = embedded_root_document(%{"not" => %{"$ref" => "sub/tree.json"}})
+
+      for compiled <- compile_both(doc, opts) do
+        invalid = %{"outer" => %{"back" => %{"tag" => 1}}}
+        valid = %{"outer" => %{"back" => %{}}}
+        assert {:error, [%{rule: :not, path: ["back", "outer"]}]} = JSONSchex.validate(compiled, invalid)
+        refute JSONSchex.valid?(compiled, invalid)
+        assert :ok = JSONSchex.validate(compiled, valid)
+        assert JSONSchex.valid?(compiled, valid)
+      end
+    end
+
+    test "a context copy supports both parent and relocated resource pointers without a root ref" do
+      doc = embedded_root_document(%{"$ref" => "sub/tree.json#/properties/x"})
+      doc = put_in(doc, ~w(definitions tree jsonschex_raw_0), "caller")
+      doc = put_in(doc, ~w(definitions tree properties), %{"x" => %{"const" => 1}})
+      doc = put_in(doc, ~w(definitions helper properties original), %{"$ref" => "#/definitions/tree/properties/x"})
+      opts = [entry: "#/definitions/tree/entry", draft: "draft7"]
+
+      for compiled <- compile_both(doc, opts), key <- ["back", "original"] do
+        valid = %{"outer" => %{key => 1}}
+        invalid = %{"outer" => %{key => 2}}
+        assert :ok = JSONSchex.validate(compiled, valid)
+        assert JSONSchex.valid?(compiled, valid)
+        assert {:error, [%{rule: :const, path: [^key, "outer"], context: %{contrast: 1}}]} =
+                 JSONSchex.validate(compiled, invalid)
+        refute JSONSchex.valid?(compiled, invalid)
+      end
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      copy = get_in(bundle, ~w(definitions jsonschex_context_document definitions tree))
+      assert copy["jsonschex_raw_0"] == "caller"
+    end
+
+    test "a displaced pointer has a fragment-free owner even without a whole-root reference" do
+      other = %{
+        "$id" => "other.json",
+        "properties" => %{"v" => %{"$ref" => @base <> "#/properties/x"}}
+      }
+
+      doc = %{
+        "$id" => @base,
+        "properties" => %{"x" => %{"const" => 1}},
+        "definitions" => %{"other" => other},
+        "entry" => %{"$id" => "#pick", "allOf" => [%{"$ref" => "other.json"}]}
+      }
+
+      for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7") do
+        assert :ok = JSONSchex.validate(compiled, %{"v" => 1})
+        assert JSONSchex.valid?(compiled, %{"v" => 1})
+        assert {:error, [%{rule: :const, path: ["v"], context: %{contrast: 1}}]} =
+                 JSONSchex.validate(compiled, %{"v" => 2})
+        refute JSONSchex.valid?(compiled, %{"v" => 2})
+      end
+    end
+
+    test "recursive references within an embedded root stay relative to that resource" do
+      resource = %{
+        "$id" => "sub/tree.json",
+        "required" => ["tag"],
+        "properties" => %{"next" => %{"$ref" => "#"}},
+        "entry" => %{"properties" => %{"child" => %{"$ref" => "tree.json"}}}
+      }
+
+      for compiled <- compile_both(%{"tree" => resource}, Keyword.put(@opts, :entry, "#/tree/entry")) do
+        valid = %{"child" => %{"tag" => 1, "next" => %{"tag" => 2}}}
+        invalid = put_in(valid, ~w(child next), %{})
+        assert :ok = JSONSchex.validate(compiled, valid)
+        assert JSONSchex.valid?(compiled, valid)
+        assert {:error, [%{rule: :required, path: ["next", "child"]}]} = JSONSchex.validate(compiled, invalid)
+        refute JSONSchex.valid?(compiled, invalid)
+      end
+    end
+  end
+
+  describe "fragment IDs and pointers to definitions that stay in place" do
+    test "a cross-resource pointer has a fragment-free owner with or without unrelated relocations" do
+      doc = fragment_entry_document(%{"v" => %{"$ref" => @base <> "#/definitions/shared"}})
+
+      for document <- [doc, Map.put(doc, "required", ["tag"])],
+          compiled <- compile_both(document, entry: "#/entry", draft: "draft7") do
+        assert_shared_definition(compiled)
+      end
+    end
+
+    test "not rejects a match against a definition on the entry's resource" do
+      doc = fragment_entry_document(%{"v" => %{"not" => %{"$ref" => @base <> "#/definitions/shared"}}})
+
+      for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7") do
+        assert {:error, [%{rule: :not, path: ["v"]}]} = JSONSchex.validate(compiled, %{"v" => 1})
+        refute JSONSchex.valid?(compiled, %{"v" => 1})
+        assert :ok = JSONSchex.validate(compiled, %{"v" => 2})
+        assert JSONSchex.valid?(compiled, %{"v" => 2})
+      end
+    end
+
+    test "a fragment-free owner keeps both its definitions and #pick reachable" do
+      doc = fragment_entry_document(%{
+        "v" => %{"$ref" => @base <> "#/definitions/shared"},
+        "again" => %{"$ref" => @base <> "#pick"}
+      })
+
+      for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7") do
+        assert_recursive_definition(compiled)
+      end
+    end
+
+    test "a remote resource can reach definitions on the entry's owner" do
+      remote = "https://remote.test/ext.json"
+      loader = fn ^remote ->
+        {:ok, %{"properties" => %{"v" => %{"$ref" => @base <> "#/definitions/shared"}}}}
+      end
+
+      doc = %{
+        "$id" => @base,
+        "definitions" => %{"shared" => %{"const" => 1}},
+        "entry" => %{"$id" => "#pick", "allOf" => [%{"$ref" => remote}]}
+      }
+
+      for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7", loader: loader) do
+        assert_shared_definition(compiled)
+      end
+    end
+
+    test "a named anchor alone does not require stripping the entry fragment" do
+      doc = fragment_entry_document(%{"v" => %{"$ref" => @base <> "#hit"}})
+      doc = put_in(doc, ~w(definitions shared $id), "#hit")
+      opts = [entry: "#/entry", draft: "draft7"]
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["$id"] == @base <> "#pick"
+      for compiled <- compile_both(doc, opts), do: assert_shared_definition(compiled)
+    end
+
+    test "a standalone qualified fragment entry keeps its ID when the base resource is distinct" do
+      doc = %{
+        "$id" => @base,
+        "definitions" => %{"real_sub" => %{"$id" => "sub.json", "const" => 1}},
+        "entry" => %{
+          "$id" => "sub.json#pick",
+          "properties" => %{"val" => %{"$ref" => "sub.json"}}
+        }
+      }
+
+      opts = [entry: "#/entry", draft: "draft7"]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["$id"] == "https://e.test/sub.json#pick"
+
+      for compiled <- compile_both(doc, opts) do
+        assert :ok = JSONSchex.validate(compiled, %{"val" => 1})
+        assert JSONSchex.valid?(compiled, %{"val" => 1})
+        assert {:error, [%{rule: :const, path: ["val"], context: %{contrast: 1}}]} =
+                 JSONSchex.validate(compiled, %{"val" => 2})
+        refute JSONSchex.valid?(compiled, %{"val" => 2})
+      end
+    end
+
+    test "a nested fragment entry in an anonymous resource keeps its fragment ID" do
+      doc = %{
+        "required" => ["tag"],
+        "definitions" => %{
+          "shared" => %{"const" => 1},
+          "E" => %{
+            "$id" => "#pick",
+            "properties" => %{
+              "v" => %{"$ref" => "#/definitions/shared"},
+              "again" => %{"$ref" => "#pick"}
+            }
+          }
+        }
+      }
+
+      opts = [entry: "#/definitions/E", draft: "draft7"]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["$id"] == "#pick"
+
+      for compiled <- compile_both(doc, opts), do: assert_recursive_definition(compiled)
+    end
+  end
+
   test "only explicitly referenced annotation data follows displaced pointer targets" do
     link = %{"$ref" => "#/definitions/x"}
     doc = %{
@@ -607,6 +891,68 @@ defmodule JSONSchex.Test.Draft7Bundle do
     assert_values(compiled)
     assert {:error, %{rule: :draft_conflict}} = JSONSchex.bundle_fragment(doc, entry: "#/entry", draft: "draft2020_12")
     assert {:error, %{rule: :invalid_draft}} = JSONSchex.bundle_fragment(doc, entry: "#/entry", draft: "unknown")
+  end
+
+  # A broken bundle can re-enter the entry at the same instance location indefinitely.
+  defp bounded_validation(fun) do
+    heap = %{size: 250_000, kill: true, error_logger: false}
+    {pid, monitor} = :erlang.spawn_opt(fun, [:monitor, {:max_heap_size, heap}])
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, :normal} -> :ok
+      {:DOWN, ^monitor, :process, ^pid, :killed} ->
+        flunk("Validation was killed (heap limit: #{heap.size} words); check for a recursive bundle reference")
+      {:DOWN, ^monitor, :process, ^pid, {error, stack}} when is_exception(error) ->
+        reraise error, stack
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        flunk("Validation exited unexpectedly: #{inspect(reason)}")
+    after
+      1_000 ->
+        Process.exit(pid, :kill)
+        Process.demonitor(monitor, [:flush])
+        flunk("Validation did not terminate within 1 second")
+    end
+  end
+
+  defp fragment_entry_document(properties) do
+    other = %{"$id" => "other.json", "properties" => properties}
+
+    %{
+      "$id" => @base,
+      "definitions" => %{"shared" => %{"const" => 1}, "other" => other},
+      "entry" => %{"$id" => "#pick", "allOf" => [%{"$ref" => "other.json"}]}
+    }
+  end
+
+  defp assert_shared_definition(compiled) do
+    assert :ok = JSONSchex.validate(compiled, %{"v" => 1})
+    assert JSONSchex.valid?(compiled, %{"v" => 1})
+    assert {:error, [%{rule: :const, path: ["v"], context: %{contrast: 1}}]} =
+             JSONSchex.validate(compiled, %{"v" => 2})
+    refute JSONSchex.valid?(compiled, %{"v" => 2})
+  end
+
+  defp assert_recursive_definition(compiled) do
+    valid = %{"v" => 1, "again" => %{"v" => 1}}
+    invalid = %{"v" => 1, "again" => %{"v" => 2}}
+    assert :ok = JSONSchex.validate(compiled, valid)
+    assert JSONSchex.valid?(compiled, valid)
+    assert {:error, [%{rule: :const, path: ["v", "again"], context: %{contrast: 1}}]} =
+             JSONSchex.validate(compiled, invalid)
+    refute JSONSchex.valid?(compiled, invalid)
+  end
+
+  defp embedded_root_document(back) do
+    tree = %{
+      "$id" => "sub/tree.json",
+      "required" => ["tag"],
+      "entry" => %{"properties" => %{"outer" => %{"$ref" => "../root.json#/definitions/helper"}}}
+    }
+
+    %{
+      "$id" => "https://e.test/root.json",
+      "definitions" => %{"tree" => tree, "helper" => %{"properties" => %{"back" => back}}}
+    }
   end
 
   defp anchor_owner(id, false), do: fallback_owner(id)
