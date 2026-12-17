@@ -4,6 +4,12 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
 
+  # A merged or separately mounted 2020-12 root owns its literals even before
+  # it receives a retrieval $id. This does not change how its children are read.
+  def instance_owner?(schema?, draft, resource_root?) do
+    schema? or (draft == "draft2020_12" and resource_root?)
+  end
+
   # Plan before emitting any caller: a pointer can target a later resource or
   # reach the same instance data through both parent and child resource URIs.
   def build(graph, redirects, entry, relocated?) do
@@ -34,11 +40,13 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     routes =
       Enum.reduce(plan.candidates, plan.routes, fn {_, candidate}, routes ->
         [{base, [key | _]} = source | _] = candidate.sources
-        if Map.has_key?(targets, source) do
-          put_route(routes, candidate.path ++ [:copies], &Map.put(&1, candidate.slot, candidate.copy))
-        else
-          # Only uncopied literals still use the original displaced key.
-          put_route(routes, [base, key], & &1)
+        cond do
+          Map.has_key?(targets, source) ->
+            put_route(routes, candidate.path ++ [:copies], &Map.put(&1, candidate.slot, candidate.copy))
+          plan.draft == "draft7" ->
+            # Only uncopied literals still use the original displaced key.
+            put_route(routes, [base, key], & &1)
+          true -> routes
         end
       end)
 
@@ -46,7 +54,27 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   end
 
   # Draft 7 ignores both the $id and the siblings of a reference object.
-  defp index_refs(%{"$ref" => ref}, parent, id, acc) when is_binary(ref) do
+  defp index_refs(%{"$ref" => ref}, parent, id, %{draft: "draft7"} = acc) do
+    index_ref(acc, ref, parent, id)
+  end
+
+  defp index_refs(raw, parent, id, acc) when is_map(raw) do
+    base = ResourceContext.effective_base(raw, parent, acc.draft)
+    acc = if URIUtil.same_base?(parent, base), do: acc, else: depend_on(acc, base, id)
+
+    acc =
+      if acc.draft == "draft2020_12" do
+        acc |> index_ref(raw["$ref"], base, id) |> index_ref(raw["$dynamicRef"], base, id)
+      else
+        acc
+      end
+
+    SchemaTraversal.reduce_scope_subschemas(raw, acc, &index_refs(&1, base, id, &2), acc.draft)
+  end
+
+  defp index_refs(_raw, _parent, _id, acc), do: acc
+
+  defp index_ref(acc, ref, parent, id) when is_binary(ref) do
     {base, fragment} = URIUtil.split_fragment(URIUtil.resolve(parent, ref))
 
     if Map.has_key?(acc.redirects, base) or acc.relocated?.(base, fragment) do
@@ -59,11 +87,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     end
   end
 
-  defp index_refs(raw, parent, id, acc) do
-    base = ResourceContext.effective_base(raw, parent, acc.draft)
-    acc = if URIUtil.same_base?(parent, base), do: acc, else: depend_on(acc, base, id)
-    SchemaTraversal.reduce_scope_subschemas(raw, acc, &index_refs(&1, base, id, &2), acc.draft)
-  end
+  defp index_ref(acc, _ref, _parent, _id), do: acc
 
   # A pointer address change affects its callers. A resource content change
   # affects only the enclosing copies that must physically mount that resource.
@@ -124,9 +148,12 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
           index_refs(target, inherited, id, acc)
       end
     else
-      _ ->
+      _ when graph.draft == "draft7" ->
+        # Only Draft 7 needs routes through otherwise ignored $ref siblings.
         routes = put_route(acc.routes, [base | tokens], &Map.put(&1, :selected, true))
         index_selected(graph, base, tokens, %{acc | routes: routes})
+      _ ->
+        index_selected(graph, base, tokens, acc)
     end
   end
 
@@ -167,7 +194,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
         {:literal, _} -> role
         _ ->
           schema? = SchemaTraversal.schema_context?(raw, role, draft)
-          if schema? and SchemaTraversal.instance_annotation?(key, value),
+          if instance_owner?(schema?, draft, path == []) and SchemaTraversal.instance_annotation?(key, value),
             do: {:literal, {raw, path, uri}},
             else: SchemaTraversal.document_child_role(role, schema?, key, value)
       end

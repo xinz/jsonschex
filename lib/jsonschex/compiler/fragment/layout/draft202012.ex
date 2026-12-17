@@ -12,25 +12,23 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
   def definitions_owner(_entry, resource), do: resource
   def plan(_document, _base, _context, _entry, _external, _reached), do: {%{}, []}
 
+  def build_root(_document, entry, %{path_in_resource: []} = context, rewrite) do
+    ReferenceRewrite.resource(entry, context.inherited_base, rewrite, :schema)
+  end
+
+  def build_root(_document, entry, context, %{redirects: redirects}) when map_size(redirects) == 0 do
+    Map.merge(context.resource, entry)
+  end
+
   def build_root(document, entry, context, rewrite) do
+    # Pointers start at the resource root, not at the nested entry. OpenAPI
+    # slots in the document can be ordinary extensions in the entry schema.
     entry = ReferenceRewrite.rewrite(entry, context.inherited_base, rewrite, :schema)
+    role = if context.resource === document, do: :document, else: :schema
 
-    cond do
-      context.path_in_resource == [] ->
-        entry
-
-      map_size(rewrite.redirects) == 0 ->
-        Map.merge(context.resource, entry)
-
-      true ->
-        # Rewrite separately: OpenAPI slots in the containing document can
-        # be ordinary extension names in the selected schema.
-        role = if context.resource === document, do: :document, else: :schema
-
-        context.resource
-        |> ReferenceRewrite.object(context.resource_base, rewrite, role, context.path_in_resource, Map.keys(entry))
-        |> Map.merge(entry)
-    end
+    context.resource
+    |> ReferenceRewrite.resource_object(context.resource_base, rewrite, role, context.path_in_resource, Map.keys(entry))
+    |> Map.merge(entry)
   end
 
   def mount_resource(document, _base, _relocations) when is_map(document), do: document

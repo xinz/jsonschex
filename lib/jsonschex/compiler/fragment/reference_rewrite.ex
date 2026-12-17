@@ -15,7 +15,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     redirects = Map.reject(graph.base_aliases, fn {base, target} -> base == target end)
     plan = %__MODULE__{draft: graph.draft, redirects: redirects, relocations: relocations}
 
-    if graph.draft == "draft7" and (map_size(redirects) > 0 or map_size(relocations) > 0) do
+    if map_size(redirects) > 0 or map_size(relocations) > 0 do
       {routes, targets} =
         PointerRoutes.build(graph, redirects, entry, fn base, fragment ->
           relocate_pointer(fragment, Map.get(relocations, base)) != fragment
@@ -43,14 +43,17 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   end
 
   def resource(value, base, plan, role, path \\ nil)
-  def resource(value, base, %{pointers: pointers} = plan, role, path) when map_size(pointers) == 0 do
-    rewrite(value, base, plan, role, path)
+  def resource(value, _base, %{redirects: redirects, relocations: moves}, _role, _path)
+      when map_size(redirects) == 0 and map_size(moves) == 0, do: value
+
+  def resource(schema, base, plan, role, path) when is_map(schema) do
+    resource_object(schema, base, plan, role, path, [])
   end
 
-  def resource(value, base, plan, role, path) do
-    uri = ResourceContext.effective_base(value, base, plan.draft)
-    route = Map.get(plan.pointers, URIUtil.resource_base(uri), %{})
-    rewrite(value, base, %{plan | route: route}, role, path)
+  def resource(value, base, plan, role, path), do: rewrite(value, base, plan, role, path)
+
+  def resource_object(schema, base, plan, role, path, overridden_keys) do
+    object(schema, base, plan, role, path, overridden_keys, true)
   end
 
   # A child can be addressed both through the parent document and by its own
@@ -113,12 +116,11 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # The context copy may register the same $id after the bundle root. Share its
   # relocated targets without removing keys addressed through the parent document.
   def rewrite(%{"$id" => _} = schema, base, %{context_slot: {path, slot, target}} = plan, role, path) do
-    schema |> object(base, plan, role, path, []) |> Map.put(slot, target)
+    schema |> object(base, plan, role, path, [], false) |> Map.put(slot, target)
   end
 
   def rewrite(schema, base, plan, role, path) when is_map(schema) do
-    role = if path == [], do: :schema, else: role
-    object(schema, base, plan, role, path, [])
+    object(schema, base, plan, role, path, [], false)
   end
 
   def rewrite(list, base, %{route: route} = plan, role, nil) when is_list(list) and map_size(route) == 0 do
@@ -148,11 +150,19 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   # Infer context and resolve $id from the original object, but never descend
   # into fields the entry will replace. Map keys in a named collection are data.
-  def object(schema, parent, plan, role, path, overridden_keys) do
+  defp object(schema, parent, plan, role, path, overridden_keys, resource_root?) do
+    role = if path == [], do: :schema, else: role
     schema? = SchemaTraversal.schema_context?(schema, role, plan.draft)
+    instance_owner? = PointerRoutes.instance_owner?(schema?, plan.draft, resource_root?)
     ref_object? = plan.draft == "draft7" and schema? and Map.has_key?(schema, "$ref")
     base = ResourceContext.effective_base(schema, parent, plan.draft)
-    plan = if ref_object?, do: plan, else: enter_resource(plan, parent, base)
+
+    plan =
+      cond do
+        resource_root? -> %{plan | route: Map.get(plan.pointers, URIUtil.resource_base(base), %{})}
+        ref_object? -> plan
+        true -> enter_resource(plan, parent, base)
+      end
 
     schema
     |> Map.drop(overridden_keys)
@@ -165,7 +175,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
       {key, value} ->
         cond do
-          schema? and SchemaTraversal.instance_annotation?(key, value) ->
+          instance_owner? and SchemaTraversal.instance_annotation?(key, value) ->
             {key, value}
           ref_object? ->
             {key, rewrite(value, base, child(plan, key), :instance)}
