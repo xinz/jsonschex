@@ -5,9 +5,9 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   require SchemaTraversal
 
   # Rewriting runs only after discovery. It never loads or registers resources.
-  defstruct [:draft, :redirects, :relocations, pointers: %{}, route: %{}]
+  defstruct [:draft, :redirects, :relocations, :context_slot, pointers: %{}, route: %{}]
 
-  @type relocations :: %{optional(String.t()) => %{slot: String.t(), keys: [String.t()]}}
+  @type relocations :: %{optional(String.t()) => %{slot: String.t(), keys: [String.t()], root?: boolean()}}
 
   @spec new(map(), relocations()) :: %__MODULE__{}
   def new(graph, relocations) do
@@ -18,6 +18,21 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
       %{plan | pointers: pointer_routes(graph.visited_refs, redirects)}
     else
       plan
+    end
+  end
+
+  # A layout can displace unreferenced keywords just to isolate the entry.
+  # Only expose the slot as a pointer target when a reference actually uses it.
+  def entry_slot(%{relocations: moves}, _entry_base) when map_size(moves) == 0, do: nil
+  def entry_slot(plan, entry_base) do
+    base = URIUtil.resource_base(entry_base)
+
+    case Map.get(plan.relocations, base) do
+      %{root?: true, slot: slot} -> slot
+      %{keys: keys, slot: slot} ->
+        routes = Map.get(plan.pointers, base, %{})
+        if Enum.any?(keys, &Map.has_key?(routes, &1)), do: slot
+      nil -> nil
     end
   end
 
@@ -105,6 +120,12 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     end)
   end
 
+  # The context copy may register the same $id after the bundle root. Share its
+  # relocated targets without removing keys addressed through the parent document.
+  def rewrite(%{"$id" => _} = schema, base, %{context_slot: {path, slot, target}} = plan, role, path) do
+    schema |> object(base, plan, role, path, []) |> Map.put(slot, target)
+  end
+
   def rewrite(schema, base, plan, role, path) when is_map(schema) do
     role = if path == [], do: :schema, else: role
     object(schema, base, plan, role, path, [])
@@ -175,6 +196,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   end
 
   defp relocate_pointer(fragment, nil), do: fragment
+  defp relocate_pointer(nil, %{root?: true, slot: slot}), do: "/" <> slot
 
   defp relocate_pointer(fragment, %{slot: slot, keys: keys}) do
     with true <- URIUtil.pointer_fragment?(fragment),
