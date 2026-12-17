@@ -198,12 +198,12 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end, "draft7")
   end
 
-  defp index_schema_tree(state, schema, current_base, _source) when is_map(schema) do
+  defp index_schema_tree(state, schema, current_base, source) when is_map(schema) do
     new_base = ResourceContext.effective_base(schema, current_base, state.draft)
 
     state =
       case Map.get(schema, "$id") do
-        id when is_binary(id) -> put_resource_root(state, new_base, schema, current_base)
+        id when is_binary(id) -> put_resource_root(state, new_base, schema, current_base, source)
         _ -> state
       end
 
@@ -223,7 +223,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
     schema
     |> SchemaTraversal.metadata_subschemas()
-    |> Enum.reduce(state, fn subschema, acc -> index_schema_tree(acc, subschema, new_base) end)
+    |> Enum.reduce(state, fn subschema, acc -> index_schema_tree(acc, subschema, new_base, source) end)
   end
 
   defp index_schema_tree(state, _schema, _current_base, _source), do: state
@@ -370,10 +370,18 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
 
-  defp put_resource_root(state, uri, document, inherited_base) do
+  defp put_resource_root(state, uri, document, inherited_base, source \\ :structural) do
     # Anonymous resources use the empty URI key matched by local references.
-    roots = Map.put_new(state.resource_roots, URIUtil.resource_base(uri), {document, inherited_base})
-    %{state | resource_roots: roots}
+    base = URIUtil.resource_base(uri)
+    roots = Map.put_new(state.resource_roots, base, {document, inherited_base})
+
+    # A resource first discovered through a pointer can be hidden in a literal.
+    # Its selected extensions may need rewriting even outside schema slots.
+    if source == :pointer and not Map.has_key?(state.resource_roots, base) do
+      %{state | resource_roots: roots, pointer_roots: Map.put(state.pointer_roots, base, base)}
+    else
+      %{state | resource_roots: roots}
+    end
   end
 
   defp put_anchor(state, base_uri, anchor, schema, inherited_base) do
@@ -463,7 +471,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       state =
         state
         |> put_reachable_anchor(resolved, target, target_base)
-        |> index_schema_tree(target, target_base)
+        |> index_schema_tree(target, target_base, reference_source(resolved))
 
       anchor = URIUtil.fragment(ref)
 
@@ -509,17 +517,21 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
             {:ok, state}
 
           target ->
-            if state.draft == "draft7" and URIUtil.pointer_fragment?(URIUtil.fragment(resolved)) do
-              walk_reachable(target, target_base, dynamic_scope, state, :pointer)
-            else
-              state = put_reachable_anchor(state, resolved, target, target_base)
-              walk_reachable(target, target_base, dynamic_scope, state)
+            case reference_source(resolved) do
+              :pointer ->
+                walk_reachable(target, target_base, dynamic_scope, state, :pointer)
+              :structural ->
+                state = put_reachable_anchor(state, resolved, target, target_base)
+                walk_reachable(target, target_base, dynamic_scope, state)
             end
         end
       end
     end
   end
 
+  defp reference_source(resolved) do
+    if URIUtil.pointer_fragment?(URIUtil.fragment(resolved)), do: :pointer, else: :structural
+  end
 
   defp put_reachable_anchor(state, resolved, target, target_base) when is_map(target) do
     canonical_uri = canonical_ref_uri(resolved, state.base_aliases)

@@ -655,6 +655,179 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
     assert Enum.any?(type_errors, &match?(%{path: ["$ref"], rule: :type}, &1))
   end
 
+  describe "Draft 2020-12 bundle pointers into instance values" do
+    @remote "https://e.test/r"
+    @redirect "https://cdn.test/t"
+
+    test "a selected default follows the redirect in a standalone bundle, including under not" do
+      link = %{"$ref" => "#/default"}
+      literal = %{"$ref" => @remote}
+
+      for {rule, negated?} <- [{link, false}, {%{"not" => link}, true}] do
+        doc = Map.put(rule, "default", literal)
+        {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+        assert bundle["default"] === literal
+
+        for compiled <- schemas do
+          if negated? do
+            assert {:error, [%{rule: :not}]} = validate_local(compiled, 1)
+            assert :ok = validate_local(compiled, 2)
+          else
+            assert_pointer_values(compiled)
+          end
+        end
+      end
+    end
+
+    test "redirected targets do not change const or enum equality" do
+      literal = %{"$ref" => @remote}
+      loader = fn @remote -> {:ok, %{document: true, base_uri: @redirect}} end
+
+      for {key, value, pointer, rule} <- [{"const", literal, "#/const", :const}, {"enum", [literal], "#/enum/0", :enum}] do
+        doc = %{"$ref" => pointer, key => value}
+        {bundle, schemas} = compile_pointer_bundle(doc, [entry: "#", draft: "draft2020_12", loader: loader])
+        assert bundle[key] === value
+        assert {:ok, %{"$ref" => @redirect} = rewritten} = ExJSONPointer.resolve(bundle, bundle["$ref"])
+
+        for compiled <- schemas do
+          assert :ok = validate_local(compiled, literal)
+          assert {:error, [%{rule: ^rule, context: %{contrast: ^value}}]} = validate_local(compiled, rewritten)
+        end
+      end
+    end
+
+    test "dynamic references can select a literal or occur inside one" do
+      for {outer, inner} <- [{"$dynamicRef", "$ref"}, {"$ref", "$dynamicRef"}] do
+        doc = %{outer => "#/default", "default" => %{inner => @remote}}
+        {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+        assert bundle["default"] === doc["default"]
+        assert {:ok, %{^inner => @redirect}} = ExJSONPointer.resolve(bundle, bundle[outer])
+        for compiled <- schemas, do: assert_pointer_values(compiled)
+      end
+    end
+
+    test "a selected schema applies its own id and follows references beside a ref" do
+      literal = %{
+        "$id" => "https://e.test/inner.json",
+        "$ref" => "#/allow",
+        "allow" => true,
+        "allOf" => [%{"$ref" => "r"}]
+      }
+      doc = %{"$ref" => "#/default", "default" => literal}
+      {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+      assert bundle["default"] === literal
+      assert {:ok, copy} = ExJSONPointer.resolve(bundle, bundle["$ref"])
+      assert copy["$ref"] == "#/allow"
+      assert copy["allOf"] == [%{"$ref" => @redirect}]
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+
+    test "a fragment entry shares executable targets with its containing resource" do
+      literal = %{"$ref" => @remote}
+      doc = %{
+        "description" => "Container",
+        "entry" => %{"$ref" => "#/examples/0", "jsonschex_target_0" => "reserved"},
+        "examples" => [literal, literal, %{"$ref" => "https://unused.test/v"}]
+      }
+      {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts("#/entry"))
+      assert bundle["examples"] === doc["examples"]
+      assert bundle["jsonschex_target_0"] == "reserved"
+      assert {:ok, %{"$ref" => @redirect}} = ExJSONPointer.resolve(bundle, bundle["$ref"])
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+
+    test "a document without schema keywords retains its default when the entry becomes the root" do
+      literal = %{"$ref" => @remote}
+      doc = %{"entry" => %{"$ref" => "#/default"}, "default" => literal}
+      {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts("#/entry"))
+      assert bundle["default"] === literal
+      assert {:ok, %{"$ref" => @redirect}} = ExJSONPointer.resolve(bundle, bundle["$ref"])
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+
+    test "a separately mounted context keeps both selected and unselected defaults intact" do
+      link = %{"$ref" => @remote}
+      literal = %{"selected" => link, "unselected" => link}
+      doc = %{
+        "default" => literal,
+        "entry" => %{"$id" => "sub.json", "$ref" => "doc#/default/selected"}
+      }
+      opts = Keyword.put(redirect_opts("#/entry"), :base_uri, "https://e.test/doc")
+
+      for {source, base} <- [{doc, "https://e.test/"}, {Map.put(doc, "$id", "dir/doc"), "https://e.test/dir/"}] do
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(source, opts)
+        context = bundle["$defs"]["jsonschex_context_document"]
+        assert context["$id"] == base <> "doc"
+        assert bundle["$id"] == base <> "sub.json"
+        assert context["default"] === literal
+        assert "doc#" <> pointer = bundle["$ref"]
+        assert {:ok, %{"$ref" => @redirect}} = ExJSONPointer.resolve(context, "#" <> pointer)
+        assert {:ok, compiled} = JSONSchex.compile(bundle, draft: "draft2020_12")
+        assert_pointer_values(compiled)
+      end
+    end
+
+    test "a redirected external document uses its own pointer routes without reloading shared targets" do
+      literal = %{"$ref" => @remote}
+      external = %{"default" => literal, "examples" => [literal], "$ref" => "#/default"}
+      loader = fn
+        @retrieval ->
+          send(self(), {:loaded, @retrieval})
+          {:ok, %{document: external, base_uri: @canonical}}
+        @remote ->
+          send(self(), {:loaded, @remote})
+          {:ok, %{document: %{"const" => 1}, base_uri: @redirect}}
+      end
+      doc = %{"$ref" => @retrieval}
+      opts = [entry: "#", draft: "draft2020_12", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert_received {:loaded, @retrieval}
+      assert_received {:loaded, @remote}
+      refute_received {:loaded, _}
+      mounted = Enum.find(Map.values(bundle["$defs"]), &(&1["$id"] == @canonical))
+      assert mounted["default"] === literal
+      assert mounted["examples"] === [literal]
+      assert {:ok, %{"$ref" => @redirect}} = ExJSONPointer.resolve(mounted, mounted["$ref"])
+      assert {:ok, compiled} = JSONSchex.compile(bundle, draft: "draft2020_12")
+      assert_pointer_values(compiled)
+    end
+
+    test "both parent and resource pointers reach redirected targets inside the same child" do
+      literal = %{"$ref" => "r"}
+      child = %{"$id" => "child.json", "examples" => [literal, literal]}
+      doc = %{
+        "$id" => "https://e.test/doc",
+        "$defs" => %{"child" => child},
+        "allOf" => [%{"$ref" => "#/$defs/child/examples/0"}, %{"$ref" => "child.json#/examples/1"}]
+      }
+      {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+      assert bundle["$defs"]["child"]["examples"] === child["examples"]
+      for compiled <- schemas do
+        assert :ok = validate_local(compiled, 1)
+        assert {:error, [first, second]} = validate_local(compiled, 2)
+        assert %{rule: :const, context: %{contrast: 1}} = first
+        assert first == second
+      end
+    end
+
+    test "a pointer inside a literal resource can select a redirected extension" do
+      inner = %{"$id" => "https://e.test/inner.json", "$ref" => "#/x", "x" => %{"$ref" => "r"}}
+      doc = %{"$ref" => "#/default", "default" => inner}
+      {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+      assert bundle["default"] === inner
+      assert {:ok, %{"x" => %{"$ref" => @redirect}}} = ExJSONPointer.resolve(bundle, bundle["$ref"])
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+
+    test "without a redirect the original pointer is retained and unselected data is not loaded" do
+      loader = fn @remote -> {:ok, %{"const" => 1}} end
+      doc = %{"$ref" => "#/examples/0", "examples" => [%{"$ref" => @remote}, %{"$ref" => "https://unused.test/v"}]}
+      {bundle, schemas} = compile_pointer_bundle(doc, [entry: "#", draft: "draft2020_12", loader: loader])
+      assert Map.drop(bundle, ["$defs"]) === doc
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+  end
+
   test "JSON Pointer trailing literal # resolves keys consistently across literal and percent-encoded leading slashes" do
     for keyword <- ["$ref", "$dynamicRef"],
         ref <- ["#/$defs/x%23", "#%2F$defs/x%23", "#%2f$defs%2Fx%23"] do
@@ -1000,6 +1173,24 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         assert {:error, [%{rule: :type}]} = validate_local(compiled, "1")
       end
     end
+  end
+
+  defp redirect_opts(entry \\ "#") do
+    loader = fn @remote -> {:ok, %{document: %{"const" => 1}, base_uri: @redirect}} end
+    [entry: entry, draft: "draft2020_12", loader: loader]
+  end
+
+  # The standalone bundle must work without access to the discovery loader.
+  defp compile_pointer_bundle(doc, opts) do
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft2020_12")
+    {bundle, [direct, standalone]}
+  end
+
+  defp assert_pointer_values(compiled) do
+    assert :ok = validate_local(compiled, 1)
+    assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_local(compiled, 2)
   end
 
   defp response_component_document(name, target) do
