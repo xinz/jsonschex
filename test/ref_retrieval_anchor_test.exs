@@ -411,6 +411,263 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
              JSONSchex.compile(%{"$defs" => %{"bad" => 123}})
   end
 
+  describe "Draft 2020-12 scope discovery through explicit pointers" do
+    @pointer_opts [entry: "#/entry", draft: "draft2020_12"]
+
+    for {ref, anchor} <- [{"$ref", "$anchor"}, {"$dynamicRef", "$dynamicAnchor"}] do
+      test "#{ref} discovers #{anchor} in a selected literal for eager, JIT and standalone validation" do
+        link = %{unquote(ref) => "#/default"}
+        target = %{
+          "$defs" => %{"v" => %{unquote(anchor) => "hit", "const" => 1}},
+          unquote(ref) => "#hit"
+        }
+        doc = %{"description" => "Container", "entry" => link, "default" => target}
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, @pointer_opts)
+        assert Map.has_key?(direct.local_refs, "#/default")
+        assert direct.defs["#hit"].raw === doc
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @pointer_opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft2020_12")
+
+        for compiled <- [direct, %{direct | local_refs: %{}}, standalone], do: assert_pointer_values(compiled)
+      end
+    end
+
+    test "not rejects an actual anchor match instead of accepting a missing reference" do
+      doc = %{
+        "description" => "Container",
+        "entry" => %{"not" => %{"$ref" => "#/default"}},
+        "default" => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+      }
+      {_, [direct, standalone]} = compile_pointer_bundle(doc, @pointer_opts)
+
+      for compiled <- [direct, %{direct | local_refs: %{}}, standalone] do
+        assert {:error, [%{rule: :not}]} = validate_local(compiled, 1)
+        assert :ok = validate_local(compiled, 2)
+      end
+    end
+
+    test "an anchor reached through a literal keeps its original resource for subsequent pointers" do
+      doc = %{
+        "$id" => "https://e.test/doc",
+        "$defs" => %{"value" => %{"const" => 1}},
+        "entry" => %{"$ref" => "#/examples/0"},
+        "examples" => [%{
+          "$defs" => %{"v" => %{"$anchor" => "hit", "$ref" => "#/$defs/value"}, "value" => false},
+          "$ref" => "#hit"
+        }]
+      }
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, @pointer_opts)
+      assert direct.defs["https://e.test/doc#hit"].raw === doc
+      for compiled <- [direct, %{direct | local_refs: %{}}], do: assert_pointer_values(compiled)
+    end
+
+    test "crossed ids supply the lexical base without activating siblings or nested instance data" do
+      ignored = %{"$anchor" => "hit", "$schema" => "https://unused.test/meta", "const" => 2}
+      selected = %{
+        "$ref" => "#hit",
+        "$defs" => %{"real" => %{"$anchor" => "hit", "const" => 1}},
+        "default" => ignored
+      }
+      owner = %{"$id" => "dir/", "$anchor" => "ancestor", "a/b" => selected, "unused" => ignored}
+      doc = %{
+        "$id" => "https://e.test/root",
+        "entry" => %{"$ref" => "#%2Fexamples/-1/a~1b"},
+        "examples" => [ignored, owner]
+      }
+      opts = Keyword.put(@pointer_opts, :loader, fn uri -> flunk("Unexpected load: #{uri}") end)
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      assert direct.defs["https://e.test/dir/#hit"].raw === owner
+      refute Map.has_key?(direct.defs, "https://e.test/dir/#ancestor")
+      refute Map.has_key?(direct.defs, "https://e.test/root#hit")
+      for compiled <- [direct, %{direct | local_refs: %{}}], do: assert_pointer_values(compiled)
+    end
+
+    test "a pointer target can explicitly refer back to a crossed resource root" do
+      child = %{
+        "$id" => "sub/",
+        "$ref" => "#hit",
+        "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}},
+        "x" => %{"$ref" => "#"},
+        "default" => %{"$anchor" => "unused"}
+      }
+
+      doc = %{"$id" => "https://e.test/doc", "entry" => %{"$ref" => "#/default/x"}, "default" => child}
+      {_, [direct, standalone]} = compile_pointer_bundle(doc, @pointer_opts)
+      assert direct.defs["https://e.test/sub/#hit"].raw === child
+
+      for compiled <- [direct, %{direct | local_refs: %{}}, standalone] do
+        refute Map.has_key?(compiled.defs, "https://e.test/sub/#unused")
+        assert_pointer_values(compiled)
+      end
+    end
+
+    test "only the selected entry can activate a pointer into otherwise ignored instance data" do
+      fake = %{"$schema" => "https://unused.test/meta", "$anchor" => "unused", "const" => 2}
+      doc = %{
+        "description" => "Container",
+        "entry" => %{"$ref" => "#/default"},
+        "default" => %{"$ref" => "#hit", "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}},
+        "unselected" => %{"$ref" => "#/examples/0"},
+        "examples" => [fake]
+      }
+      opts = Keyword.put(@pointer_opts, :loader, fn uri -> flunk("Unexpected load: #{uri}") end)
+      assert {:ok, compiled} = JSONSchex.compile_fragment(doc, opts)
+      refute Map.has_key?(compiled.defs, "#unused")
+      refute Map.has_key?(compiled.local_refs, "#/examples/0")
+      assert_pointer_values(compiled)
+    end
+
+    test "a pointer can continue through an extension of a resource inside a literal" do
+      child = %{
+        "$id" => "dir/",
+        "$ref" => "#/x",
+        "x" => %{"$ref" => "#hit", "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}},
+        "other" => %{"$anchor" => "unused"}
+      }
+      doc = %{"$id" => "https://e.test/root", "entry" => %{"$ref" => "#/default"}, "default" => child}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(doc, @pointer_opts)
+      assert compiled.defs["https://e.test/dir/#hit"].raw === child
+      refute Map.has_key?(compiled.defs, "https://e.test/dir/#unused")
+      refute Map.has_key?(compiled.local_refs, "#/x")
+      for schema <- [compiled, %{compiled | local_refs: %{}}], do: assert_pointer_values(schema)
+    end
+
+    test "schema compilation follows extension pointers directly and through another pointer" do
+      target = %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+
+      for extension <- [target, %{"$ref" => "#/default"}] do
+        doc = %{
+          "$id" => "https://e.test/doc",
+          "$ref" => "#/ext",
+          "ext" => extension,
+          "default" => target,
+          "unused" => %{"$anchor" => "unused", "$schema" => "https://unused.test/meta"}
+        }
+
+        assert {:ok, compiled} = JSONSchex.compile(doc, draft: "draft2020_12", loader: &flunk/1)
+        refute Map.has_key?(compiled.defs, "https://e.test/doc#unused")
+        for schema <- [compiled, %{compiled | local_refs: %{}}], do: assert_pointer_values(schema)
+      end
+    end
+
+    test "a loaded resource follows an extension pointer into a literal before and after bundling" do
+      remote = "https://e.test/doc"
+      resource = %{
+        "$id" => remote,
+        "$ref" => "#/ext",
+        "ext" => %{"$ref" => "#/default"},
+        "default" => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+      }
+
+      opts = [entry: "#", draft: "draft2020_12", loader: fn ^remote -> {:ok, resource} end]
+      {_, schemas} = compile_pointer_bundle(%{"$ref" => remote}, opts)
+      for schema <- schemas, do: assert_pointer_values(schema)
+    end
+
+    test "a dynamic override selects a literal in the outer resource, including under not" do
+      doc = %{
+        "$id" => "https://e.test/outer",
+        "$defs" => %{
+          "override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/default"},
+          "base" => %{
+            "$id" => "base.json",
+            "$defs" => %{"default_slot" => %{"$dynamicAnchor" => "slot", "type" => "string"}},
+            "$dynamicRef" => "#slot"
+          }
+        },
+        "default" => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+      }
+
+      link = %{"$ref" => "base.json"}
+      for rule <- [link, %{"not" => link}] do
+        schema = Map.merge(doc, rule)
+        assert {:ok, compiled} = JSONSchex.compile(schema, draft: "draft2020_12")
+        {_, [direct, standalone]} = compile_pointer_bundle(schema, entry: "#", draft: "draft2020_12")
+
+        for candidate <- [compiled, direct, %{direct | local_refs: %{}}, standalone] do
+          if rule == link do
+            assert_pointer_values(candidate)
+          else
+            assert {:error, [%{rule: :not}]} = validate_local(candidate, 1)
+            assert :ok = validate_local(candidate, 2)
+          end
+        end
+      end
+    end
+
+    test "two paths to a shared resource discover their own dynamic overrides, not the fallback" do
+      branch = fn name, value ->
+        %{
+          "$id" => name,
+          "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/default"}},
+          "default" => %{"$ref" => "#hit", "$defs" => %{"v" => %{"$anchor" => "hit", "const" => value}}},
+          "$ref" => "shared"
+        }
+      end
+
+      shared = %{
+        "$id" => "shared",
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/default"}},
+        "default" => %{"$anchor" => "unused", "$schema" => "https://unused.test/meta"},
+        "$dynamicRef" => "#slot"
+      }
+
+      doc = %{
+        "$id" => "https://e.test/root",
+        "$defs" => %{"a" => branch.("a", 1), "b" => branch.("b", 2), "shared" => shared},
+        "properties" => %{"a" => %{"$ref" => "a"}, "b" => %{"$ref" => "b"}}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile(doc, draft: "draft2020_12", loader: &flunk/1)
+      refute Map.has_key?(compiled.defs, "https://e.test/shared#unused")
+      assert :ok = validate_local(compiled, %{"a" => 1, "b" => 2})
+
+      for {name, value} <- [{"a", 1}, {"b", 2}] do
+        assert {:error, [%{rule: :const, path: [^name], context: %{contrast: ^value}}]} =
+                 validate_local(compiled, %{name => 0})
+      end
+    end
+
+    test "static references and ordinary anchors cannot activate an outer dynamic override" do
+      for {ref, anchor} <- [{"$ref", "$dynamicAnchor"}, {"$dynamicRef", "$anchor"}] do
+        doc = %{
+          "$id" => "https://e.test/outer",
+          "$defs" => %{
+            "override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/default"},
+            "base" => %{
+              "$id" => "base.json",
+              "$defs" => %{"v" => %{anchor => "slot", "const" => 1}},
+              ref => "#slot"
+            }
+          },
+          "default" => %{"$anchor" => "unused", "$schema" => "https://unused.test/meta"},
+          "$ref" => "base.json"
+        }
+
+        assert {:ok, compiled} = JSONSchex.compile(doc, draft: "draft2020_12", loader: &flunk/1)
+        refute Map.has_key?(compiled.defs, "https://e.test/outer#unused")
+        assert_pointer_values(compiled)
+      end
+    end
+
+    test "a resource-qualified pointer resolves against the child rather than the containing document" do
+      child = %{
+        "$id" => "child.json",
+        "default" => %{"$ref" => "#hit", "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}
+      }
+      doc = %{
+        "$id" => "https://e.test/root",
+        "$defs" => %{"child" => child},
+        "default" => %{"$anchor" => "hit", "const" => 2},
+        "entry" => %{"$ref" => "child.json#/default"}
+      }
+      assert {:ok, compiled} = JSONSchex.compile_fragment(doc, @pointer_opts)
+      assert compiled.defs["https://e.test/child.json#hit"].raw === child
+      refute Map.has_key?(compiled.defs, "https://e.test/root#hit")
+      assert_pointer_values(compiled)
+    end
+  end
+
   test "anchors in instance data are ignored while a property named examples registers its anchor" do
     instance = %{"name" => "Ada", "$anchor" => "from_const"}
     doc = %{
@@ -808,6 +1065,19 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         assert %{rule: :const, context: %{contrast: 1}} = first
         assert first == second
       end
+    end
+
+    test "a generated pointer target exposes its resource for a second redirected pointer" do
+      inner = %{"$id" => "https://e.test/inner.json", "default" => %{"$ref" => "r"}}
+      doc = %{
+        "$id" => "https://e.test/doc",
+        "default" => inner,
+        "allOf" => [%{"$ref" => "#/default"}, %{"$ref" => "inner.json#/default"}]
+      }
+
+      {bundle, [direct, standalone]} = compile_pointer_bundle(doc, redirect_opts())
+      assert bundle["default"] === inner
+      for schema <- [direct, %{direct | local_refs: %{}}, standalone], do: assert_pointer_values(schema)
     end
 
     test "a pointer inside a literal resource can select a redirected extension" do

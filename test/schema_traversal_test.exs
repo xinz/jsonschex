@@ -225,6 +225,53 @@ defmodule JSONSchex.Test.SchemaTraversal do
     assert ScopeScanner.scan_document(document, base_uri, draft: "draft2020_12", schema_path: ["metadata"]) == expected
   end
 
+  test "pointer discovery follows literal chains once without publishing new root aliases" do
+    hit = %{"$anchor" => "hit", "const" => 1}
+    schema = %{
+      "$ref" => "#/default",
+      "default" => %{"$dynamicRef" => "#/examples/0"},
+      "examples" => [%{"$ref" => "#/default", "$defs" => %{"v" => hit}}, %{"$anchor" => "unused"}]
+    }
+    expected = {%{"#hit" => hit}, MapSet.new(["#/default"])}
+    assert ScopeScanner.scan_schema(schema) == expected
+    assert ScopeScanner.scan_document(schema, nil, schema_path: []) == expected
+  end
+
+  test "a pointer can wait for a resource first discovered inside another literal" do
+    base = "https://e.test/doc"
+    hit = %{"$dynamicAnchor" => "hit", "const" => 1}
+    child = %{"$id" => "child", "enum" => [hit]}
+    refs = [%{"$ref" => "child#/enum/0"}, %{"$ref" => "#/const"}]
+    for order <- [refs, Enum.reverse(refs)] do
+      schema = %{"allOf" => order, "const" => child}
+      {scopes, refs, owners} = ScopeScanner.scan_schema(schema, base_uri: base, with_resource_contexts: true)
+      assert scopes["https://e.test/child#hit"] == hit
+      assert owners["https://e.test/child#hit"] == %{raw: child, source_id: "https://e.test/child"}
+      assert refs == MapSet.new(["#/const"])
+    end
+  end
+
+  test "an unresolved pointer cannot publish ids from a partially matched instance path" do
+    unused = %{"$id" => "https://unused.test/", "$schema" => "https://unused.test/meta"}
+    opts = [entry: "#", loader: fn uri -> flunk("Unexpected load: #{uri}") end]
+
+    for {ref, value} <- [{"#/default/missing", unused}, {"#/default/-2", [unused]}] do
+      schema = %{"$ref" => ref, "default" => value}
+      assert ScopeScanner.scan_schema(schema) == {%{}, MapSet.new([ref])}
+      assert {:ok, compiled} = JSONSchex.compile_fragment(schema, opts)
+      assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found"}}]} = JSONSchex.validate(compiled, 1)
+    end
+  end
+
+  test "supplemental pointers preserve ordinary anchor precedence and owner metadata" do
+    real = %{"$anchor" => "hit", "const" => 1}
+    duplicate = %{"$anchor" => "hit", "const" => 2}
+    schema = %{"$defs" => %{"real" => real}, "$ref" => "#/default", "default" => duplicate}
+    {scopes, _, owners} = ScopeScanner.scan_schema(schema, with_resource_contexts: true)
+    assert scopes["#hit"] === real
+    assert owners["#hit"].raw === schema
+  end
+
   test "Draft 7 document dynamic-ref annotations do not eagerly compile their targets" do
     document = %{
       "metadata" => %{"$anchor" => "ignored", "$dynamicAnchor" => "also-ignored", "$dynamicRef" => "#/unused"},
