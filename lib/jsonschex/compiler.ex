@@ -50,7 +50,8 @@ defmodule JSONSchex.Compiler do
   #     of `:dynamicRef`, `:allOf`, `:anyOf`, `:oneOf`, `:not`, `:if`,
   #     `:dependentSchemas`, and `:dependencies`.
   #   Tier 3 (`finalizers`): `:unevaluatedProperties` and `:unevaluatedItems`.
-  # Relative order is preserved within each bucket.
+  # Relative order is preserved within each bucket. See prepend_locals/2
+  # for the narrow exception at the boundary between tiers 1 and 2.
   @guard_rules [
     :type,
     :const,
@@ -771,9 +772,39 @@ defmodule JSONSchex.Compiler do
     {guards_rev, locals_rev, deferred_rev} = partition_rules(base_rules, [], [], [])
     tail = :lists.reverse(deferred_rev, finalizers)
     tail = if ref_rule != nil, do: [ref_rule | tail], else: tail
-    tail = :lists.reverse(locals_rev, tail)
+    tail = prepend_locals(locals_rev, tail)
     :lists.reverse(guards_rev, tail)
   end
+
+  # Without maxContains, a failing scan must reach the end of the array.
+  # Swap only adjacent, shallow checks: crossing a reference or pattern could
+  # suppress a loader call or hide an indeterminate match under `not`.
+  defp prepend_locals(
+         [%Rule{name: :contains, params: %{schema: item, max: nil}} = scan | rest] = locals_rev,
+         [%Rule{name: name, params: branches} = check | tail] = deferred
+       ) when name in [:allOf, :anyOf, :oneOf] and item.rules != [] do
+    if shallow_item?(item) and Enum.all?(branches, &shallow_prefix?/1) do
+      :lists.reverse(rest, [check, scan | tail])
+    else
+      :lists.reverse(locals_rev, deferred)
+    end
+  end
+
+  defp prepend_locals(locals_rev, tail), do: :lists.reverse(locals_rev, tail)
+
+  defp shallow_prefix?(%Schema{rules: rules}) do
+    case rules do
+      [%Rule{name: :prefixItems, params: items}] ->
+        Enum.all?(items, &shallow_item?/1)
+
+      [%Rule{name: :type, params: "array"}, %Rule{name: :prefixItems, params: items}] ->
+        Enum.all?(items, &shallow_item?/1)
+
+      _ -> false
+    end
+  end
+
+  defp shallow_item?(%Schema{rules: rules}), do: Enum.all?(rules, &(&1.name in @guard_rules))
 
   defp partition_rules([], guards_rev, locals_rev, deferred_rev) do
     {guards_rev, locals_rev, deferred_rev}
