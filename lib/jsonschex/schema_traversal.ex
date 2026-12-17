@@ -29,14 +29,14 @@ defmodule JSONSchex.SchemaTraversal do
   )
   @list_value_keywords ~w(required enum examples)
   @boolean_value_keywords ~w(uniqueItems readOnly writeOnly deprecated)
-
+  @instance_values ~w(const default)
+  @instance_lists ~w(examples enum)
 
   @doc false
-  def instance_annotation?("const", _value), do: true
-  def instance_annotation?("default", _value), do: true
-  def instance_annotation?("examples", value), do: is_list(value)
-  def instance_annotation?("enum", value), do: is_list(value)
-  def instance_annotation?(_key, _value), do: false
+  def instance_keyword?(key), do: key in @instance_values or key in @instance_lists
+
+  @doc false
+  def instance_annotation?(key, value), do: key in @instance_values or (key in @instance_lists and is_list(value))
 
   # A response's `description` can look schema-like, but only a document node
   # starts an OpenAPI path. In a known schema these names are extensions.
