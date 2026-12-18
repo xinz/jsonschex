@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Speed up `JSONSchex.valid?/2` by avoiding a redundant lookup of compiled validation rules, especially when checking many array items or schema branches. ([#55](https://github.com/xinz/jsonschex/pull/55))
+
 Fix a performance regression in `JSONSchex.valid?/2` that could cause `contains` to scan the entire array for each rejected branch. The compiler now runs eligible `allOf`, `anyOf`, and `oneOf` checks on `prefixItems` before `contains` when no `maxContains` bound is set. ([#54](https://github.com/xinz/jsonschex/pull/54))
 
 Fix a Draft 2020-12 regression that could cause `ref_not_found` errors or let invalid input pass under `not` when JSON Pointers select schemas inside instance values or extension fields. Compilation now discovers anchors and embedded resources in those targets and respects `$dynamicRef` overrides. Regenerate affected bundles from their original source documents. ([#53](https://github.com/xinz/jsonschex/pull/53))
