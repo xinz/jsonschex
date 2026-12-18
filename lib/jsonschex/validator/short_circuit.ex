@@ -62,7 +62,8 @@ defmodule JSONSchex.Validator.ShortCircuit do
     match?({:ok, _}, eval_entry(schema, data, ctx))
   end
 
-  def valid_entry?(%Schema{rules: []}, _data, _ctx), do: true
+  # Match the next clause's fields so the compiler can extract both in one pass.
+  def valid_entry?(%Schema{rules: [], needs_scope_update: _}, _data, _ctx), do: true
 
   def valid_entry?(%Schema{rules: rules, needs_scope_update: false}, data, ctx) do
     run_rules(rules, data, ctx)
