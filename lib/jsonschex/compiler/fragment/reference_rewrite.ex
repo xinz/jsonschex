@@ -8,7 +8,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # Rewriting runs only after discovery. It never loads or registers resources.
   defstruct [:draft, :redirects, :relocations, :context_slot, pointers: %{}, route: %{}, targets: %{}]
 
-  @type relocations :: %{optional(String.t()) => %{slot: String.t(), keys: [String.t()], root?: boolean()}}
+  @type relocations :: %{optional(String.t()) => %{slot: [String.t()], keys: [String.t()], root?: boolean()}}
 
   @spec new(map(), relocations(), map()) :: %__MODULE__{}
   def new(graph, relocations, entry) do
@@ -27,13 +27,14 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     end
   end
 
-  # A layout can displace unreferenced keywords just to isolate the entry.
-  # Only expose the slot as a pointer target when a reference actually uses it.
+  # A second copy of the entry resource in the context must expose the same
+  # targets. Draft 7 can omit its raw slot when no pointer uses a displaced key.
   def entry_slot(%{relocations: moves}, _entry_base) when map_size(moves) == 0, do: nil
   def entry_slot(plan, entry_base) do
     base = URIUtil.resource_base(entry_base)
 
     case Map.get(plan.relocations, base) do
+      %{slot: slot} when plan.draft == "draft2020_12" -> slot
       %{root?: true, slot: slot} -> slot
       %{keys: keys, slot: slot} ->
         routes = Map.get(plan.pointers, base, %{})
@@ -47,13 +48,22 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
       when map_size(redirects) == 0 and map_size(moves) == 0, do: value
 
   def resource(schema, base, plan, role, path) when is_map(schema) do
-    resource_object(schema, base, plan, role, path, [])
+    object(schema, base, plan, role, path, true)
   end
 
   def resource(value, base, plan, role, path), do: rewrite(value, base, plan, role, path)
 
-  def resource_object(schema, base, plan, role, path, overridden_keys) do
-    object(schema, base, plan, role, path, overridden_keys, true)
+  # The same slot must be free in both the bundle and its context copy.
+  def storage_key(owner, entry, index \\ 0) do
+    key = "jsonschex_raw_#{index}"
+    if (is_map(owner) and Map.has_key?(owner, key)) or (is_map(entry) and Map.has_key?(entry, key)),
+      do: storage_key(owner, entry, index + 1),
+      else: key
+  end
+
+  def put_slot(schema, [key], target), do: Map.put(schema, key, target)
+  def put_slot(schema, [defs, key], target) do
+    Map.update(schema, defs, %{key => target}, &Map.put(&1, key, target))
   end
 
   # A child can be addressed both through the parent document and by its own
@@ -116,11 +126,11 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # The context copy may register the same $id after the bundle root. Share its
   # relocated targets without removing keys addressed through the parent document.
   def rewrite(%{"$id" => _} = schema, base, %{context_slot: {path, slot, target}} = plan, role, path) do
-    schema |> object(base, plan, role, path, [], false) |> Map.put(slot, target)
+    schema |> object(base, plan, role, path, false) |> put_slot(slot, target)
   end
 
   def rewrite(schema, base, plan, role, path) when is_map(schema) do
-    object(schema, base, plan, role, path, [], false)
+    object(schema, base, plan, role, path, false)
   end
 
   def rewrite(list, base, %{route: route} = plan, role, nil) when is_list(list) and map_size(route) == 0 do
@@ -148,9 +158,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   def rewrite(value, _base, _plan, _role, _path), do: value
 
-  # Infer context and resolve $id from the original object, but never descend
-  # into fields the entry will replace. Map keys in a named collection are data.
-  defp object(schema, parent, plan, role, path, overridden_keys, resource_root?) do
+  defp object(schema, parent, plan, role, path, resource_root?) do
     role = if path == [], do: :schema, else: role
     schema? = SchemaTraversal.schema_context?(schema, role, plan.draft)
     instance_owner? = PointerRoutes.instance_owner?(schema?, plan.draft, resource_root?)
@@ -165,7 +173,6 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
       end
 
     schema
-    |> Map.drop(overridden_keys)
     |> Map.new(fn
       {"$ref", ref} when is_binary(ref) ->
         {"$ref", rewrite_ref(ref, base, plan)}
@@ -225,14 +232,14 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   end
 
   defp relocate_pointer(fragment, nil), do: fragment
-  defp relocate_pointer(nil, %{root?: true, slot: slot}), do: "/" <> slot
+  defp relocate_pointer(nil, %{root?: true, slot: slot}), do: "/" <> Enum.join(slot, "/")
 
   defp relocate_pointer(fragment, %{slot: slot, keys: keys}) do
     with true <- URIUtil.pointer_fragment?(fragment),
          {:ok, [key | _]} <- ExJSONPointer.decode_path("#" <> fragment),
          true <- key in keys do
       # Preserve the original spelling and encoding of every pointer token.
-      "/" <> slot <> fragment
+      "/" <> Enum.join(slot, "/") <> fragment
     else
       _ -> fragment
     end
