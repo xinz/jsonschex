@@ -194,7 +194,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
     anchors = Enum.reduce(scope_map(registry), %{}, &index_dynamic_anchor/2)
     pending = entry_refs(document, base_uri, path, candidates, anchors)
-    {registry, seen} = discover(pending, {registry, anchors}, root, %{}, %{})
+    {registry, seen} = discover(pending, {registry, anchors}, root, %{})
 
     # Filter only literal aliases. Ordinary eager aliases keep their existing
     # semantics, even when their caller belongs to a different resource.
@@ -212,14 +212,14 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   # A document scan without an entry includes all structural candidates. For
   # compilation only references reachable from the selected schema may opt in.
   defp entry_refs(_document, _base, nil, candidates, anchors) do
-    for {base, ref, _} <- candidates, do: {base, ref, "$ref", Map.get(anchors, base, %{})}
+    for {base, ref, _} <- candidates, do: {base, ref, "$ref", Map.get(anchors, base, %{}), nil}
   end
 
-  defp entry_refs(document, base, [], _candidates, anchors), do: active_refs(document, base, {anchors, %{}}, [])
+  defp entry_refs(document, base, [], _candidates, anchors), do: active_refs(document, base, {anchors, %{}, nil}, [])
 
   defp entry_refs(document, base, path, _candidates, anchors) do
     case ResourceContext.resolve_path(document, base, path) do
-      {:ok, entry} -> active_refs(entry.target, entry.inherited_base, {anchors, %{}}, [])
+      {:ok, entry} -> active_refs(entry.target, entry.inherited_base, {anchors, %{}, nil}, [])
       :error -> []
     end
   end
@@ -243,33 +243,84 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp active_refs(_, _, _, pending), do: pending
 
-  defp active_refs_at_base(schema, base, {anchors, outer}, pending) when is_map(schema) do
-    # Only the outermost binding for each name affects dynamic resolution.
-    # Equivalent paths thus share a visit, and cycles cannot grow the scope.
+  defp active_refs_at_base(schema, base, {anchors, outer, caller}, pending) when is_map(schema) do
+    # Keep actual outermost bindings for resolution, even for names first read
+    # inside a pointer target. Only the visit key projects this environment.
     bindings = Map.merge(Map.get(anchors, URIUtil.resource_base(base), %{}), outer)
 
     pending =
       for {keyword, ref} <- [{"$ref", schema["$ref"]}, {"$dynamicRef", schema["$dynamicRef"]}],
           is_binary(ref),
           reduce: pending do
-        acc -> [{base, ref, keyword, bindings} | acc]
+        acc -> [{base, ref, keyword, bindings, caller} | acc]
       end
 
-    Enum.reduce(SchemaTraversal.active_subschemas(schema), pending, &active_refs(&1, base, {anchors, bindings}, &2))
+    scope = {anchors, bindings, caller}
+    Enum.reduce(SchemaTraversal.active_subschemas(schema), pending, &active_refs(&1, base, scope, &2))
   end
 
   defp active_refs_at_base(_, _, _, pending), do: pending
 
-  defp discover([], {registry, _anchors}, _root, seen, _waiting), do: {registry, seen}
+  # Start with one visit per target. A dynamic read can distinguish paths to
+  # its caller and that caller's predecessors, but not unrelated branches.
+  # Replay from the original registry only if a merged path might differ.
+  defp discover(pending, index, root, needed) do
+    state = %{needed: needed, seen: %{}, parents: %{}, reads: [], merged: %{}}
+    {registry, state} = walk(pending, index, root, state, %{})
 
-  defp discover([{parent, ref, keyword, bindings} = item | pending], {registry, anchors} = index, root, seen, waiting) do
-    {base, fragment} = key = reference_key(parent, ref) |> select_target(keyword, bindings, anchors)
+    # Recompute dependencies over this pass's edges: a new override can add
+    # a caller to an old target. Only grow the projection between passes.
+    expanded =
+      if map_size(state.merged) == 0 or state.reads == [] do
+        needed
+      else
+        reads = propagate_reads(state.reads, state.parents, %{})
+        Map.merge(needed, reads, fn _, old, new -> Map.merge(old, new) end)
+      end
+
+    if Enum.any?(state.merged, fn {key, _} -> expanded[key] != needed[key] end) do
+      discover(pending, index, root, expanded)
+    else
+      {registry, state.seen}
+    end
+  end
+
+  defp record_edge(state, nil, _key, _read), do: state
+
+  defp record_edge(state, caller, key, read) do
+    parents = Map.update(state.parents, key, [caller], &[caller | &1])
+    reads = if read, do: [{caller, read} | state.reads], else: state.reads
+    %{state | parents: parents, reads: reads}
+  end
+
+  # Each (target, name) pair propagates once, including around cycles.
+  defp propagate_reads([], _parents, needed), do: needed
+
+  defp propagate_reads([{key, name} | rest], parents, needed) do
+    names = Map.get(needed, key, %{})
+
+    if Map.has_key?(names, name) do
+      propagate_reads(rest, parents, needed)
+    else
+      rest = Enum.reduce(Map.get(parents, key, []), rest, &[{&1, name} | &2])
+      propagate_reads(rest, parents, Map.put(needed, key, Map.put(names, name, true)))
+    end
+  end
+
+  defp walk([], {registry, _anchors}, _root, state, _waiting), do: {registry, state}
+
+  defp walk([item | pending], {registry, anchors} = index, root, state, waiting) do
+    {parent, ref, keyword, bindings, caller} = item
+    {{base, fragment} = key, read} = select_target(reference_key(parent, ref), keyword, bindings, anchors)
+    state = record_edge(state, caller, key, read)
     uri = if URIUtil.pointer_fragment?(fragment), do: base, else: URIUtil.join_fragment(base, fragment)
-    visits = Map.get(seen, key, %{})
+    visits = Map.get(state.seen, key, %{})
+    scope = Map.take(bindings, Map.keys(Map.get(state.needed, key, %{})))
 
     cond do
-      Map.has_key?(visits, bindings) ->
-        discover(pending, index, root, seen, waiting)
+      previous = Map.get(visits, scope) ->
+        merged = if previous == bindings, do: state.merged, else: Map.put(state.merged, key, true)
+        walk(pending, index, root, %{state | merged: merged}, waiting)
 
       owner = pointer_owner(uri, root, registry) ->
         {extra, target, target_base} = scan_target(owner, base, fragment, registry)
@@ -282,14 +333,14 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
             {ready ++ queue, blocked, anchors}
           end)
 
-        pending = active_refs_at_base(target, target_base, {anchors, bindings}, pending)
-        seen = Map.put(seen, key, Map.put(visits, bindings, true))
-        discover(pending, {merge_scopes(registry, extra), anchors}, root, seen, waiting)
+        pending = active_refs_at_base(target, target_base, {anchors, bindings, key}, pending)
+        seen = Map.put(state.seen, key, Map.put(visits, scope, bindings))
+        walk(pending, {merge_scopes(registry, extra), anchors}, root, %{state | seen: seen}, waiting)
 
       true ->
         # A later pointer may reveal this resource. Never consult the loader.
         waiting = Map.update(waiting, uri, [item], &[item | &1])
-        discover(pending, index, root, seen, waiting)
+        walk(pending, index, root, state, waiting)
     end
   end
 
@@ -297,12 +348,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   # the same dynamic anchor, never for a pointer or an ordinary $anchor.
   defp select_target({base, name} = key, "$dynamicRef", bindings, anchors) when is_binary(name) do
     case anchors do
-      %{^base => %{^name => _}} -> {Map.get(bindings, name, base), name}
-      _ -> key
+      %{^base => %{^name => _}} -> {{Map.get(bindings, name, base), name}, name}
+      _ -> {key, nil}
     end
   end
 
-  defp select_target(key, _keyword, _bindings, _anchors), do: key
+  defp select_target(key, _keyword, _bindings, _anchors), do: {key, nil}
 
   defp reference_key(parent, ref) when ref in ["", "#"], do: {URIUtil.resource_base(parent), nil}
   defp reference_key(parent, "#" <> fragment), do: {URIUtil.resource_base(parent), fragment}
