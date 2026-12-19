@@ -23,13 +23,13 @@ defmodule JSONSchex.ErrorFormatter do
   end
 
   def format(%Error{rule: :invalid_regex, path: path, context: %{error_detail: error}}) do
-    msg = "Invalid regex at schema #{format_path(path)}: #{error}"
     formatted_path = format_path(path)
+    msg = "Invalid regex at schema #{formatted_path}: #{error}"
     if formatted_path == "/", do: msg, else: "At #{formatted_path}: #{msg}"
   end
 
   def format(%Error{} = error) do
-    path = format_path(error.path)
+    path = format_instance_path(error.path)
     msg = format_message(error)
     if path == "/", do: msg, else: "At #{path}: #{msg}"
   end
@@ -215,13 +215,13 @@ defmodule JSONSchex.ErrorFormatter do
 
   defp format_message(%Error{rule: rule}), do: "Validation failed for rule: #{inspect(rule)}"
 
+  # Validation prepends each descent; compiler paths are already root-first.
+  defp format_instance_path([_, _ | _] = path), do: format_path(Enum.reverse(path))
+  defp format_instance_path(path), do: format_path(path)
+
   defp format_path(path) when is_binary(path), do: path
-  defp format_path([]), do: "/"
-  defp format_path([single]) when is_binary(single) or is_integer(single), do: "/" <> to_string(single)
-  defp format_path(path) when is_list(path) do
-    iodata = [?/ | Enum.intersperse(Enum.reverse(path), ?/)]
-    IO.iodata_to_binary(iodata)
-  end
+  defp format_path([single]), do: "/" <> to_string(single)
+  defp format_path([_ | _] = path), do: "/" <> Enum.join(path, "/")
   defp format_path(_), do: "/"
 
   defp format_invalid_keyword(kw, value, %{contrast: "string"}) when kw in ["$ref", "$id", "$dynamicRef"] do
