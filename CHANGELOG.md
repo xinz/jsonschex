@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.format_error/1` so nested array indices appear as decimal numbers instead of raw bytes and schema paths appear in root-to-leaf order. Formatting errors with large array indices or keywords such as `allOf` no longer raises `ArgumentError`. ([#56](https://github.com/xinz/jsonschex/pull/56))
+
 Speed up `JSONSchex.valid?/2` by avoiding a redundant lookup of compiled validation rules, especially when checking many array items or schema branches. ([#55](https://github.com/xinz/jsonschex/pull/55))
 
 Fix a performance regression in `JSONSchex.valid?/2` that could cause `contains` to scan the entire array for each rejected branch. The compiler now runs eligible `allOf`, `anyOf`, and `oneOf` checks on `prefixItems` before `contains` when no `maxContains` bound is set. ([#54](https://github.com/xinz/jsonschex/pull/54))
