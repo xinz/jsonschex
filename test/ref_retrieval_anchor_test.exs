@@ -618,13 +618,67 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         "properties" => %{"a" => %{"$ref" => "a"}, "b" => %{"$ref" => "b"}}
       }
 
-      assert {:ok, compiled} = JSONSchex.compile(doc, draft: "draft2020_12", loader: &flunk/1)
-      refute Map.has_key?(compiled.defs, "https://e.test/shared#unused")
-      assert :ok = validate_local(compiled, %{"a" => 1, "b" => 2})
+      # The only read of slot may be invisible until a pointer selects it.
+      target = %{
+        "$dynamicAnchor" => "again",
+        "$dynamicRef" => "#slot",
+        "properties" => %{"next" => %{"$ref" => "shared"}, "child" => %{"$dynamicRef" => "#again"}}
+      }
+      hidden = shared |> Map.delete("$dynamicRef") |> Map.merge(%{"$ref" => "#/examples/0", "examples" => [target]})
 
-      for {name, value} <- [{"a", 1}, {"b", 2}] do
-        assert {:error, [%{rule: :const, path: [^name], context: %{contrast: ^value}}]} =
-                 validate_local(compiled, %{name => 0})
+      for target <- [shared, hidden] do
+        raw = put_in(doc, ["$defs", "shared"], target)
+        opts = [draft: "draft2020_12", loader: &flunk/1]
+        assert {:ok, schema} = JSONSchex.compile(raw, opts)
+        assert {:ok, fragment} = JSONSchex.compile_fragment(raw, [entry: "#"] ++ opts)
+
+        for compiled <- [schema, fragment] do
+          refute Map.has_key?(compiled.defs, "https://e.test/shared#unused")
+          assert :ok = validate_local(compiled, %{"a" => 1, "b" => 2})
+
+          for {name, value} <- [{"a", 1}, {"b", 2}] do
+            assert {:error, [%{rule: :const, path: [^name], context: %{contrast: ^value}}]} =
+                     validate_local(compiled, %{name => 0})
+          end
+        end
+      end
+    end
+
+    test "a newly discovered caller inherits the dynamic reads of an already visited target" do
+      # One route reaches the reader directly. The others share a bridge that
+      # must distinguish their value bindings even if it was discovered later.
+      branches = for name <- ["a", "b", "c"], into: %{} do
+        route = if name == "a", do: "reader", else: "bridge"
+        {name, %{
+          "$id" => name,
+          "$ref" => "gate",
+          "$defs" => %{
+            "route" => %{"$dynamicAnchor" => "route", "$ref" => route},
+            "value" => %{"$dynamicAnchor" => "value", "$ref" => "#/default"}
+          },
+          "default" => %{"$anchor" => "hit", "const" => name}
+        }}
+      end
+
+      reader = fn id, name ->
+        %{"$id" => id, "$dynamicRef" => "#" <> name, "$defs" => %{"fallback" => %{"$dynamicAnchor" => name}}}
+      end
+      defs = Map.merge(branches, %{
+        "gate" => reader.("gate", "route"),
+        "bridge" => %{"$id" => "bridge", "$ref" => "reader"},
+        "reader" => reader.("reader", "value")
+      })
+
+      for order <- [~w(a b c), ~w(c b a)] do
+        doc = %{
+          "$id" => "https://e.test/root",
+          "$defs" => defs,
+          "anyOf" => Enum.map(order, &%{"$ref" => &1})
+        }
+        assert {:ok, compiled} = JSONSchex.compile(doc, draft: "draft2020_12", loader: &flunk/1)
+        for name <- order do
+          assert Map.has_key?(compiled.defs, "https://e.test/#{name}#hit"), "missing #{name} for #{inspect(order)}"
+        end
       end
     end
 
