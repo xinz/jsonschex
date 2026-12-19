@@ -424,6 +424,17 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert List.starts_with?(error.context.error_detail, ~c"missing terminating ]") == true
     end
 
+    test "formats atom applicator names in root-first schema paths" do
+      for name <- [:allOf, :anyOf, :oneOf] do
+        schema = %{Atom.to_string(name) => [%{"pattern" => "["}]}
+        assert {:error, %Error{rule: :invalid_regex} = error} = JSONSchex.compile(schema)
+        assert error.path == [name, "pattern"]
+
+        assert JSONSchex.format_error(error) ==
+                 "At /#{name}/pattern: Invalid regex at schema /#{name}/pattern: #{error.context.error_detail}"
+      end
+    end
+
     test "returns structured error for invalid patternProperties regex" do
       schema = %{
         "patternProperties" => %{
@@ -465,6 +476,9 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert error.rule == :unsupported_vocabulary
       assert error.path == ["$vocabulary", "http://example.com/vocab/unknown"]
       assert error.value == true
+
+      uri = "http://example.com/vocab/unknown"
+      assert JSONSchex.format_error(error) == "At /$vocabulary/#{uri}: Unsupported required vocabulary: #{uri}"
     end
   end
 
@@ -480,6 +494,9 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert error.path == ["$defs", "bad_def", "pattern"]
       assert error.value == "["
       assert List.starts_with?(error.context.error_detail, ~c"missing terminating ]") == true
+
+      path = "/$defs/bad_def/pattern"
+      assert JSONSchex.format_error(error) == "At #{path}: Invalid regex at schema #{path}: #{error.context.error_detail}"
     end
   end
 end
