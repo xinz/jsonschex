@@ -18,7 +18,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   # Plan all moves before emitting any refs: pointers may address a resource
   # mounted later in the bundle, including through a loader redirect.
-  def plan(document, base, context, entry, external, reached) do
+  def plan(document, base, context, entry, %{external_resources: external}, reached) do
     moves =
       Enum.reduce(external, %{}, fn {uri, raw}, acc ->
         add_resource(acc, uri, raw, %{}, :resource)
@@ -50,7 +50,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     case displaced_keys(raw, entry, mode) do
       [] when mode != :nested_with_root -> moves
       keys ->
-        move = %{slot: storage_key(raw, entry, 0), keys: keys, root?: mode == :nested_with_root}
+        move = %{slot: [ReferenceRewrite.storage_key(raw, entry)], keys: keys, root?: mode == :nested_with_root}
         Map.put(moves, URIUtil.resource_base(uri), move)
     end
   end
@@ -111,11 +111,6 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   end
 
   defp collect_displaced(_raw, _parent, _reached, acc), do: acc
-
-  defp storage_key(raw, entry, n) do
-    key = "jsonschex_raw_#{n}"
-    if Map.has_key?(raw, key) or Map.has_key?(entry, key), do: storage_key(raw, entry, n + 1), else: key
-  end
 
   def build_root(document, entry, context, rewrite) do
     role = if context.resource === document, do: :document, else: :schema
@@ -179,7 +174,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   defp relocate(schema, %{slot: slot, keys: keys}) do
     {data, visible} = Map.split(schema, keys)
-    Map.put(visible, slot, data)
+    ReferenceRewrite.put_slot(visible, slot, data)
   end
 
   # Only the reference is executable. Metadata and generated definitions

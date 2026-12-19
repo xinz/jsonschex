@@ -1,6 +1,8 @@
 defmodule JSONSchex.Test.Draft7Bundle do
   use ExUnit.Case, async: true
 
+  import JSONSchex.Test.BundleHelpers, only: [bounded_validation: 1]
+
   @base "https://e.test/doc"
   @opts [entry: "#/entry", draft: "draft7", base_uri: @base]
   @target %{"$id" => "#hit", "const" => 1}
@@ -1239,27 +1241,6 @@ defmodule JSONSchex.Test.Draft7Bundle do
     assert_values(compiled)
     assert {:error, %{rule: :draft_conflict}} = JSONSchex.bundle_fragment(doc, entry: "#/entry", draft: "draft2020_12")
     assert {:error, %{rule: :invalid_draft}} = JSONSchex.bundle_fragment(doc, entry: "#/entry", draft: "unknown")
-  end
-
-  # A broken bundle can re-enter the entry at the same instance location indefinitely.
-  defp bounded_validation(fun) do
-    heap = %{size: 250_000, kill: true, error_logger: false}
-    {pid, monitor} = :erlang.spawn_opt(fun, [:monitor, {:max_heap_size, heap}])
-
-    receive do
-      {:DOWN, ^monitor, :process, ^pid, :normal} -> :ok
-      {:DOWN, ^monitor, :process, ^pid, :killed} ->
-        flunk("Validation was killed (heap limit: #{heap.size} words); check for a recursive bundle reference")
-      {:DOWN, ^monitor, :process, ^pid, {error, stack}} when is_exception(error) ->
-        reraise error, stack
-      {:DOWN, ^monitor, :process, ^pid, reason} ->
-        flunk("Validation exited unexpectedly: #{inspect(reason)}")
-    after
-      1_000 ->
-        Process.exit(pid, :kill)
-        Process.demonitor(monitor, [:flush])
-        flunk("Validation did not terminate within 1 second")
-    end
   end
 
   defp nested_redirect_opts(value \\ 1) do

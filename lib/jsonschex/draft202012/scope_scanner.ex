@@ -13,6 +13,13 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     |> finish(schema, base_uri, [])
   end
 
+  # Bundle layout only needs declarations visible without following references
+  # to decide whether a local anchor still needs a generated definition.
+  def structural_scopes(schema, base_uri \\ nil) do
+    {scopes, _, _} = do_scan_schema(schema, base_uri, nil, {%{}, nil, []})
+    scopes
+  end
+
   def scan_document(document, base_uri, opts) do
     {owner, registry} = initial_registry(document, base_uri, opts)
     path = Keyword.get(opts, :schema_path)

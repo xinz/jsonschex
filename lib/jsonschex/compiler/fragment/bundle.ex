@@ -64,8 +64,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
   defp assemble(document, entry, context, base_uri, path, layout, graph) do
-    reached = reached_bases(graph)
-    {relocations, hidden} = layout.plan(document, base_uri, context, entry, graph.external_resources, reached)
+    reached = reached_bases(graph, context)
+    {relocations, hidden} = layout.plan(document, base_uri, context, entry, graph, reached)
 
     rewrite = ReferenceRewrite.new(graph, relocations, entry)
     assembly = %{layout: layout, rewrite: rewrite, entry_slot: ReferenceRewrite.entry_slot(rewrite, context.entry_base)}
@@ -126,7 +126,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
     rewrite =
       case context.path_in_resource do
-        [_ | _] = rest when is_binary(slot) -> %{rewrite | context_slot: {rest, slot, Map.fetch!(bundle, slot)}}
+        [_ | _] = rest when is_list(slot) -> %{rewrite | context_slot: {rest, slot, get_in(bundle, slot)}}
         _ -> rewrite
       end
 
@@ -375,9 +375,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     base = URIUtil.resource_base(uri)
     roots = Map.put_new(state.resource_roots, base, {document, inherited_base})
 
-    # A resource first discovered through a pointer can be hidden in a literal.
-    # Its selected extensions may need rewriting even outside schema slots.
-    if source == :pointer and not Map.has_key?(state.resource_roots, base) do
+    # An explicit 2020-12 pointer exposes the resource even if it was already
+    # indexed structurally before its enclosing keyword was displaced.
+    if source == :pointer do
       %{state | resource_roots: roots, pointer_roots: Map.put(state.pointer_roots, base, base)}
     else
       %{state | resource_roots: roots}
@@ -767,9 +767,11 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp base_uri_or_original(base_uri, _original_base) when is_binary(base_uri), do: base_uri
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
+  defp reached_bases(%State{draft: "draft2020_12"}, %{path_in_resource: []}), do: %{}
+
   # Keep the strongest requirement per resource regardless of traversal order:
   # roots need the original rules, pointers need the owner, anchors need only their name.
-  defp reached_bases(%State{draft: "draft7"} = graph) do
+  defp reached_bases(graph, _context) do
     Enum.reduce(graph.visited_refs, %{}, fn {{uri, _scope}, _}, acc ->
       {base, fragment} = URIUtil.split_fragment(uri)
       base = Map.get(graph.base_aliases, base, base)
@@ -784,18 +786,20 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end)
   end
 
-  defp reached_bases(_graph), do: %{}
+  # Draft 7 cannot discover anchor owners through ignored reference siblings.
+  defp pointer_owners(%State{draft: "draft7"} = graph) do
+    for {_, anchor} <- graph.reachable_anchors,
+        owner = Map.get(graph.pointer_roots, anchor.base),
+        do: owner
+  end
+
+  defp pointer_owners(_graph), do: []
 
   defp promote_resources(%State{draft: "draft2020_12"} = graph, []), do: graph.external_resources
 
   defp promote_resources(graph, hidden) do
-    pointer_owners =
-      for {_, anchor} <- graph.reachable_anchors,
-          owner = Map.get(graph.pointer_roots, anchor.base),
-          do: owner
-
     graph.resource_roots
-    |> Map.take(hidden ++ pointer_owners)
+    |> Map.take(hidden ++ pointer_owners(graph))
     |> Enum.reduce(graph.external_resources, fn {base, {raw, parent}}, acc ->
       Map.put(acc, base, put_effective_base_uri(raw, parent, graph.draft))
     end)
