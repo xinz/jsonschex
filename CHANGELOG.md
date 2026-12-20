@@ -12,6 +12,8 @@ Speed up `JSONSchex.bundle_fragment/2` for Draft 7 and Draft 2020-12 by avoiding
 
 Fix a Draft 2020-12 compilation regression that could cause exponentially many scans of shared schemas when resolving JSON Pointers. The compiler now ignores differences in dynamic scope that cannot affect downstream `$dynamicRef` resolution. ([#58](https://github.com/xinz/jsonschex/pull/58))
 
+Fix `JSONSchex.bundle_fragment/2` for Draft 2020-12 so nested entries remain separate from their containing resource. Bundling now preserves the original root and JSON Pointer targets, preventing infinite recursion and incorrect validation. Regenerate affected bundles from their original source documents. ([#57](https://github.com/xinz/jsonschex/pull/57))
+
 Fix `JSONSchex.format_error/1` so nested array indices appear as decimal numbers instead of raw bytes and schema paths appear in root-to-leaf order. Formatting errors with large array indices or keywords such as `allOf` no longer raises `ArgumentError`. ([#56](https://github.com/xinz/jsonschex/pull/56))
 
 Speed up `JSONSchex.valid?/2` by avoiding a redundant lookup of compiled validation rules, especially when checking many array items or schema branches. ([#55](https://github.com/xinz/jsonschex/pull/55))
