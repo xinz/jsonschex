@@ -1,6 +1,7 @@
 defmodule JSONSchex.Draft202012.ScopeScanner do
   @moduledoc false
 
+  alias JSONSchex.Draft202012.ScopeDependencies
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
 
@@ -194,7 +195,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
     anchors = Enum.reduce(scope_map(registry), %{}, &index_dynamic_anchor/2)
     pending = entry_refs(document, base_uri, path, candidates, anchors)
-    {registry, seen} = discover(pending, {registry, anchors}, root, %{})
+    {registry, seen} = discover(pending, {registry, anchors}, root, %ScopeDependencies{})
 
     # Filter only literal aliases. Ordinary eager aliases keep their existing
     # semantics, even when their caller belongs to a different resource.
@@ -264,46 +265,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   # Start with one visit per target. A dynamic read can distinguish paths to
   # its caller and that caller's predecessors, but not unrelated branches.
   # Replay from the original registry only if a merged path might differ.
-  defp discover(pending, index, root, needed) do
-    state = %{needed: needed, seen: %{}, parents: %{}, reads: [], merged: %{}}
-    {registry, state} = walk(pending, index, root, state, %{})
+  defp discover(pending, index, root, deps) do
+    {registry, state} = walk(pending, index, root, %{seen: %{}, deps: deps}, %{})
 
-    # Recompute dependencies over this pass's edges: a new override can add
-    # a caller to an old target. Only grow the projection between passes.
-    expanded =
-      if map_size(state.merged) == 0 or state.reads == [] do
-        needed
-      else
-        reads = propagate_reads(state.reads, state.parents, %{})
-        Map.merge(needed, reads, fn _, old, new -> Map.merge(old, new) end)
-      end
-
-    if Enum.any?(state.merged, fn {key, _} -> expanded[key] != needed[key] end) do
-      discover(pending, index, root, expanded)
-    else
-      {registry, state.seen}
-    end
-  end
-
-  defp record_edge(state, nil, _key, _read), do: state
-
-  defp record_edge(state, caller, key, read) do
-    parents = Map.update(state.parents, key, [caller], &[caller | &1])
-    reads = if read, do: [{caller, read} | state.reads], else: state.reads
-    %{state | parents: parents, reads: reads}
-  end
-
-  # Each (target, name) pair propagates once, including around cycles.
-  defp propagate_reads([], _parents, needed), do: needed
-
-  defp propagate_reads([{key, name} | rest], parents, needed) do
-    names = Map.get(needed, key, %{})
-
-    if Map.has_key?(names, name) do
-      propagate_reads(rest, parents, needed)
-    else
-      rest = Enum.reduce(Map.get(parents, key, []), rest, &[{&1, name} | &2])
-      propagate_reads(rest, parents, Map.put(needed, key, Map.put(names, name, true)))
+    case ScopeDependencies.refine(state.deps) do
+      {:retry, expanded} -> discover(pending, index, root, expanded)
+      :done -> {registry, state.seen}
     end
   end
 
@@ -312,15 +279,15 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   defp walk([item | pending], {registry, anchors} = index, root, state, waiting) do
     {parent, ref, keyword, bindings, caller} = item
     {{base, fragment} = key, read} = select_target(reference_key(parent, ref), keyword, bindings, anchors)
-    state = record_edge(state, caller, key, read)
+    state = %{state | deps: ScopeDependencies.record_edge(state.deps, caller, key, read)}
     uri = if URIUtil.pointer_fragment?(fragment), do: base, else: URIUtil.join_fragment(base, fragment)
     visits = Map.get(state.seen, key, %{})
-    scope = Map.take(bindings, Map.keys(Map.get(state.needed, key, %{})))
+    scope = Map.take(bindings, ScopeDependencies.names(state.deps, key))
 
     cond do
       previous = Map.get(visits, scope) ->
-        merged = if previous == bindings, do: state.merged, else: Map.put(state.merged, key, true)
-        walk(pending, index, root, %{state | merged: merged}, waiting)
+        deps = if previous == bindings, do: state.deps, else: ScopeDependencies.merged(state.deps, key)
+        walk(pending, index, root, %{state | deps: deps}, waiting)
 
       owner = pointer_owner(uri, root, registry) ->
         {extra, target, target_base} = scan_target(owner, base, fragment, registry)

@@ -1065,38 +1065,16 @@ defmodule JSONSchex.Test.CompilerReuse do
 
   @tag :performance
   test "unused dynamic bindings do not multiply visits to shared pointer dependencies" do
-    for dynamic? <- [false, true] do
-      small = shared_graph(6, dynamic?)
-      large = shared_graph(12, dynamic?)
+    for mode <- [:anchors, :dynamic] do
+      small = JSONSchex.Test.ReferenceGraph.shared(6, "draft2020_12", mode)
+      large = JSONSchex.Test.ReferenceGraph.shared(12, "draft2020_12", mode)
       assert {:ok, _} = JSONSchex.compile(small)
       small_work = compile_reductions(small)
       large_work = compile_reductions(large)
 
       assert large_work < small_work * 4,
-             "doubling shared graph depth used #{large_work} vs #{small_work} reductions (dynamic? #{dynamic?})"
+             "doubling shared graph depth used #{large_work} vs #{small_work} reductions (#{mode})"
     end
-  end
-
-  # Each layer adds two resources but doubles the number of paths. The probe
-  # can read every slot, but none of those reads is downstream of the layers.
-  defp shared_graph(depth, dynamic?) do
-    legs = fn i ->
-      Map.new(["a", "b"], fn key -> {key, %{"$ref" => key <> to_string(i)}} end)
-    end
-
-    defs = for i <- 1..depth, key <- ["a", "b"], into: %{} do
-      id = key <> to_string(i)
-      props = if i < depth, do: legs.(i + 1), else: %{}
-      {id, %{"$id" => id, "$dynamicAnchor" => "slot#{i}", "properties" => props}}
-    end
-
-    probe = if dynamic? do
-      %{"allOf" => Enum.map(1..depth, &%{"$dynamicRef" => "a#{&1}#slot#{&1}"})}
-    else
-      true
-    end
-
-    %{"$id" => @root, "$defs" => defs, "properties" => legs.(1), "default" => probe, "$ref" => "#/default"}
   end
 
   defp rule(%Schema{rules: rules}, name), do: Enum.find(rules, &(&1.name == name))
