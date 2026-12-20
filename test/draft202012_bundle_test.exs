@@ -174,6 +174,36 @@ defmodule JSONSchex.Test.Draft202012Bundle do
     assert_bundle(doc, "#/$defs/E", [{1, :boolean_schema}])
   end
 
+  for {keyword, rule} <- [{"$ref", :ref}, {"$dynamicRef", :dynamicRef}] do
+    test "#{keyword} cannot resolve a missing owner pointer against an entry override" do
+      keyword = unquote(keyword)
+      rule = unquote(rule)
+
+      for {key, original, replacement, pointer, object} <- [
+            {"properties", %{"real" => %{"type" => "string"}}, %{"ghost" => %{"type" => "integer"}},
+             "#/properties/ghost", %{"ghost" => 1}},
+            {"required", ["x"], ["a", "b"], "#/required/1", %{"a" => 1, "b" => 2}}
+          ] do
+        entry = %{key => replacement, keyword => pointer}
+        doc = %{"$id" => @base, key => original, "$defs" => %{"entry" => entry}}
+        opts = [entry: "#/$defs/entry", draft: "draft2020_12"]
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft2020_12")
+
+        for {schema, ref} <- [{direct, pointer}, {standalone, bundle[keyword]}], value <- [1, object] do
+          assert {:error, [%{rule: ^rule, context: %{contrast: "ref_not_found", input: ^ref}}]} =
+                   JSONSchex.validate(schema, value)
+          refute JSONSchex.valid?(schema, value)
+        end
+
+        assert bundle[key] == replacement
+        assert {:ok, [slot, ^key, _]} = ExJSONPointer.decode_path(bundle[keyword])
+        assert bundle[slot][key] == original
+      end
+    end
+  end
+
   test "disjoint definitions remain reachable at their original resource paths" do
     entry = %{
       "$defs" => %{"Local" => %{"type" => "integer"}},

@@ -1,6 +1,8 @@
 defmodule JSONSchex.Test.BundlePerformanceRegression do
   use ExUnit.Case, async: true
 
+  alias JSONSchex.Test.ReferenceGraph
+
   test "anonymous resource keys resolve local pointers with omitted, nil, and empty bases" do
     document = %{
       "$defs" => %{"Value" => %{"type" => "integer"}},
@@ -88,6 +90,472 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
 
     assert large_work < small_work * 6,
            "quadrupling depth used #{large_work} vs #{small_work} reductions"
+  end
+
+  for {draft, mode} <- [{"draft7", :static}, {"draft2020_12", :static},
+                        {"draft2020_12", :anchors}, {"draft2020_12", :dynamic}] do
+    @tag :performance
+    test "shared reference graphs scale with depth for #{draft} (#{mode})" do
+      draft = unquote(draft)
+      small = ReferenceGraph.shared(5, draft, unquote(mode))
+      large = ReferenceGraph.shared(10, draft, unquote(mode))
+      opts = [entry: "#", draft: draft, loader: &flunk/1]
+      assert {:ok, _} = JSONSchex.bundle_fragment(small, opts)
+      small_work = reductions(fn -> JSONSchex.bundle_fragment(small, opts) end)
+      large_work = reductions(fn -> JSONSchex.bundle_fragment(large, opts) end)
+      assert large_work < small_work * 4,
+             "doubling graph depth used #{large_work} vs #{small_work} reductions"
+    end
+  end
+
+  @tag :performance
+  test "a late dynamic read does not restart discovery once per merged ancestor" do
+    small = back_edge_chain(8)
+    large = back_edge_chain(32)
+    loader = fn "https://e.test/base" ->
+      send(self(), :loaded_base)
+      {:ok, %{"$dynamicAnchor" => "slot", "type" => "object"}}
+    end
+    opts = [entry: "#", draft: "draft2020_12", loader: loader]
+    assert {:ok, _} = JSONSchex.bundle_fragment(small, opts)
+    assert_received :loaded_base
+    small_work = reductions(fn -> JSONSchex.bundle_fragment(small, opts) end)
+    assert_received :loaded_base
+    large_work = reductions(fn -> JSONSchex.bundle_fragment(large, opts) end)
+    assert_received :loaded_base
+    refute_received :loaded_base
+
+    assert large_work < small_work * 7,
+           "quadrupling chain depth used #{large_work} vs #{small_work} reductions"
+  end
+
+  test "shared nested resources retain leaf constraints in both drafts" do
+    for draft <- ["draft7", "draft2020_12"] do
+      doc = ReferenceGraph.shared(3, draft)
+      opts = [entry: "#", draft: draft, loader: &flunk/1]
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert {:ok, standalone} = JSONSchex.compile(bundle, draft: draft)
+
+      for schema <- [direct, standalone] do
+        assert :ok = JSONSchex.validate(schema, %{"a" => %{"b" => %{"a" => 1}}})
+        assert {:error, [%{rule: :type, path: ["b", "a", "b"]}]} =
+                 JSONSchex.validate(schema, %{"b" => %{"a" => %{"b" => "bad"}}})
+      end
+    end
+  end
+
+  for draft <- ["draft7", "draft2020_12"], retry_ref <- ["#hit", "other"] do
+    test "#{draft} retries a missing anchor via #{retry_ref} after a pointer exposes it" do
+      draft = unquote(draft)
+      {defs, anchor} = late_anchor(draft)
+      target = Map.put(anchor, "allOf", [%{"$ref" => "leaf"}])
+      branch = %{"$id" => "other", "allOf" => [%{"$ref" => "https://e.test/root#hit"}]}
+      doc = %{
+        "$id" => "https://e.test/root",
+        "allOf" => Enum.map(["#hit", "#/default", unquote(retry_ref)], &%{"$ref" => &1}),
+        "default" => %{defs => %{"v" => target}},
+        defs => %{"branch" => branch}
+      }
+
+      # Selecting default indexes the anchor but does not follow inactive definitions.
+      parent = self()
+      loader = fn "https://e.test/leaf" ->
+        send(parent, :loaded_leaf)
+        {:ok, %{"type" => "integer"}}
+      end
+      opts = [entry: "#", draft: draft, loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert_received :loaded_leaf
+      refute_received :loaded_leaf
+      assert {:ok, standalone} = JSONSchex.compile(bundle, draft: draft)
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+
+      for schema <- [direct, standalone] do
+        assert :ok = JSONSchex.validate(schema, 1)
+        assert JSONSchex.valid?(schema, 1)
+        assert {:error, [%{rule: :type}, %{rule: :type}]} = JSONSchex.validate(schema, "bad")
+        refute JSONSchex.valid?(schema, "bad")
+      end
+    end
+  end
+
+  for draft <- ["draft7", "draft2020_12"], negated? <- [false, true] do
+    test "#{draft} resumes a late anchor behind cached resources (not: #{negated?})" do
+      draft = unquote(draft)
+      negated? = unquote(negated?)
+      {defs, anchor} = late_anchor(draft)
+
+      hit = %{"$ref" => "https://e.test/root#hit"}
+      check = if negated?, do: %{"not" => hit}, else: hit
+      target = Map.put(anchor, "allOf", [%{"$ref" => "leaf"}])
+      resources = %{
+        "shared" => %{"$id" => "shared", "allOf" => [check]},
+        "bridge" => %{"$id" => "bridge", "allOf" => [%{"$ref" => "shared"}]},
+        "other" => %{"$id" => "other", "allOf" => [%{"$ref" => "bridge"}]}
+      }
+
+      for refs <- [["bridge", "#/default", "other"], ["#/default", "bridge", "other"], ["bridge", "#/default"]] do
+        doc = %{
+          "$id" => "https://e.test/root",
+          "allOf" => Enum.map(refs, &%{"$ref" => &1}),
+          "default" => %{defs => %{"v" => target}},
+          defs => resources
+        }
+        tag = make_ref()
+        loader = fn "https://e.test/leaf" ->
+          send(self(), {:loaded_leaf, tag})
+          {:ok, %{"const" => 1}}
+        end
+        opts = [entry: "#", draft: draft, loader: loader]
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert_received {:loaded_leaf, ^tag}
+        refute_received {:loaded_leaf, ^tag}
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: draft)
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+
+        {valid, invalid, rule} = if negated?, do: {2, 1, :not}, else: {1, 2, :const}
+        for schema <- [direct, standalone] do
+          assert :ok = JSONSchex.validate(schema, valid)
+          assert JSONSchex.valid?(schema, valid)
+          assert {:error, errors} = JSONSchex.validate(schema, invalid)
+          assert Enum.map(errors, & &1.rule) == List.duplicate(rule, length(refs) - 1)
+          refute JSONSchex.valid?(schema, invalid)
+        end
+      end
+    end
+  end
+
+  for draft <- ["draft7", "draft2020_12"] do
+    test "#{draft} discovers local resources on both sides of a late anchor before loading" do
+      draft = unquote(draft)
+      {defs, anchor} = late_anchor(draft)
+      pointer = %{"$ref" => "#/examples/0"}
+      nested = %{"$ref" => "nested"}
+      opts = [entry: "#", draft: draft, loader: &flunk/1]
+
+      # The pointer can be inside the exposing subtree, a later sibling, or
+      # the anchor itself. None of these orders requires an external resource.
+      for {anchor_ref, children, siblings} <- [
+            {nested, [pointer], []},
+            {nested, [], [pointer]},
+            {pointer, [], [nested]}
+          ] do
+        target = Map.put(anchor, "allOf", [anchor_ref])
+        container = %{defs => %{"v" => target}}
+        container = if children == [], do: container, else: Map.put(container, "allOf", children)
+        doc = %{
+          "$id" => "https://e.test/root",
+          "allOf" => [%{"$ref" => "#hit"}, %{"$ref" => "#/default"} | siblings],
+          "default" => container,
+          "examples" => [%{"$id" => "https://e.test/nested", "type" => "integer"}]
+        }
+
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: draft)
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        for schema <- [direct, standalone] do
+          assert :ok = JSONSchex.validate(schema, 1)
+          assert {:error, [%{rule: :type}, %{rule: :type}]} = JSONSchex.validate(schema, "bad")
+          refute JSONSchex.valid?(schema, "bad")
+        end
+      end
+    end
+
+    test "#{draft} loads the exposing subtree's dependencies before the late anchor's" do
+      draft = unquote(draft)
+      {defs, anchor} = late_anchor(draft)
+      target = Map.put(anchor, "allOf", [%{"$ref" => "nested"}])
+      doc = %{
+        "$id" => "https://e.test/root",
+        "allOf" => [%{"$ref" => "#hit"}, %{"$ref" => "#/default"}],
+        "default" => %{defs => %{"v" => target}, "allOf" => [%{"$ref" => "carrier"}]}
+      }
+      loader = fn
+        "https://e.test/carrier" ->
+          send(self(), :loaded_carrier)
+          {:ok, %{defs => %{"n" => %{"$id" => "https://e.test/nested", "type" => "integer"}}}}
+        uri -> flunk("unexpected load: #{uri}")
+      end
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#", draft: draft, loader: loader)
+      assert_received :loaded_carrier
+      refute_received :loaded_carrier
+      assert {:ok, standalone} = JSONSchex.compile(bundle, draft: draft)
+      assert :ok = JSONSchex.validate(standalone, 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(standalone, "bad")
+    end
+  end
+
+  test "a dynamic scope retry keeps a late anchor behind a sibling pointer" do
+    pointer = %{"properties" => %{"ex" => %{"$ref" => "#/examples/0"}}}
+    doc =
+      retry_with_late_anchor(pointer, :walk)
+      |> Map.put("examples", [%{"$id" => "https://e.test/nested", "type" => "integer"}])
+
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, entry: "#")
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#")
+    assert {:ok, standalone} = JSONSchex.compile(bundle)
+    for schema <- [direct, standalone] do
+      assert :ok = JSONSchex.validate(schema, 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(schema, "bad")
+      refute JSONSchex.valid?(schema, "bad")
+    end
+  end
+
+  for phase <- [:walk, :replay] do
+    test "a retry during #{phase} loads the carrier before the late anchor's dependency" do
+      doc = retry_with_late_anchor(%{"$ref" => "carrier"}, unquote(phase))
+      loader = fn
+        "https://e.test/carrier" ->
+          send(self(), :loaded_carrier)
+          {:ok, %{"$defs" => %{"n" => %{"$id" => "https://e.test/nested", "type" => "integer"}}}}
+        uri -> flunk("unexpected load: #{uri}")
+      end
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#", loader: loader)
+      assert_received :loaded_carrier
+      refute_received :loaded_carrier
+      assert {:ok, standalone} = JSONSchex.compile(bundle)
+      assert :ok = JSONSchex.validate(standalone, 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(standalone, "bad")
+    end
+  end
+
+  # Swapping the names must not change which resource the loader sees first.
+  for {second, third} <- [{"z_step2", "a_step3"}, {"a_step2", "z_step3"}] do
+    test "a dynamic scope retry preserves the cascade from #{second} to #{third} before loading" do
+      second = unquote(second)
+      third = unquote(third)
+      caller = fn name ->
+        %{"$id" => name, "$ref" => "shared", "$defs" => %{"override" => %{"$dynamicAnchor" => "slot"}}}
+      end
+
+      # The last anchor reads slot after both callers have merged at shared.
+      # Only the preceding anchor can supply nested3, via carrier2.
+      doc = %{
+        "$id" => "https://e.test/root",
+        "$defs" => %{
+          "a" => caller.("a"), "b" => caller.("b"),
+          "shared" => %{"$id" => "shared", "$ref" => "https://e.test/root#" <> third},
+          "base" => %{"$id" => "base", "$dynamicAnchor" => "slot"}
+        },
+        "allOf" => Enum.map(["#first", "#" <> second, "a", "b", "#/default"], &%{"$ref" => &1}),
+        "default" => %{"$defs" => %{"v" => %{"$anchor" => "first", "$ref" => "#/examples/0"}}},
+        "examples" => [
+          %{"$defs" => %{"v" => %{
+            "$anchor" => second, "allOf" => [%{"$ref" => "#/examples/1"}, %{"$ref" => "carrier2"}]
+          }}},
+          %{"$defs" => %{"v" => %{"$anchor" => third, "$ref" => "nested3", "$dynamicRef" => "base#slot"}}}
+        ]
+      }
+      loader = fn
+        "https://e.test/carrier2" ->
+          send(self(), :loaded_carrier2)
+          {:ok, %{"$defs" => %{"n" => %{"$id" => "https://e.test/nested3", "type" => "integer"}}}}
+        uri -> flunk("unexpected load: #{uri}")
+      end
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#", loader: loader)
+      assert_received :loaded_carrier2
+      refute_received :loaded_carrier2
+      assert {:ok, standalone} = JSONSchex.compile(bundle)
+      assert :ok = JSONSchex.validate(standalone, 1)
+      assert JSONSchex.valid?(standalone, 1)
+      assert {:error, [%{rule: :type}, %{rule: :type}]} = JSONSchex.validate(standalone, "bad")
+      refute JSONSchex.valid?(standalone, "bad")
+    end
+  end
+
+  test "cascading anchor discovery resolves a deferred dynamic reference in its caller's scope" do
+    doc = %{
+      "$id" => "https://e.test/root",
+      "allOf" => [
+        %{"$ref" => "#first"}, %{"$ref" => "#second"}, %{"$ref" => "#/default"},
+        %{"$ref" => "caller"}
+      ],
+      "$defs" => %{"caller" => %{
+        "$id" => "caller", "$dynamicRef" => "nested#slot",
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "leaf"}}
+      }},
+      "default" => %{"$defs" => %{"a" => %{"$anchor" => "first", "$ref" => "#/examples/0"}}},
+      "examples" => [
+        %{"$defs" => %{"b" => %{"$anchor" => "second", "$ref" => "#/examples/1"}}},
+        %{"$id" => "nested", "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "unused"}}}
+      ]
+    }
+    loader = fn
+      "https://e.test/leaf" ->
+        send(self(), :loaded_leaf)
+        {:ok, %{"const" => 1}}
+      uri -> flunk("unexpected load: #{uri}")
+    end
+
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#", loader: loader)
+    assert_received :loaded_leaf
+    refute_received :loaded_leaf
+    assert {:ok, standalone} = JSONSchex.compile(bundle)
+    assert :ok = JSONSchex.validate(standalone, 1)
+    assert {:error, [%{rule: :const}]} = JSONSchex.validate(standalone, 2)
+  end
+
+  test "a redirected anchor wakes on its canonical URI and propagates loader errors" do
+    doc = %{"allOf" => [
+      %{"$ref" => "https://e.test/resource#hit"},
+      %{"$ref" => "https://e.test/resource#/default"}
+    ]}
+    remote = %{"default" => %{"$defs" => %{
+      "selected" => %{"$anchor" => "hit", "$ref" => "leaf"},
+      "unused" => %{"$anchor" => "other", "$ref" => "unused"}
+    }}}
+    loader = fn
+      "https://e.test/resource" ->
+        send(self(), :loaded_resource)
+        {:ok, %{document: remote, base_uri: "https://cdn.test/origin"}}
+      "https://cdn.test/leaf" -> {:error, :unavailable}
+      uri -> flunk("unexpected load: #{uri}")
+    end
+
+    assert {:error, error} = JSONSchex.bundle_fragment(doc, entry: "#", loader: loader)
+    assert error.context.contrast == "load_remote"
+    assert error.context.input == "https://cdn.test/leaf"
+    assert error.context.error_detail == :unavailable
+    assert_received :loaded_resource
+    refute_received :loaded_resource
+  end
+
+  test "a late dynamic anchor resolves under each waiting caller's scope" do
+    doc = %{
+      "$id" => "https://e.test/root",
+      "$defs" => %{
+        "a" => branch("a"), "b" => branch("b"),
+        "shared" => %{"$id" => "shared", "$dynamicRef" => "base#slot"},
+        "base" => %{
+          "$id" => "base",
+          "default" => %{"$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "unused"}}}
+        }
+      },
+      "allOf" => [
+        %{"properties" => %{"a" => %{"$ref" => "a"}, "b" => %{"$ref" => "b"}}},
+        %{"$ref" => "base#/default"}
+      ]
+    }
+    loader = fn uri ->
+      send(self(), {:loaded, uri})
+      case uri do
+        "https://e.test/a-value" -> {:ok, %{"const" => 1}}
+        "https://e.test/b-value" -> {:ok, %{"const" => 2}}
+        _ -> flunk("unexpected load: #{uri}")
+      end
+    end
+    opts = [entry: "#", draft: "draft2020_12", loader: loader]
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    assert_received {:loaded, "https://e.test/a-value"}
+    assert_received {:loaded, "https://e.test/b-value"}
+    refute_received {:loaded, _}
+    assert {:ok, standalone} = JSONSchex.compile(bundle)
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+    for schema <- [direct, standalone] do
+      assert :ok = JSONSchex.validate(schema, %{"a" => 1, "b" => 2})
+      assert {:error, [%{rule: :const, path: ["b"]}]} = JSONSchex.validate(schema, %{"b" => 1})
+    end
+  end
+
+  test "a redirected shared target preserves both outer overrides through a recursive reference" do
+    doc = %{
+      "$id" => "https://e.test/root",
+      "$defs" => %{"a" => branch("a"), "b" => branch("b")},
+      "properties" => %{"a" => %{"$ref" => "a"}, "b" => %{"$ref" => "b"}}
+    }
+    shared = %{
+      "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "unused"}},
+      "properties" => %{"value" => %{"$dynamicRef" => "#slot"}, "next" => %{"$ref" => "#"}}
+    }
+    parent = self()
+    loader = fn uri ->
+      send(parent, {:loaded, uri})
+      case uri do
+        "https://e.test/shared" -> {:ok, %{document: shared, base_uri: "https://cdn.test/shared"}}
+        "https://e.test/a-value" -> {:ok, %{"const" => 1}}
+        "https://e.test/b-value" -> {:ok, %{"const" => 2}}
+        _ -> flunk("unexpected load: #{uri}")
+      end
+    end
+    opts = [entry: "#", draft: "draft2020_12", loader: loader]
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    assert_received {:loaded, "https://e.test/shared"}
+    assert_received {:loaded, "https://e.test/a-value"}
+    assert_received {:loaded, "https://e.test/b-value"}
+    refute_received {:loaded, _}
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+    assert {:ok, standalone} = JSONSchex.compile(bundle)
+    valid = %{"a" => %{"value" => 1}, "b" => %{"next" => %{"value" => 2}}}
+    for schema <- [direct, standalone] do
+      assert :ok = JSONSchex.validate(schema, valid)
+      assert {:error, [%{rule: :const, path: ["value", "next", "b"]}]} =
+               JSONSchex.validate(schema, put_in(valid, ["b", "next", "value"], 1))
+    end
+  end
+
+  test "a second dynamic path indexes embedded resources before later siblings need them" do
+    shared = %{
+      "$id" => "shared", "$dynamicRef" => "#slot",
+      "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot"}}
+    }
+    doc = %{
+      "$id" => "https://e.test/root",
+      "$defs" => %{"a" => branch("a"), "b" => branch("b"), "shared" => shared},
+      "allOf" => Enum.map(~w(a b nested), &%{"$ref" => &1})
+    }
+    loader = fn
+      "https://e.test/a-value" -> {:ok, %{"type" => "integer"}}
+      "https://e.test/b-value" -> {:ok, %{"$defs" => %{"n" => %{"$id" => "nested", "const" => 1}}}}
+      uri -> flunk("unexpected load: #{uri}")
+    end
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, entry: "#", loader: loader)
+    assert {:ok, compiled} = JSONSchex.compile(bundle)
+    assert :ok = JSONSchex.validate(compiled, 1)
+    assert {:error, _} = JSONSchex.validate(compiled, 2)
+  end
+
+  test "a back edge before the first dynamic read preserves the recursive override" do
+    shared = %{
+      "$id" => "shared",
+      "allOf" => [
+        %{"properties" => %{"next" => %{"$ref" => "b"}}},
+        %{"properties" => %{"value" => %{"$dynamicRef" => "base#slot"}}}
+      ]
+    }
+    doc = %{
+      "$id" => "https://e.test/root", "$ref" => "shared",
+      "$defs" => %{"shared" => shared, "b" => branch("b")}
+    }
+    parent = self()
+    loader = fn uri ->
+      send(parent, {:loaded, uri})
+      case uri do
+        "https://e.test/base" -> {:ok, %{"$dynamicAnchor" => "slot", "const" => 1}}
+        "https://e.test/b-value" ->
+          {:ok, %{"const" => 2, "$defs" => %{"n" => %{"$id" => "nested", "type" => "object"}}}}
+        _ -> flunk("unexpected load: #{uri}")
+      end
+    end
+    opts = [entry: "#", loader: loader]
+    # The nested resource is available only through the recursive override.
+    with_sibling = Map.put(doc, "allOf", [%{"$ref" => "nested"}])
+    assert {:ok, _} = JSONSchex.bundle_fragment(with_sibling, opts)
+    assert_received {:loaded, "https://e.test/base"}
+    assert_received {:loaded, "https://e.test/b-value"}
+    refute_received {:loaded, _}
+
+    # Compare the same recursive schema without relying on runtime loading order.
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+    assert {:ok, standalone} = JSONSchex.compile(bundle)
+    for schema <- [direct, standalone] do
+      assert :ok = JSONSchex.validate(schema, %{"value" => 1, "next" => %{"value" => 2}})
+      refute JSONSchex.valid?(schema, %{"next" => %{"value" => 1}})
+    end
   end
 
   test "structural children retain inactive metadata across nested relative ids" do
@@ -305,6 +773,56 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
       assert :ok == JSONSchex.validate(compiled, 1)
       assert {:error, _} = JSONSchex.validate(compiled, "1")
     end
+  end
+
+  defp late_anchor("draft7"), do: {"definitions", %{"$id" => "#hit"}}
+  defp late_anchor("draft2020_12"), do: {"$defs", %{"$anchor" => "hit"}}
+
+  defp retry_with_late_anchor(provider, phase) do
+    graph = back_edge_chain(1)
+    cycle = %{"$ref" => graph["$ref"]}
+    base = %{"$id" => "base", "$dynamicAnchor" => "slot"}
+    expose = %{"$ref" => "#/default"}
+    # Trigger the retry either before the provider or inside the detached replay batch.
+    {target, steps} = case phase do
+      :walk ->
+        {%{"$anchor" => "hit", "$ref" => "nested"}, [%{"$ref" => "#hit"}, expose, cycle, provider]}
+      :replay ->
+        target = %{"$dynamicAnchor" => "hit", "allOf" => [cycle, %{"$ref" => "nested"}]}
+        {target, [%{"$dynamicRef" => "#hit"}, expose, provider]}
+    end
+
+    %{
+      "$id" => graph["$id"],
+      "$defs" => Map.put(graph["$defs"], "base", base),
+      "default" => %{"$defs" => %{"v" => target}},
+      "allOf" => steps
+    }
+  end
+
+  # Visit each back edge before descending, so every ancestor has merged
+  # two paths by the time the last node reads slot.
+  defp back_edge_chain(depth) do
+    defs = Enum.reduce(1..depth, %{}, fn i, acc ->
+      node = "n#{i}"
+      other = "o#{i}"
+      back = %{"properties" => %{"back" => %{"$ref" => other}}}
+      next = if i == depth, do: %{"$dynamicRef" => "base#slot"}, else: %{"$ref" => "n#{i + 1}"}
+
+      acc
+      |> Map.put(node, %{"$id" => node, "allOf" => [back, next]})
+      |> Map.put(other, %{"$id" => other, "$ref" => node})
+    end)
+
+    %{"$id" => "https://e.test/root", "$ref" => "n1", "$defs" => defs}
+  end
+
+  defp branch(name) do
+    %{
+      "$id" => name,
+      "$ref" => "shared",
+      "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => name <> "-value"}}
+    }
   end
 
   defp reductions(fun) do

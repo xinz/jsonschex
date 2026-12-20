@@ -4,6 +4,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   alias JSONSchex.Compiler.Fragment
   alias JSONSchex.Compiler.Fragment.{Layout, ReferenceRewrite}
   alias JSONSchex.Draft7.ScopeRules, as: Draft7ScopeRules
+  alias JSONSchex.Draft202012.ScopeDependencies
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   alias JSONSchex.Types.{Error, ErrorContext}
   require SchemaTraversal
@@ -30,6 +31,13 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
               fallback_anchors: %{},
               fallback_roots: %{},
               reachable_anchors: %{},
+              waiting_anchors: %{},
+              # Empty queues keyed by previously awakened URIs, never by caller scope.
+              late_anchors: %{},
+              ready_anchors: [],
+              # nil during normal DFS; a list while local work takes priority over I/O.
+              deferred_loads: nil,
+              scope_deps: nil,
               visited_refs: %{}
   end
 
@@ -172,7 +180,36 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
     state = index_fallback_anchors(state, document, base_uri, path)
 
-    walk_reachable(entry_schema, context.inherited_base, {[], %{}}, state)
+    if draft == "draft7" do
+      discover_pass(entry_schema, context.inherited_base, nil, state)
+    else
+      discover_scoped(entry_schema, context.inherited_base, %{state | scope_deps: %ScopeDependencies{}})
+    end
+  end
+
+  defp discover_pass(entry, base, scope, state) do
+    late_anchors = state.late_anchors
+    with {:ok, graph} <- walk_reachable(entry, base, scope, state) do
+      resume_anchors(graph, late_anchors)
+    end
+  end
+
+  defp discover_scoped(entry, base, state) do
+    # A newly discovered dynamic read can invalidate a cycle shortcut. Keep
+    # loaded resources and aliases so retrying never repeats the loader call.
+    case discover_pass(entry, base, {[], %{}, nil}, state) do
+      {:retry, graph} ->
+        # Keep late anchors behind their exposing pointers even though the
+        # index survives. Rebuild every queued edge with the new caller scope.
+        graph = %{
+          graph
+          | visited_refs: %{}, waiting_anchors: graph.late_anchors,
+            ready_anchors: [], deferred_loads: nil
+        }
+        discover_scoped(entry, base, graph)
+      {:ok, graph} -> {:ok, %{graph | scope_deps: nil}}
+      {:error, _} = error -> error
+    end
   end
 
   # Authoritative resource metadata is indexed only from roots already known to
@@ -366,7 +403,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         Map.put_new(existing, candidate_path, candidate)
       end)
 
-    %{state | fallback_anchors: candidates}
+    wake_anchor(%{state | fallback_anchors: candidates}, anchor_uri)
   end
 
 
@@ -386,7 +423,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp put_anchor(state, base_uri, anchor, schema, inherited_base) do
     anchor_uri = URIUtil.resolve(base_uri, "#" <> anchor)
-    %{state | anchors: Map.put(state.anchors, anchor_uri, {schema, inherited_base})}
+    anchors = Map.put(state.anchors, anchor_uri, {schema, inherited_base})
+    wake_anchor(%{state | anchors: anchors}, anchor_uri)
   end
 
   defp maybe_put_dynamic_anchor(state, "$dynamicAnchor", base_uri, anchor) do
@@ -395,6 +433,73 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
   defp maybe_put_dynamic_anchor(state, _keyword, _base_uri, _anchor), do: state
+
+  # Cached ancestors may never be walked again. Resume the original edge, not
+  # its caller, and reselect dynamic overrides in the scope that made the read.
+  defp wait_for_anchor(state, uri, kind, scope) do
+    item = {kind, uri, scope}
+    waiting = Map.update(state.waiting_anchors, uri, [item], &[item | &1])
+    {:ok, %{state | waiting_anchors: waiting}}
+  end
+
+  defp wake_anchor(%{waiting_anchors: waiting} = state, uri) when is_map_key(waiting, uri) do
+    {items, waiting} = Map.pop(waiting, uri)
+    if items == [] do
+      %{state | waiting_anchors: waiting}
+    else
+      %{
+        state
+        | waiting_anchors: waiting,
+          late_anchors: Map.put(state.late_anchors, uri, []),
+          ready_anchors: items ++ state.ready_anchors,
+          deferred_loads: state.deferred_loads || []
+      }
+    end
+  end
+
+  defp wake_anchor(state, _uri), do: state
+
+  defp resume_anchors(%{ready_anchors: [], deferred_loads: nil} = state, late) when map_size(late) == 0,
+    do: {:ok, state}
+
+  # Replay can expose the next anchor in a chain. Drain each wave before
+  # falling back to cached anchors so map iteration cannot reorder loads.
+  defp resume_anchors(%{ready_anchors: [_ | _] = ready} = state, late) do
+    with {:ok, state} <- replay_refs(ready, %{state | ready_anchors: []}) do
+      resume_anchors(state, late)
+    end
+  end
+
+  # Cached resources may not be indexed again. Release their remaining
+  # waiters once, using only the snapshot from the start of this pass.
+  defp resume_anchors(state, late) when map_size(late) > 0 do
+    state = Enum.reduce(late, state, fn {uri, _}, acc -> wake_anchor(acc, uri) end)
+    resume_anchors(state, %{})
+  end
+
+  defp resume_anchors(%{deferred_loads: loads} = state, _late) when is_list(loads) do
+    with {:ok, state} <- replay_refs(loads, %{state | deferred_loads: nil}) do
+      resume_anchors(state, %{})
+    end
+  end
+
+  defp defer_load(state, kind, uri, scope) do
+    {:ok, %{state | deferred_loads: [{kind, uri, scope} | state.deferred_loads]}}
+  end
+
+  defp replay_refs(refs, state) do
+    Enum.reduce_while(Enum.reverse(refs), {:ok, state}, fn {kind, uri, scope}, {:ok, acc} ->
+      result = case kind do
+        {:ref, read} -> follow_ref(uri, nil, scope, acc, read)
+        :dynamic_ref -> follow_dynamic_ref_keyword(uri, nil, scope, acc)
+      end
+
+      case result do
+        {:ok, next} -> {:cont, {:ok, next}}
+        stop -> {:halt, stop}
+      end
+    end)
+  end
 
   # Entry and reference targets may come from arbitrary document locations, so
   # index their metadata before walking. Structural children are already covered
@@ -410,7 +515,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     Enum.reduce_while(list, {:ok, state}, fn value, {:ok, acc} ->
       case walk_reachable(value, current_base, dynamic_scope, acc, source) do
         {:ok, next} -> {:cont, {:ok, next}}
-        {:error, error} -> {:halt, {:error, error}}
+        stop -> {:halt, stop}
       end
     end)
   end
@@ -428,7 +533,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       |> Enum.reduce_while({:ok, state}, fn subschema, {:ok, acc} ->
         case walk_indexed_reachable(subschema, new_base, dynamic_scope, acc) do
           {:ok, next} -> {:cont, {:ok, next}}
-          {:error, error} -> {:halt, {:error, error}}
+          stop -> {:halt, stop}
         end
       end)
     end
@@ -442,11 +547,12 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp active_subschemas(schema, _draft), do: SchemaTraversal.active_subschemas(schema)
 
-  defp put_dynamic_scope({stack, members} = dynamic_scope, base) do
+  defp put_dynamic_scope(nil, _base), do: nil
+  defp put_dynamic_scope({stack, members, caller} = dynamic_scope, base) do
     if Map.has_key?(members, base) do
       dynamic_scope
     else
-      {[base | stack], Map.put(members, base, true)}
+      {[base | stack], Map.put(members, base, true), caller}
     end
   end
 
@@ -468,21 +574,26 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     resolved = URIUtil.resolve(current_base, ref)
 
     with {:ok, target, target_base, state} <- reachable_target(resolved, state) do
-      state =
-        state
-        |> put_reachable_anchor(resolved, target, target_base)
-        |> index_schema_tree(target, target_base, reference_source(resolved))
-
+      state = put_reachable_anchor(state, resolved, target, target_base)
+      state = index_schema_tree(state, target, target_base, reference_source(resolved))
       anchor = URIUtil.fragment(ref)
 
-      if dynamic_anchor_target?(target, anchor) do
-        case winning_dynamic_anchor_uri(dynamic_scope, anchor, state) do
-          nil -> follow_ref(ref, current_base, dynamic_scope, state)
-          uri -> follow_ref(uri, nil, dynamic_scope, state)
-        end
-      else
-        follow_ref(ref, current_base, dynamic_scope, state)
+      cond do
+        is_nil(target) and is_binary(anchor) and not URIUtil.pointer_fragment?(anchor) ->
+          wait_for_anchor(state, canonical_ref_uri(resolved, state.base_aliases), :dynamic_ref, dynamic_scope)
+
+        dynamic_anchor_target?(target, anchor) ->
+          case winning_dynamic_anchor_uri(dynamic_scope, anchor, state) do
+            nil -> follow_ref(ref, current_base, dynamic_scope, state, anchor)
+            uri -> follow_ref(uri, nil, dynamic_scope, state, anchor)
+          end
+
+        true ->
+          follow_ref(ref, current_base, dynamic_scope, state)
       end
+    else
+      :defer -> defer_load(state, :dynamic_ref, resolved, dynamic_scope)
+      error -> error
     end
   end
 
@@ -491,43 +602,95 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp dynamic_anchor_target?(%{"$dynamicAnchor" => anchor}, anchor) when is_binary(anchor), do: true
   defp dynamic_anchor_target?(_target, _anchor), do: false
 
-  defp winning_dynamic_anchor_uri({stack, _members}, anchor, state) when is_binary(anchor) do
+  defp winning_dynamic_anchor_uri({stack, _members, _caller}, anchor, state) when is_binary(anchor) do
     Enum.reduce(stack, nil, fn base, winner ->
       uri = URIUtil.join_fragment(base, anchor)
-      if Map.get(state.dynamic_anchors, uri) == anchor, do: uri, else: winner
+      if Map.get(state.dynamic_anchors, uri) == anchor and not Map.has_key?(state.waiting_anchors, uri),
+        do: uri, else: winner
     end)
   end
 
   defp winning_dynamic_anchor_uri(_dynamic_scope, _anchor, _state), do: nil
 
-  defp follow_ref(ref, current_base, dynamic_scope, state) do
+  defp follow_ref(ref, current_base, dynamic_scope, state, read \\ nil) do
     resolved = URIUtil.resolve(current_base, ref)
-    canonical_uri = canonical_ref_uri(resolved, state.base_aliases)
-    {scope_stack, _scope_members} = dynamic_scope
-    visited_key = {canonical_uri, scope_stack}
+    uri = canonical_ref_uri(resolved, state.base_aliases)
+    key = visit_key(uri, dynamic_scope, state)
 
-    if Map.has_key?(state.visited_refs, visited_key) do
-      {:ok, state}
-    else
-      state = %{state | visited_refs: Map.put(state.visited_refs, visited_key, true)}
+    case state.visited_refs do
+      %{^key => :missing_pointer} ->
+        {:ok, state}
 
-      with {:ok, target, target_base, state} <- reachable_target(resolved, state) do
-        case target do
-          nil ->
-            {:ok, state}
+      %{^key => previous} ->
+        record_visit(state, uri, dynamic_scope, read, previous)
 
-          target ->
-            case reference_source(resolved) do
-              :pointer ->
-                walk_reachable(target, target_base, dynamic_scope, state, :pointer)
-              :structural ->
-                state = put_reachable_anchor(state, resolved, target, target_base)
-                walk_reachable(target, target_base, dynamic_scope, state)
-            end
+      _ ->
+        with {:ok, target, target_base, state} <- reachable_target(resolved, state) do
+          # The first load can reveal a redirect. Register the canonical key
+          # before descending so a recursive reference through either URI stops.
+          canonical = canonical_ref_uri(resolved, state.base_aliases)
+          key = if canonical == uri, do: key, else: visit_key(canonical, dynamic_scope, state)
+          visit_target(key, target, target_base, dynamic_scope, read, state)
+        else
+          :defer -> defer_load(state, {:ref, read}, resolved, dynamic_scope)
+          error -> error
         end
+    end
+  end
+
+  # A later pointer can expose a missing anchor. A missing pointer, however,
+  # must still follow its owner's displaced keys without adding a scope edge.
+  defp visit_target({uri, _} = key, nil, _base, scope, read, state) do
+    fragment = URIUtil.fragment(uri)
+    cond do
+      URIUtil.pointer_fragment?(fragment) ->
+        {:ok, %{state | visited_refs: Map.put(state.visited_refs, key, :missing_pointer)}}
+
+      is_binary(fragment) ->
+        wait_for_anchor(state, uri, {:ref, read}, scope)
+
+      true ->
+        {:ok, state}
+    end
+  end
+
+  defp visit_target({uri, _} = key, target, base, scope, read, state) do
+    previous = Map.get(state.visited_refs, key)
+
+    with {:ok, state} <- record_visit(state, uri, scope, read, previous) do
+      if previous do
+        {:ok, state}
+      else
+        # A dynamic read can propagate back to this target through a cycle.
+        # Static edges only forward names already included in the lookup key.
+        key = if read != nil, do: visit_key(uri, scope, state), else: key
+        {scope, stack} = enter_target(scope, uri)
+        state = %{state | visited_refs: Map.put(state.visited_refs, key, stack)}
+        source = reference_source(uri)
+        state = if source == :pointer, do: state, else: put_reachable_anchor(state, uri, target, base)
+        walk_reachable(target, base, scope, state, source)
       end
     end
   end
+
+  # Keep the ordered stack for resolution, never as a cache key. Draft 7
+  # has no dynamic overrides; 2020-12 needs only downstream anchor winners.
+  defp visit_key(uri, nil, _state), do: {uri, nil}
+  defp visit_key(uri, scope, state) do
+    names = ScopeDependencies.names(state.scope_deps, uri)
+    winners = Map.new(names, fn name -> {name, winning_dynamic_anchor_uri(scope, name, state)} end)
+    {uri, winners}
+  end
+
+  defp record_visit(state, _uri, nil, _read, _previous), do: {:ok, state}
+  defp record_visit(%{scope_deps: deps} = state, uri, {stack, _, caller}, read, previous) do
+    deps = if previous && previous != stack, do: ScopeDependencies.merged(deps, uri), else: deps
+    {status, deps} = ScopeDependencies.follow_edge(deps, caller, uri, read)
+    {status, %{state | scope_deps: deps}}
+  end
+
+  defp enter_target(nil, _uri), do: {nil, true}
+  defp enter_target({stack, members, _caller}, uri), do: {{stack, members, uri}, stack}
 
   defp reference_source(resolved) do
     if URIUtil.pointer_fragment?(URIUtil.fragment(resolved)), do: :pointer, else: :structural
@@ -558,8 +721,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         found
 
       {:embedded_anchor, base, target, target_base} ->
-        state = register_embedded_owner(state, base)
-        {:ok, target, target_base, state}
+        {:ok, target, target_base, register_embedded_owner(state, base)}
 
       {:ambiguous_anchor, anchor_uri, candidate_count} ->
         ambiguous_anchor_error(anchor_uri, candidate_count)
@@ -584,6 +746,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp resolve_unindexed_resource(base, state) do
     case Map.get(state.fallback_roots, base) do
       {:schema, _, _} -> {:ok, register_embedded_owner(state, base)}
+      _ when is_list(state.deferred_loads) -> :defer
       _ -> load_external_resource(base, state)
     end
   end
@@ -671,6 +834,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp index_pointer_resources(state, _resource, _context), do: state
 
+  defp find_anchor(uri, %{waiting_anchors: waiting}) when is_map_key(waiting, uri), do: nil
   defp find_anchor(anchor_uri, state) do
     case Map.get(state.anchors, anchor_uri) do
       nil -> find_fallback_anchor(anchor_uri, state)
