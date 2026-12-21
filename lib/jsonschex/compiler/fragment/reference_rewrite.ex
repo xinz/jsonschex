@@ -103,13 +103,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     rewrite(value, base, plan, :schema, [])
   end
 
-  def rewrite(data, base, plan, :instance, _) when is_map(data) do
-    parent = ResourceContext.effective_base(data, base, plan.draft)
-
-    data
-    |> Map.new(fn {key, value} -> {key, rewrite(value, parent, child(plan, key), :instance)} end)
-    |> put_copies(parent, plan)
-  end
+  def rewrite(data, base, plan, :instance, _) when is_map(data), do: rewrite_instance(data, base, plan)
 
   def rewrite(entries, base, plan, role, path) when SchemaTraversal.is_named_map(role, entries, path) do
     child_role = SchemaTraversal.named_child_role(role)
@@ -158,6 +152,22 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   def rewrite(value, _base, _plan, _role, _path), do: value
 
+  # Inside a crossed resource, follow only selected paths. A nested $id can
+  # add routes reached independently through that resource's own URI.
+  defp rewrite_instance(data, parent, plan) do
+    base = ResourceContext.effective_base(data, parent, plan.draft)
+    plan = if plan.draft == "draft2020_12", do: enter_resource(plan, parent, base), else: plan
+
+    # A root reference can select the resource independently of the path into it.
+    if plan.draft == "draft2020_12" and match?(%{selected: true}, plan.route) do
+      object(data, parent, plan, :schema, [], false)
+    else
+      data
+      |> Map.new(fn {key, value} -> {key, rewrite(value, base, child(plan, key), :instance)} end)
+      |> put_copies(base, plan)
+    end
+  end
+
   defp object(schema, parent, plan, role, path, resource_root?) do
     role = if path == [], do: :schema, else: role
     schema? = SchemaTraversal.schema_context?(schema, role, plan.draft)
@@ -199,8 +209,12 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # need the complete pointer plan to mount their own executable targets.
   defp put_copies(schema, base, %{route: %{copies: copies}} = plan) do
     plan = %{plan | route: %{}, context_slot: nil}
-    Enum.reduce(copies, schema, fn {slot, raw}, acc ->
-      Map.put(acc, slot, rewrite(raw, base, plan, :schema))
+    Enum.reduce(copies, schema, fn
+      {slot, {:crossed, raw}}, acc ->
+        Map.put(acc, slot, rewrite_instance(raw, base, plan))
+
+      {slot, raw}, acc ->
+        Map.put(acc, slot, rewrite(raw, base, plan, :schema))
     end)
   end
 

@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.bundle_fragment/2` for Draft 2020-12 when JSON Pointers cross an embedded `$id` inside instance values. Standalone bundles now preserve sibling and root references across redirects without changing the original values, preventing `ref_not_found` errors and incorrect validation under `not`. Regenerate affected bundles from their original source documents. ([#61](https://github.com/xinz/jsonschex/pull/61))
+
 Fix Draft 2020-12 reference resolution when JSON Pointers select schemas in remote or embedded resources during validation. Losing track of anchors or resolving pointers against the wrong resource could cause `ref_not_found` errors or let invalid input pass under `not`. ([#60](https://github.com/xinz/jsonschex/pull/60))
 
 Speed up `JSONSchex.bundle_fragment/2` for Draft 7 and Draft 2020-12 by avoiding exponentially many visits to shared schemas. The order in which the loader receives external resource requests may change. ([#59](https://github.com/xinz/jsonschex/pull/59))
