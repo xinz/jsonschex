@@ -21,8 +21,10 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     graph.visited_refs
     |> Enum.reduce(initial, fn {{uri, _scope}, _}, acc ->
       {base, fragment} = URIUtil.split_fragment(uri)
+      base = Map.get(redirects, base, base)
       case pointer_tokens(fragment) do
-        {:ok, tokens} -> plan_target(graph, Map.get(redirects, base, base), tokens, acc)
+        {:ok, tokens} -> plan_target(graph, base, tokens, acc)
+        _ when is_nil(fragment) and graph.draft == "draft2020_12" -> index_path(graph, base, [], acc)
         _ -> acc
       end
     end)
@@ -36,21 +38,41 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   # Only a real redirect or relocation can start a chain of copies. Following
   # incoming edges from there leaves unchanged chains and cycles untouched.
   defp select_targets(plan) do
-    targets = propagate(plan.changed, plan.candidates, plan.dependents, %{})
+    {uncopied, targets} = propagate(plan.changed, plan.candidates, plan.dependents, %{})
     routes =
-      Enum.reduce(plan.candidates, plan.routes, fn {_, candidate}, routes ->
-        [{base, [key | _]} = source | _] = candidate.sources
+      Enum.reduce(plan.candidates, plan.routes, fn {{base, path} = id, candidate}, routes ->
         cond do
-          Map.has_key?(targets, source) ->
-            put_route(routes, candidate.path ++ [:copies], &Map.put(&1, candidate.slot, candidate.copy))
+          Map.has_key?(uncopied, id) == false ->
+            # A direct selection of the resource also selects its schema keywords.
+            copy =
+              if Enum.any?(candidate.sources, fn {_, suffix} -> is_nil(suffix) end),
+                do: candidate.copy,
+                else: {:crossed, candidate.copy}
+            put_route(routes, candidate.path ++ [:copies], &Map.put(&1, candidate.slot, copy))
           plan.draft == "draft7" ->
-            # Only uncopied literals still use the original displaced key.
-            put_route(routes, [base, key], & &1)
+            # Candidate paths are reversed, so the displaced root key comes last.
+            put_route(routes, [base, List.last(path)], & &1)
           true -> routes
         end
       end)
 
-    {routes, targets}
+    pointers =
+      Map.new(targets, fn {source, target} ->
+        tokens = target_path(target, targets)
+        "#" <> pointer = ExJSONPointer.encode_path(tokens, format: "uri_fragment")
+        {source, pointer}
+      end)
+    {routes, pointers}
+  end
+
+  # A nested literal may need its own copy, regardless of propagation order.
+  # Each suffix starts at a crossed resource and is strictly shorter than its source.
+  defp target_path({destination, nil}, _targets), do: destination
+  defp target_path({destination, {_, tail} = suffix}, targets) do
+    case Map.fetch(targets, suffix) do
+      {:ok, target} -> destination ++ target_path(target, targets)
+      :error -> destination ++ tail
+    end
   end
 
   # Draft 7 ignores both the $id and the siblings of a reference object.
@@ -95,7 +117,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     %{acc | dependents: Map.update(acc.dependents, dependency, [id], &[id | &1])}
   end
 
-  defp propagate([], _, _, targets), do: targets
+  defp propagate([], candidates, _, targets), do: {candidates, targets}
   defp propagate([base | rest], candidates, dependents, targets) when is_binary(base) do
     # Several changed targets can share one owner. Notify its containers once.
     {owners, dependents} = Map.pop(dependents, base, [])
@@ -103,17 +125,18 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   end
 
   defp propagate([{base, _} = id | rest], candidates, dependents, targets) do
-    %{sources: [first | _] = sources, pointer: pointer} = Map.fetch!(candidates, id)
+    # Consume each candidate once, even when several sources or cycles reach it.
+    case Map.pop(candidates, id) do
+      {nil, _} ->
+        propagate(rest, candidates, dependents, targets)
 
-    if Map.has_key?(targets, first) do
-      propagate(rest, candidates, dependents, targets)
-    else
-      {pending, targets} =
-        Enum.reduce(sources, {[base | rest], targets}, fn source, {queue, acc} ->
-          {Map.get(dependents, source, []) ++ queue, Map.put(acc, source, pointer)}
-        end)
+      {%{sources: sources, destination: destination}, remaining} ->
+        {pending, targets} =
+          Enum.reduce(sources, {[base | rest], targets}, fn {source, suffix}, {queue, acc} ->
+            {Map.get(dependents, source, []) ++ queue, Map.put(acc, source, {destination, suffix})}
+          end)
 
-      propagate(pending, candidates, dependents, targets)
+        propagate(pending, remaining, dependents, targets)
     end
   end
 
@@ -125,47 +148,78 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   defp plan_target(graph, base, tokens, acc) do
     with true <- Enum.any?(tokens, &SchemaTraversal.instance_keyword?/1),
          {:ok, {raw, parent}} <- Map.fetch(graph.resource_roots, base),
-         {owner, path, inherited, target} <- literal_target(raw, parent, :document, tokens, [], graph.draft) do
-      # Normalize array indices for identity but keep every original spelling
-      # for lookup by the references in the source document.
+         {owner, path, inherited, target, tail} <- literal_target(raw, parent, :document, tokens, [], graph.draft) do
+      # Multiple leaf pointers can share a single resource copy. Keep each
+      # source spelling and its suffix relative to that copy.
       id = {base, path}
-      case Map.fetch(acc.candidates, id) do
-        {:ok, candidate} ->
-          candidate = %{candidate | sources: [{base, tokens} | candidate.sources]}
-          %{acc | candidates: Map.put(acc.candidates, id, candidate)}
+      source = {base, tokens}
+      case Map.get(acc.candidates, id) do
+        %{sources: %{^source => _}} ->
+          acc
 
-        :error ->
-          {schema, prefix, uri} = owner
-          {slot, next} = target_slot(schema, acc.entry, acc.next)
-          {suffix, copy} = scoped_copy(slot, target, uri, inherited)
-          "#" <> pointer = ExJSONPointer.encode_path(Enum.reverse(prefix, suffix), format: "uri_fragment")
-          candidate = %{
-            sources: [{base, tokens}], path: [base | Enum.reverse(prefix)],
-            slot: slot, copy: copy, pointer: pointer
-          }
+        candidate ->
+          {candidate, acc} = ensure_copy(candidate, owner, base, target, inherited, graph, acc)
+          suffix = if tail != [], do: {ResourceContext.effective_base(target, inherited, graph.draft), tail}
+          candidate = %{candidate | sources: Map.put(candidate.sources, source, suffix)}
+          acc = %{acc | candidates: Map.put(acc.candidates, id, candidate)}
 
-          acc = %{acc | candidates: Map.put(acc.candidates, id, candidate), next: next}
-          index_refs(target, inherited, id, acc)
+          case suffix do
+            nil -> index_refs(target, inherited, id, acc)
+            {uri, rest} -> plan_target(graph, uri, rest, depend_on(acc, uri, id))
+          end
       end
     else
       _ when graph.draft == "draft7" ->
         # Only Draft 7 needs routes through otherwise ignored $ref siblings.
         routes = put_route(acc.routes, [base | tokens], &Map.put(&1, :selected, true))
-        index_selected(graph, base, tokens, %{acc | routes: routes})
+        index_path(graph, base, tokens, %{acc | routes: routes})
       _ ->
-        index_selected(graph, base, tokens, acc)
+        index_path(graph, base, tokens, acc)
     end
   end
+
+  defp ensure_copy(nil, {schema, prefix, uri}, base, target, inherited, graph, acc) do
+    prefix = Enum.reverse(prefix)
+    # The path to a literal's owner can expose resources even if the literal
+    # itself needs no copy. Crossing the owner does not select its keywords.
+    acc =
+      if graph.draft == "draft2020_12" and prefix != [],
+        do: index_path(graph, base, prefix, acc, :crossed),
+        else: acc
+
+    {slot, next} = target_slot(schema, acc.entry, acc.next)
+    {suffix, copy} = scoped_copy(slot, target, uri, inherited)
+    candidate = %{
+      sources: %{}, path: [base | prefix],
+      slot: slot, copy: copy, destination: prefix ++ suffix
+    }
+    {candidate, %{acc | next: next}}
+  end
+  defp ensure_copy(candidate, _owner, _base, _target, _inherited, _graph, acc), do: {candidate, acc}
 
   # An explicit pointer can activate an extension or an ignored $ref sibling
   # outside schema slots. Only pointer-discovered resources can be hidden in
   # literals. Their ordinary targets keep their address and never need a slot.
-  defp index_selected(graph, base, tokens, acc) do
+  defp index_path(graph, base, tokens, acc, mode \\ :selected) do
     with true <- Map.has_key?(graph.pointer_roots, base),
          {:ok, {raw, parent}} <- Map.fetch(graph.resource_roots, base),
-         {:ok, %{target: target, inherited_base: inherited}} when is_map(target) <-
+         {:ok, %{target: target, inherited_base: inherited, resources: resources}}
+         when is_map(target) or is_boolean(target) <-
            ResourceContext.resolve_path(raw, parent, tokens, draft: graph.draft) do
-      index_refs(target, inherited, base, acc)
+      acc =
+        if graph.draft == "draft2020_12" do
+          # Even a boolean leaf can expose intermediate resources whose siblings
+          # are selected through their own URIs later.
+          routes = put_route(acc.routes, [base | tokens], &Map.put(&1, mode, true))
+          Enum.reduce(resources, %{acc | routes: routes}, fn {resource, parent}, acc ->
+            uri = ResourceContext.effective_base(resource, parent, graph.draft)
+            if URIUtil.same_base?(base, uri), do: acc, else: depend_on(acc, uri, base)
+          end)
+        else
+          acc
+        end
+
+      if mode == :selected, do: index_refs(target, inherited, base, acc), else: acc
     else
       _ -> acc
     end
@@ -180,10 +234,22 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
 
   # Once inside a literal, keep its original owner even if a descendant has
   # another keyword-shaped key. Only arrays interpret numeric tokens as indices.
-  defp literal_target(raw, base, {:literal, owner}, [], path, _draft) when is_map(raw), do: {owner, path, base, raw}
+  defp literal_target(raw, base, {:literal, owner}, [], path, _draft) when is_map(raw), do: {owner, path, base, raw, []}
 
   defp literal_target(raw, base, role, [key | rest], path, draft) when SchemaTraversal.is_named_map(role, raw, nil) do
     literal_target(raw[key], base, SchemaTraversal.named_child_role(role), rest, [key | path], draft)
+  end
+
+  # A leaf below a hidden resource may refer to siblings outside the leaf.
+  # Move the resource boundary, not just the leaf, and retain the local path.
+  defp literal_target(%{"$id" => id} = raw, base, {:literal, owner} = role, [key | rest] = tokens, path, "draft2020_12")
+       when is_binary(id) do
+    uri = ResourceContext.effective_base(raw, base, "draft2020_12")
+    if URIUtil.same_base?(uri, base) do
+      literal_target(raw[key], uri, role, rest, [key | path], "draft2020_12")
+    else
+      {owner, path, base, raw, tokens}
+    end
   end
 
   defp literal_target(raw, base, role, [key | rest], path, draft) when is_map(raw) do

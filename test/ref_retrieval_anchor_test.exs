@@ -1803,6 +1803,170 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
       for compiled <- schemas, do: assert_pointer_values(compiled)
     end
 
+    for redirect <- [:sibling, :leaf] do
+      test "a pointer crossing a literal $id keeps sibling targets when redirecting the #{redirect}" do
+        local = %{"$ref" => "#/y"}
+        remote = %{"$ref" => @remote}
+        {x, y, rules} =
+          case unquote(redirect) do
+            :sibling -> {local, remote, [:const]}
+            :leaf -> {%{"allOf" => [local, remote]}, %{"const" => 1}, [:const, :const]}
+          end
+
+        inner = %{"$id" => "https://e.test/c", "x" => x, "y" => y, "unused" => remote}
+        link = %{"$ref" => "#/default/x"}
+        for rule <- [link, %{"not" => link}] do
+          doc = Map.put(rule, "default", inner)
+          {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+          assert bundle["default"] === inner
+          pointer = if rule == link, do: bundle["$ref"], else: bundle["not"]["$ref"]
+          assert {:ok, [slot, "x"]} = ExJSONPointer.decode_path(pointer)
+          assert bundle[slot]["$id"] == inner["$id"]
+          assert bundle[slot]["unused"] === remote
+
+          for compiled <- schemas do
+            if rule == link do
+              assert :ok = validate_local(compiled, 1)
+              assert {:error, errors} = validate_local(compiled, 2)
+              assert Enum.map(errors, & &1.rule) == rules
+              assert Enum.all?(errors, &match?(%{path: [], context: %{contrast: 1}}, &1))
+            else
+              assert {:error, [%{rule: :not, path: []}]} = validate_local(compiled, 1)
+              assert :ok = validate_local(compiled, 2)
+            end
+          end
+        end
+      end
+    end
+
+    test "pointers through nested relative IDs share a copy and rewrite only reached siblings" do
+      inner = %{
+        "$id" => "dir/c",
+        "x" => %{"$ref" => "#/y"},
+        "y" => %{"$ref" => "../../r"},
+        "z" => %{"type" => "integer"},
+        "unused" => %{"$ref" => "https://unused.test/r"}
+      }
+      literal = %{"$id" => "outer/", "inner" => inner}
+      doc = %{
+        "$id" => "https://e.test/doc",
+        "examples" => [literal],
+        "allOf" => [%{"$ref" => "#/examples/0/inner/x"}, %{"$dynamicRef" => "#/examples/0/inner/z"}]
+      }
+      parent = self()
+      loader = fn @remote ->
+        send(parent, :loaded)
+        {:ok, %{document: %{"const" => 1}, base_uri: @redirect}}
+      end
+      {bundle, schemas} = compile_pointer_bundle(doc, entry: "#", loader: loader)
+      assert_received :loaded
+      refute_received :loaded
+      assert bundle["examples"] === [literal]
+      assert [%{"$ref" => x}, %{"$dynamicRef" => z}] = bundle["allOf"]
+      assert {:ok, [slot, "inner", "x"]} = ExJSONPointer.decode_path(x)
+      assert {:ok, [^slot, "inner", "z"]} = ExJSONPointer.decode_path(z)
+      assert bundle[slot]["inner"]["y"] == %{"$ref" => @redirect}
+      assert bundle[slot]["inner"]["unused"] === inner["unused"]
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+
+    for via <- [:root, :already_copied, :anchor, :uri] do
+      test "a crossed resource activated via #{via} rewrites its schema keywords" do
+        root = %{"$ref" => "#"}
+        remote = %{"$ref" => @remote}
+        link = %{"$ref" => "#/default/x"}
+        uri = "https://e.test/c"
+
+        {inner, rule, count} =
+          case unquote(via) do
+            :root -> {Map.put(remote, "x", root), link, 1}
+            :already_copied -> {Map.put(remote, "x", %{"allOf" => [root, remote]}), link, 2}
+            :anchor ->
+              defs = %{"v" => Map.put(remote, "$anchor", "hit")}
+              x = %{"allOf" => [root, %{"$ref" => "#hit"}]}
+              {%{"$defs" => defs, "x" => x}, link, 1}
+            :uri -> {Map.put(remote, "x", true), %{"allOf" => [link, %{"$ref" => uri}]}, 1}
+          end
+
+        assert_redirected_bundle(%{"default" => Map.put(inner, "$id", uri)}, rule, count)
+      end
+    end
+
+    for nested? <- [false, true] do
+      test "a selected resource keeps its examples when copying a literal (nested ID: #{nested?})" do
+        remote = %{"$ref" => @remote}
+        {example, tail} =
+          if unquote(nested?), do: {%{"$id" => "d/", "a/b" => remote}, "/a~1b"}, else: {remote, ""}
+
+        inner = %{"$id" => "c/", "type" => "integer", "examples" => [example]}
+        root = %{"$ref" => "#/default"}
+        link = %{"$dynamicRef" => "#/default/examples/0" <> tail}
+
+        for refs <- [[root, link], [link, root]] do
+          bundle = assert_redirected_bundle(%{"default" => inner}, %{"allOf" => refs})
+          %{"$ref" => pointer, "$dynamicRef" => leaf} = Enum.reduce(bundle["allOf"], &Map.merge/2)
+          assert {:ok, copy} = ExJSONPointer.resolve(bundle, pointer)
+          assert copy["examples"] === inner["examples"]
+          assert {:ok, %{"$ref" => @redirect}} = ExJSONPointer.resolve(bundle, leaf)
+        end
+      end
+    end
+
+    test "a pointer through three relative IDs keeps intermediate roots and siblings reachable" do
+      for ref <- ["#", "../", "../#/sib"] do
+        leaf = %{"$id" => "leaf/", "x" => %{"$ref" => ref}}
+        middle = %{"$id" => "sub/", "b" => leaf}
+        remote = %{"$ref" => @remote}
+        middle =
+          case ref do
+            "#" -> Map.put(middle, "b", Map.merge(leaf, remote))
+            "../" -> Map.merge(middle, remote)
+            "../#/sib" -> Map.put(middle, "sib", remote)
+          end
+
+        outer = %{"$id" => "outer/", "a" => middle}
+        assert_redirected_bundle(%{"examples" => [outer]}, %{"$ref" => "#/examples/0/a/b/x"})
+      end
+    end
+
+    test "an unchanged inner literal still exposes the resources on the way to its owner" do
+      remote = %{"$ref" => @remote}
+      leaf = %{"$id" => "leaf/", "examples" => [%{"type" => "integer"}], "y" => remote}
+      middle = %{"$id" => "sub/", "b" => leaf, "y" => remote}
+      outer = %{"$id" => "outer/", "a" => middle}
+      link = %{"$ref" => "#/examples/0/a/b/examples/0"}
+
+      for path <- ["sub/", "sub/leaf/"] do
+        sibling = %{"$ref" => "https://e.test/outer/" <> path <> "#/y"}
+        bundle = assert_redirected_bundle(%{"examples" => [outer]}, %{"allOf" => [link, sibling]})
+        assert [%{"$ref" => pointer}, _] = bundle["allOf"]
+        assert {:ok, [slot, "a", "b", "examples", "0"]} = ExJSONPointer.decode_path(pointer)
+        assert bundle[slot]["a"]["b"]["examples"] === leaf["examples"]
+        assert bundle[slot]["a"]["b"]["y"] == if(path == "sub/", do: remote, else: %{"$ref" => @redirect})
+      end
+    end
+
+    test "a boolean pointer target also exposes the resources along its path" do
+      middle = %{"$id" => "sub/", "b" => true, "y" => %{"$ref" => @remote}}
+      outer = %{"$id" => "outer/", "a" => middle}
+      refs = [%{"$ref" => "#/examples/0/a/b"}, %{"$ref" => "https://e.test/outer/sub/#/y"}]
+      assert_redirected_bundle(%{"examples" => [outer]}, %{"allOf" => refs})
+    end
+
+    test "a redirect outside the crossed resource does not activate an unselected sibling" do
+      inner = %{
+        "$id" => "https://e.test/c",
+        "x" => %{"$ref" => "#/y"},
+        "y" => %{"type" => "integer"},
+        "unused" => %{"$ref" => @remote}
+      }
+      link = %{"$ref" => "#/default/x"}
+      doc = %{"default" => inner, "allOf" => [link, %{"$ref" => @remote}]}
+      {bundle, schemas} = compile_pointer_bundle(doc, redirect_opts())
+      assert Map.drop(bundle, ["$defs"]) === %{doc | "allOf" => [link, %{"$ref" => @redirect}]}
+      for compiled <- schemas, do: assert_pointer_values(compiled)
+    end
+
     test "without a redirect the original pointer is retained and unselected data is not loaded" do
       loader = fn @remote -> {:ok, %{"const" => 1}} end
       doc = %{"$ref" => "#/examples/0", "examples" => [%{"$ref" => @remote}, %{"$ref" => "https://unused.test/v"}]}
@@ -2267,6 +2431,25 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         end
       end
     end
+  end
+
+  defp assert_redirected_bundle(literals, rule, count \\ 1) do
+    doc = Map.put(literals, "$id", "https://e.test/doc")
+    {bundle, positive} = compile_pointer_bundle(Map.merge(doc, rule), redirect_opts())
+    {negated, negative} = compile_pointer_bundle(Map.put(doc, "not", rule), redirect_opts())
+
+    for result <- [bundle, negated], do: assert(Map.take(result, Map.keys(literals)) === literals)
+    for compiled <- positive do
+      assert :ok = validate_local(compiled, 1)
+      assert {:error, errors} = validate_local(compiled, 2)
+      assert length(errors) == count
+      assert Enum.all?(errors, &match?(%{rule: :const, path: [], context: %{contrast: 1}}, &1))
+    end
+    for compiled <- negative do
+      assert {:error, [%{rule: :not, path: []}]} = validate_local(compiled, 1)
+      assert :ok = validate_local(compiled, 2)
+    end
+    bundle
   end
 
   defp compile_pointer_bundle(doc, opts) do
