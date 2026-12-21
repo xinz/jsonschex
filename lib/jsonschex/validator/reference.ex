@@ -324,23 +324,74 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  # Walk scope_stack (innermost-first) without reversing or allocating closures,
-  # returning `{schema, scope_defs}` for the outermost matching `$dynamicAnchor`.
-  defp find_outermost_dynamic_match([], _anchor, _defs), do: nil
+  # The stack is innermost-first. During JIT discovery a new declaration can
+  # already win at an earlier visit to its resource, before it is compiled.
+  defp find_outermost_dynamic_match(stack, anchor, defs, pending \\ nil)
+  defp find_outermost_dynamic_match([], _anchor, _defs, _pending), do: nil
 
-  defp find_outermost_dynamic_match([scope | rest], anchor, defs) do
-    case find_outermost_dynamic_match(rest, anchor, defs) do
-      {%Schema{}, _scope_defs} = match ->
-        match
+  defp find_outermost_dynamic_match([scope | rest], anchor, defs, pending) do
+    find_outermost_dynamic_match(rest, anchor, defs, pending) ||
+      lookup_dynamic_anchor_in_scope(scope, anchor, defs) || pending_match(scope, pending)
+  end
 
-      nil ->
-        lookup_dynamic_anchor_in_scope(scope, anchor, defs)
+  defp pending_match(_scope, nil), do: nil
+  defp pending_match(scope, {name, anchors, owner, local, root}) do
+    {base, frame_defs} = if is_tuple(scope), do: scope, else: {scope, nil}
+
+    # A parent scan can expose a child's anchor. Check the frame's own base,
+    # and never promote a duplicate over an already registered plain anchor.
+    with %{^base => %{^name => _}} <- anchors,
+         key = base <> "#" <> name,
+         false <- Map.has_key?(frame_defs || root.defs, key),
+         false <- is_map(frame_defs) and base != "" and Map.has_key?(root.defs, key),
+         true <- pending_owner?(base, frame_defs, owner, local, root) do
+      {:pending, base}
+    else
+      _ -> nil
     end
   end
 
-  defp lookup_dynamic_anchor_in_scope({base_uri, scope_defs}, anchor, _defs) do
-    case Map.get(scope_defs, base_uri <> "#" <> anchor) do
-      %Schema{dynamic_anchor: ^anchor} = schema -> {schema, scope_defs}
+  defp pending_owner?("", nil, owner, local, root),
+    do: is_nil(local) and same_document?(root, owner)
+
+  defp pending_owner?("", frame, owner, local, _root) do
+    case {frame, local} do
+      {%{"" => %Schema{owner_id: id} = resource}, %{"" => %Schema{owner_id: id}}} when id != nil ->
+        same_document?(resource, owner)
+      _ -> false
+    end
+  end
+
+  defp pending_owner?(base, frame, owner, local, root) do
+    resource =
+      if base == URIUtil.resource_base(owner.source_id),
+        do: owner,
+        else: Map.get(local || root.defs, base)
+
+    # A retrieval-only document root need not have a registry key. Never use
+    # that fallback for a tuple frame belonging to an isolated remote.
+    previous = if frame, do: Map.get(frame, base), else: Map.get(root.defs, base, root)
+    resource != nil and previous != nil and same_document?(resource, owner) and same_owner?(previous, resource)
+  end
+
+  defp lookup_dynamic_anchor_in_scope({base_uri, scope_defs}, anchor, defs) do
+    key = base_uri <> "#" <> anchor
+
+    case Map.get(scope_defs, key) do
+      %Schema{dynamic_anchor: ^anchor} = schema ->
+        {schema, scope_defs}
+
+      nil when base_uri != "" ->
+        # A later registry entry into a named child can publish an anchor
+        # absent from this isolated snapshot. Enter it via the live registry.
+        with %Schema{} = resource <- Map.get(scope_defs, base_uri),
+             %Schema{dynamic_anchor: ^anchor} = schema <- Map.get(defs, key),
+             true <- same_owner?(resource, schema) do
+          {schema, nil}
+        else
+          _ -> nil
+        end
+
       _ -> nil
     end
   end
@@ -550,7 +601,7 @@ defmodule JSONSchex.Validator.Reference do
     if same_owner?(schema, context) do
       advance_scope(schema, context)
     else
-      replace_owner(schema, context, resource_defs_for(schema, context.root_schema))
+      replace_owner(schema, context, resource_defs_for(schema, context))
     end
   end
 
@@ -581,6 +632,11 @@ defmodule JSONSchex.Validator.Reference do
   defp same_owner?(schema, target) do
     schema.raw === target.raw and URIUtil.same_base?(schema.source_id, target.source_id)
   end
+
+  # Embedded resources share a document dialect, but other loaded documents in
+  # the same registry must discover and compile their own pointer targets.
+  defp same_document?(%{owner_id: {{_, _} = doc, _}}, %{owner_id: {doc, _}}), do: true
+  defp same_document?(schema, owner), do: same_owner?(schema, owner)
 
   defp fragment_only_id?(%{raw: %{"$id" => id}}, parent_base, source_id) when is_binary(id) do
     URIUtil.base(id) == "" and URIUtil.resolve(parent_base, id) == source_id
@@ -625,18 +681,41 @@ defmodule JSONSchex.Validator.Reference do
     if URIUtil.pointer_fragment?(fragment) do
       resolve_registry_pointer(validation_context, base_schema, local_ref)
     else
-      # Look up the name in the matched resource's snapshot (under its canonical
-      # ID), but enter the target from the caller to preserve dynamic scope.
-      case resolve_scoped_ref(local_ref, ValidationContext.from_root_schema(base_schema)) do
+      # Resolve names in the remote's scope, but enter from the caller's stack.
+      origin = target_origin_for(base_schema, validation_context)
+      snapshot = ValidationContext.from_root_schema(base_schema)
+      snapshot =
+        case origin do
+          {:resource, defs} -> %{snapshot | resource_defs: defs}
+          :registry -> snapshot
+        end
+
+      entry =
+        resolve_scoped_ref(local_ref, snapshot) ||
+          lookup_jit_anchor(base_schema, local_ref, validation_context.root_schema.defs)
+
+      case entry do
         nil ->
           {:error, %ErrorContext{contrast: "ref_not_found", input: local_ref}}
 
         {target, _origin} ->
-          origin = target_origin_for(base_schema, validation_context.root_schema)
           resolve_target({target, origin}, validation_context)
       end
     end
   end
+
+  # A retrieval alias retains the load-time snapshot. Later JIT anchors are
+  # registered under the canonical base, which another document may also use.
+  defp lookup_jit_anchor(%Schema{draft: "draft2020_12"} = owner, ref, defs) when ref != "#" do
+    with base when base != "" <- URIUtil.resource_base(owner.source_id),
+         %Schema{} = target <- Map.get(defs, base <> ref),
+         true <- same_owner?(target, owner) do
+      {target, :registry}
+    else
+      _ -> nil
+    end
+  end
+  defp lookup_jit_anchor(_owner, _ref, _defs), do: nil
 
   defp resolve_registry_pointer(validation_context, base_schema, local_ref) do
     if same_owner?(base_schema, validation_context) do
@@ -648,7 +727,7 @@ defmodule JSONSchex.Validator.Reference do
       updated_context =
         merge_defs_into_context(validation_context, shared_remote_defs(base_schema))
 
-      origin = target_origin_for(base_schema, updated_context.root_schema)
+      origin = target_origin_for(base_schema, updated_context)
 
       case Map.get(base_schema.local_refs, local_ref) do
         %Schema{source_id: id} = target when id === nil or id === base_schema.source_id ->
@@ -684,8 +763,8 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
-  defp target_origin_for(base_schema, root_schema) do
-    case resource_defs_for(base_schema, root_schema) do
+  defp target_origin_for(base_schema, context) do
+    case resource_defs_for(base_schema, context) do
       defs when is_map(defs) -> {:resource, defs}
       nil -> :registry
     end
@@ -962,12 +1041,21 @@ defmodule JSONSchex.Validator.Reference do
     do: Map.put(defs, key, value)
   defp put_nonempty_base(defs, _key, _value), do: defs
 
-  defp resource_defs_for(%Schema{defs: defs} = schema, root_schema) when is_map(defs) do
-    if not same_owner?(schema, root_schema) and empty_base?(schema.source_id),
-      do: defs,
-      else: nil
+  defp resource_defs_for(%Schema{defs: defs, source_id: base, owner_id: id} = schema, context)
+       when is_map(defs) and base in [nil, ""] do
+    cond do
+      same_owner?(schema, context.root_schema) -> nil
+      schema.draft != "draft2020_12" or is_nil(id) -> defs
+      true ->
+        # Re-entry through a retrieval alias starts from the last live snapshot,
+        # not the immutable registry captured when the remote was loaded.
+        Enum.find_value(context.scope_stack, defs, fn
+          {_, %{"" => %Schema{owner_id: ^id}} = live} -> live
+          _ -> nil
+        end)
+    end
   end
-  defp resource_defs_for(_schema, _root_schema), do: nil
+  defp resource_defs_for(_schema, _context), do: nil
 
   defp scope_entry_for(%Schema{source_id: source_id}, resource_defs) when is_map(resource_defs) do
     {source_id || "", resource_defs}
@@ -982,7 +1070,7 @@ defmodule JSONSchex.Validator.Reference do
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
   defp resolve_loaded_schema(compiled_schema, nil, validation_context) do
-    origin = target_origin_for(compiled_schema, validation_context.root_schema)
+    origin = target_origin_for(compiled_schema, validation_context)
     resolve_target({compiled_schema, origin}, validation_context)
   end
 
@@ -990,10 +1078,20 @@ defmodule JSONSchex.Validator.Reference do
     resolve_registry_base_match(validation_context, compiled_schema, fragment)
   end
 
-  # Local pointers use the active owner. A registry pointer must take its base
-  # and document dialect from the matched resource, never from the caller.
+  # A retrieval-only or anonymous root need not have a registry entry. Reuse
+  # its rules only for the original whole document, never a selected fragment.
+  defp resolve_jit(
+         pointer,
+         %ValidationContext{
+           owner_id: {_, :root} = id,
+           root_schema: %Schema{draft: "draft2020_12", owner_id: id} = root
+         } = context
+       ) when pointer in ["", "#"], do: {:ok, root, context}
+
   defp resolve_jit(pointer, context), do: resolve_jit(pointer, context, context, :registry)
 
+  # A registry pointer takes its base and document dialect from the matched
+  # resource, never from the caller.
   defp resolve_jit(pointer, validation_context, owner, target_origin) do
     raw_root = owner.raw
     draft = validation_context.root_schema.draft
@@ -1001,7 +1099,6 @@ defmodule JSONSchex.Validator.Reference do
     case ExJSONPointer.resolve(raw_root, pointer) do
       {:ok, found_fragment} when is_map(found_fragment) or is_boolean(found_fragment) ->
         {base_uri, resource} = pointer_context(raw_root, pointer, owner.source_id, draft)
-        fragment_is_resource? = found_fragment === resource
         fragment_to_compile = inherit_enclosing_dialect(found_fragment, resource, owner, draft)
         opts = [
           loader: validation_context.root_schema.loader,
@@ -1010,26 +1107,24 @@ defmodule JSONSchex.Validator.Reference do
           content_assertion: validation_context.root_schema.content_assertion,
           draft: draft
         ]
-        case Compiler.compile_reference_target(fragment_to_compile, opts, owner.document_dialect) do
-          {:ok, compiled_fragment} ->
-            # A source transition must carry the owning resource, not the selected
-            # leaf, so subsequent pointers resolve against the same URI and raw root.
-            local_refs = if fragment_is_resource?, do: compiled_fragment.local_refs, else: %{}
 
-            owner_id =
-              if fragment_is_resource? or resource !== raw_root,
-                do: compiled_fragment.owner_id,
-                else: owner.owner_id
+        result =
+          cond do
+            found_fragment === resource ->
+              compile_standalone_target(fragment_to_compile, opts, owner, resource, :root)
 
-            compiled_fragment = %{
-              compiled_fragment
-              | raw: resource,
-                document_dialect: owner.document_dialect,
-                owner_id: owner_id,
-                local_refs: local_refs
-            }
+            draft == "draft2020_12" and is_map(found_fragment) ->
+              pointer_owner = jit_owner({base_uri, resource}, owner, target_origin, validation_context)
+              Compiler.compile_reference_target(fragment_to_compile, opts, owner, pointer_owner)
 
-            resolve_target({compiled_fragment, target_origin}, validation_context)
+            true ->
+              compile_standalone_target(fragment_to_compile, opts, owner, resource, :leaf)
+          end
+
+        case result do
+          {:ok, compiled} ->
+            {:ok, target, context} = resolve_target({compiled, target_origin}, validation_context)
+            {:ok, target, register_jit_scopes(target, context)}
 
           {:error, error} ->
             {:error, %ErrorContext{contrast: "invalid_schema", input: pointer, error_detail: error}}
@@ -1047,6 +1142,130 @@ defmodule JSONSchex.Validator.Reference do
         {:error, %ErrorContext{contrast: "ref_not_found", input: pointer}}
     end
   end
+
+  # Standalone compilation sees the target (possibly with an inherited $schema),
+  # not its original pointer root. Only a resource root owns the resulting cache.
+  defp compile_standalone_target(target, opts, owner, resource, kind) do
+    with {:ok, compiled} <- Compiler.compile_reference_target(target, opts, owner, nil) do
+      case kind do
+        :root ->
+          {:ok, %{compiled | raw: resource, document_dialect: owner.document_dialect}}
+
+        :leaf ->
+          # Draft 7 and boolean leaves do not participate in supplemental scans.
+          id = if resource === owner.raw, do: owner.owner_id, else: compiled.owner_id
+          {:ok, %{compiled |
+            raw: resource,
+            document_dialect: owner.document_dialect,
+            owner_id: id,
+            local_refs: %{}
+          }}
+      end
+    end
+  end
+
+  defp jit_owner({base_uri, resource}, source, origin, context) do
+    local = jit_resource_defs(source, origin)
+    visible = local || context.root_schema.defs
+    base = URIUtil.resource_base(base_uri)
+    owner = jit_lexical_owner(resource, base, source, visible)
+    entered? = not is_nil(owner)
+
+    outer = fn name, anchors ->
+      pending =
+        if entered? and map_size(anchors) > 0, do: {name, anchors, owner, local, context.root_schema}
+
+      case find_outermost_dynamic_match(context.scope_stack, name, context.root_schema.defs, pending) do
+        {:pending, frame_base} -> frame_base
+        {schema, _} ->
+          if entered? and same_document?(schema, owner),
+            do: URIUtil.resource_base(schema.source_id),
+            else: :external
+        nil -> nil
+      end
+    end
+
+    if entered? do
+      document_root? = match?({_, :root}, owner.owner_id)
+      lookup = fn uri ->
+        case Map.get(visible, uri) do
+          %Schema{} = schema ->
+            if same_document?(schema, owner),
+              do: Map.get(schema, :scope_raw) || schema.raw,
+              else: :external
+
+          nil when uri == base and document_root? ->
+            resource
+
+          _ ->
+            nil
+        end
+      end
+      %{
+        raw: resource,
+        owner_id: owner.owner_id,
+        local_refs: owner.local_refs,
+        existing_defs: visible,
+        scope: {lookup, outer}
+      }
+    else
+      %{raw: resource, owner_id: nil, local_refs: %{}, existing_defs: %{}, scope: {fn _ -> nil end, outer}}
+    end
+  end
+
+  # Crossing an $id may enter a registered child or an unscanned instance.
+  # The pointer walk has already resolved the child's relative $id.
+  defp jit_lexical_owner(resource, _base, %{raw: resource} = source, _visible), do: source
+
+  defp jit_lexical_owner(resource, base, source, visible) do
+    case Map.get(visible, base) do
+      %Schema{raw: ^resource} = child ->
+        if same_document?(child, source) and URIUtil.same_base?(child.source_id, base), do: child
+
+      _ ->
+        nil
+    end
+  end
+
+  # A local pointer may already be inside an isolated remote. A registry
+  # pointer, however, takes its scope from the destination, not the caller.
+  defp jit_resource_defs(_owner, {:resource, defs}), do: defs
+  defp jit_resource_defs(%ValidationContext{resource_defs: defs}, :registry), do: defs
+  defp jit_resource_defs(_owner, :registry), do: nil
+
+  # Pointer aliases belong to the owner cache. Supplement existing declarations
+  # only for this traversal, keeping anonymous remotes out of the caller's scope.
+  defp register_jit_scopes(%Schema{draft: "draft2020_12", defs: defs}, context) when map_size(defs) > 0 do
+    scopes = Map.reject(defs, fn {key, _} -> key in ["", "#"] or pointer_ref?(key) end)
+
+    case context do
+      _ when map_size(scopes) == 0 ->
+        context
+
+      %{resource_defs: local, scope_stack: [{base, _} | rest], root_schema: root} when is_map(local) ->
+        local = Map.merge(scopes, local)
+        # Named subresources remain addressable after leaving the isolated scope.
+        shared = Map.reject(scopes, fn {key, _} -> bare_registry_key?(key) end)
+        root = if map_size(shared) == 0, do: root, else: %{root | defs: Map.merge(shared, root.defs)}
+        stack = [{base, local} | refresh_resource_frames(rest, local)]
+        %{context | resource_defs: local, scope_stack: stack, root_schema: root}
+
+      %{root_schema: root} ->
+        %{context | root_schema: %{root | defs: Map.merge(scopes, root.defs)}}
+    end
+  end
+
+  defp register_jit_scopes(_target, context), do: context
+
+  # Empty bases are not identities. All frames of one isolated registry share
+  # its root token, including frames entered before the latest JIT additions.
+  defp refresh_resource_frames(stack, %{"" => %Schema{owner_id: id}} = local) when id != nil do
+    Enum.map(stack, fn
+      {base, %{"" => %Schema{owner_id: ^id}}} -> {base, local}
+      frame -> frame
+    end)
+  end
+  defp refresh_resource_frames(stack, _local), do: stack
 
   defp pointer_context(raw_root, pointer, resource_base, draft) do
     # The current resource's $id is already reflected in resource_base. Descendant

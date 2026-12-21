@@ -120,23 +120,33 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  # A JIT target is the root for scanning and pointer lookup, but not a new
-  # document. Even nil is meaningful: the original document had no $schema.
+  # Crossing an embedded $id can change a leaf's pointer root (`owner`)
+  # without changing its document identity or dialect fallback (`source`).
   @doc false
-  @spec compile_reference_target(map() | boolean(), keyword(), String.t() | nil) ::
+  @spec compile_reference_target(map() | boolean(), keyword(), map(), map() | nil) ::
           {:ok, Schema.t()} | {:error, Error.t()}
-  def compile_reference_target(target, opts, document_dialect) when is_map(target) do
+  def compile_reference_target(target, opts, source, owner) when is_map(target) do
+    document_dialect = source.document_dialect
     root = %{
       document: target,
+      source_owner_id: source.owner_id,
       base_uri: Keyword.get(opts, :base_uri),
-      scope_mode: :schema,
+      scope_mode: if(is_nil(owner), do: :schema, else: {:reference, owner}),
       fallback_source: if(is_binary(document_dialect), do: %{"$schema" => document_dialect})
     }
 
-    compile_root_schema(target, root, opts)
+    case compile_root_schema(target, root, opts) do
+      # A legacy context may lack an identity. Keep the generated token for
+      # binding new anchors, but do not change the caller's existing owner.
+      {:ok, compiled} when is_map(owner) and is_nil(source.owner_id) and owner.raw === source.raw ->
+        {:ok, %{compiled | owner_id: nil}}
+
+      result ->
+        result
+    end
   end
 
-  def compile_reference_target(target, opts, _document_dialect) when is_boolean(target),
+  def compile_reference_target(target, opts, _source, _owner) when is_boolean(target),
     do: compile(target, opts)
 
   @doc """
@@ -194,6 +204,7 @@ defmodule JSONSchex.Compiler do
       loader = Keyword.get(opts, :loader)
       ctx = %{
         loader: loader,
+        document_id: document_id(root),
         dialect: DialectContext.new(root.fallback_source, draft, is_function(loader)),
         format_assertion: Keyword.get(opts, :format_assertion, false),
         content_assertion: Keyword.get(opts, :content_assertion, false),
@@ -218,15 +229,7 @@ defmodule JSONSchex.Compiler do
       {global_scopes, explicit_refs, resources} = scan_context(context_document, init_base, scope_mode, ctx.draft)
       scope_cache = if map_size(global_scopes) == 0, do: %{}, else: Cache.build(root_compiled)
       local_defs = root_compiled.defs
-      local_refs = if pointer_root === raw_schema, do: root_compiled.local_refs, else: %{}
-      root_owner_id = root_compiled.owner_id || new_owner_id()
-
-      root_compiled = %{
-        root_compiled
-        | raw: pointer_root,
-          owner_id: root_owner_id,
-          local_refs: local_refs
-      }
+      {root_compiled, existing_defs} = bind_entry_owner(root_compiled, pointer_root, root, ctx.document_id)
 
       compiled_root = {raw_schema, root_vocabs}
 
@@ -251,7 +254,7 @@ defmodule JSONSchex.Compiler do
                      {:ok, vocabs} <- resolve_dialect(target, loader, fallback, ctx.draft),
                      scope_ctx = with_target_dialect(ctx, target, vocabs),
                      {:ok, compiled} <- compile_scope(sub_raw, id, vocabs, root_vocabs, scope_ctx, scope_cache) do
-                  owner_id = scope_owner_id(compiled, sub_raw, id, root_compiled)
+                  owner_id = scope_owner_id(compiled, sub_raw, id, root_compiled, ctx.document_id)
                   scope = %{compiled | raw: sub_raw, owner_id: owner_id}
                   {:cont, Map.put(acc_defs, id, scope)}
                 else
@@ -279,23 +282,44 @@ defmodule JSONSchex.Compiler do
               else: root_compiled.local_refs
 
           root_compiled = %{root_compiled | defs: defs, local_refs: local_refs, loader: loader}
-          defs = bind_reference_roots(defs, resources, root_compiled)
+          defs = bind_reference_roots(defs, resources, root_compiled, existing_defs)
           {:ok, %{root_compiled | defs: defs}}
       end
     end
   end
 
+  # Bind the entry before compiling its anchors so they share the same pointer
+  # root, identity and cache. Existing JIT registrations are lookup-only.
+  defp bind_entry_owner(compiled, raw, %{scope_mode: {:reference, owner}}, document_id) do
+    id = owner.owner_id || new_owner_id(document_id)
+    {%{compiled | raw: raw, owner_id: id, local_refs: owner.local_refs}, owner.existing_defs}
+  end
+
+  # Only a whole document can execute its own rules on a root cache miss.
+  defp bind_entry_owner(compiled, raw, %{scope_mode: mode} = root, document_id)
+       when mode in [:schema, {:document, []}] and not is_map_key(root, :source_owner_id) do
+    {%{compiled | raw: raw, owner_id: compiled.owner_id || {document_id, :root}}, %{}}
+  end
+
+  defp bind_entry_owner(compiled, raw, _root, document_id) do
+    refs = if raw === compiled.raw, do: compiled.local_refs, else: %{}
+    id = compiled.owner_id || new_owner_id(document_id)
+    {%{compiled | raw: raw, owner_id: id, local_refs: refs}, %{}}
+  end
+
   # Bind pointers to the lexical owner before another registry can replace its
   # canonical URI. The target's compiled dynamic_anchor remains unchanged.
-  defp bind_reference_roots(defs, resources, root_schema) do
+  defp bind_reference_roots(defs, resources, root_schema, existing_defs) do
     Map.new(defs, fn {id, schema} ->
       case Map.get(resources, id) do
         %{raw: raw} = resource ->
-          {refs, owner_id} = resource_owner_metadata(resource, schema, root_schema, defs)
+          {refs, owner_id} = resource_owner_metadata(resource, schema, root_schema, defs, existing_defs)
 
           cond do
             raw !== schema.raw ->
-              {id, %{schema | raw: raw, local_refs: refs, owner_id: owner_id}}
+              # Preserve the declaration separately from its lexical pointer root.
+              scope_raw = if schema.draft == "draft2020_12", do: schema.raw
+              {id, %{schema | raw: raw, scope_raw: scope_raw, local_refs: refs, owner_id: owner_id}}
 
             schema.owner_id != owner_id and owner_id != nil ->
               {id, %{schema | owner_id: owner_id}}
@@ -315,25 +339,35 @@ defmodule JSONSchex.Compiler do
     end)
   end
 
-  defp resource_owner_metadata(%{raw: raw, source_id: source_id}, schema, root_schema, defs) do
+  defp resource_owner_metadata(%{raw: raw, source_id: source_id}, schema, root_schema, defs, existing_defs) do
     base = URIUtil.resource_base(source_id)
 
     if raw === root_schema.raw and base == URIUtil.resource_base(root_schema.source_id) do
       {root_schema.local_refs, root_schema.owner_id}
     else
-      case Map.get(defs, base) do
+      case Map.get(defs, base) || existing_resource(existing_defs, base, root_schema.owner_id) do
         %{raw: ^raw, local_refs: refs, owner_id: owner_id} -> {refs, owner_id}
         _ -> {%{}, schema.owner_id}
       end
     end
   end
 
-  # O(1) Macro.escape-safe resource owner token. Uses microsecond wall time
-  # (immediate 60-bit fixnum) paired with a VM-unique integer so compile-time
-  # embedded schemas and runtime-loaded schemas with the same $id never collide.
-  defp new_owner_id do
-    {System.system_time(:microsecond), :erlang.unique_integer([:positive])}
+  # A JIT delta omits already registered child roots. Borrow their caches only
+  # within this document: equal raw schemas may inherit different dialects.
+  defp existing_resource(defs, base, {doc, _}) when is_tuple(doc) do
+    case defs do
+      %{^base => %Schema{owner_id: {^doc, _}} = resource} -> resource
+      _ -> nil
+    end
   end
+  defp existing_resource(_, _, _), do: nil
+
+  # Keep both identities Macro.escape-safe. The timestamp distinguishes embedded
+  # schemas from later VMs; all resources and JIT targets share the document token.
+  defp document_id(%{source_owner_id: {{_, _} = document_id, _}}), do: document_id
+  defp document_id(_root), do: {System.system_time(:microsecond), :erlang.unique_integer([:positive])}
+
+  defp new_owner_id(document_id), do: {document_id, :erlang.unique_integer([:positive])}
 
   defp select_draft(schema, opts) do
     declared =
@@ -365,11 +399,11 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp scope_owner_id(compiled, raw, id, root) do
+  defp scope_owner_id(compiled, raw, id, root, document_id) do
     cond do
       compiled.owner_id != nil and raw === compiled.raw -> compiled.owner_id
       raw === root.raw and URIUtil.same_base?(id, root.source_id) -> root.owner_id
-      URIUtil.fragment(id) == nil -> new_owner_id()
+      URIUtil.fragment(id) == nil -> new_owner_id(document_id)
       true -> nil
     end
   end
@@ -397,11 +431,17 @@ defmodule JSONSchex.Compiler do
     {context.inherited_base, context.resource}
   end
 
+  defp entry_context(_target, init_base, {:reference, owner}, "draft2020_12"),
+    do: {init_base, owner.raw}
+
   defp entry_context(context_document, init_base, _scope_mode, _draft),
     do: {init_base, context_document}
 
-  # Modes describe the discovery scope: a schema tree or its containing document.
-  # The document path marks the selected schema, not the limit of discovery.
+  # A JIT scan is limited to the selected target and references it reaches.
+  # A document path marks the selected schema, not the limit of discovery.
+  defp scan_context(target, base_uri, {:reference, owner}, "draft2020_12"),
+    do: JSONSchex.Draft202012.ScopeScanner.scan_reference_target(target, base_uri, owner.raw, owner.scope)
+
   defp scan_context(context_document, base_uri, :schema, draft),
     do: ScopeScanner.scan_schema(context_document, draft: draft, base_uri: base_uri, with_resource_contexts: true)
 
@@ -624,7 +664,7 @@ defmodule JSONSchex.Compiler do
     dynamic_anchor = Map.get(effective_schema, "$dynamicAnchor")
     owner_id =
       if is_binary(declared_id) and URIUtil.base(declared_id) != "" do
-        new_owner_id()
+        new_owner_id(ctx.document_id)
       else
         nil
       end

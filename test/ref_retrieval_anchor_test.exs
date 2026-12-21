@@ -545,6 +545,7 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
         }
 
         assert {:ok, compiled} = JSONSchex.compile(doc, draft: "draft2020_12", loader: &flunk/1)
+        assert Map.has_key?(compiled.local_refs, "#/ext")
         refute Map.has_key?(compiled.defs, "https://e.test/doc#unused")
         for schema <- [compiled, %{compiled | local_refs: %{}}], do: assert_pointer_values(schema)
       end
@@ -564,34 +565,693 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
       for schema <- schemas, do: assert_pointer_values(schema)
     end
 
-    test "a dynamic override selects a literal in the outer resource, including under not" do
-      doc = %{
-        "$id" => "https://e.test/outer",
+    for key <- ["default", "ext"] do
+      test "a caller selects an embedded or remote #{key} pointer, including under not" do
+        target = %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+        remote = %{"$id" => @retrieval, unquote(key) => target}
+        ref = @retrieval <> "#/" <> unquote(key)
+        assert_pointer_link(%{}, ref, fn @retrieval -> {:ok, remote} end)
+        assert_pointer_link(%{"$defs" => %{"embedded" => remote}}, ref, nil)
+      end
+    end
+
+    test "a retrieval alias sees a JIT anchor registered under the remote's canonical ID" do
+      for base <- ["", @canonical, @retrieval] do
+        remote = %{
+          "$id" => @canonical,
+          "default" => %{
+            "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}},
+            "$ref" => base <> "#hit"
+          }
+        }
+        assert_pointer_link(%{}, @retrieval <> "#/default", fn @retrieval -> {:ok, remote} end)
+      end
+    end
+
+    test "a remote hop back through a retrieval alias restores the JIT anchor's pointer root" do
+      other = "https://other.example/entry"
+      remote = %{
+        "$id" => @canonical,
+        "$defs" => %{"value" => %{"const" => 1}},
+        "default" => %{
+          "$defs" => %{"v" => %{"$anchor" => "hit", "$ref" => "#/$defs/value"}},
+          "$ref" => other
+        }
+      }
+      loader = fn
+        @retrieval ->
+          send(self(), :loaded_remote)
+          {:ok, remote}
+        ^other ->
+          {:ok, %{"$defs" => %{"value" => false}, "$ref" => @retrieval <> "#hit"}}
+        uri ->
+          flunk("Unexpected loader URI: #{uri}")
+      end
+      assert {:ok, compiled} = JSONSchex.compile(%{"$ref" => @retrieval <> "#/default"}, loader: loader)
+      assert :ok = JSONSchex.validate(compiled, 1)
+      assert_received :loaded_remote
+      refute_received :loaded_remote
+    end
+
+    test "a JIT dynamic anchor reached through a retrieval alias keeps the caller's override" do
+      root = %{
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => @retrieval <> "#/default"
+      }
+      remote = %{
+        "$id" => "tree.json",
+        "default" => %{
+          "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "const" => 2}},
+          "$dynamicRef" => @retrieval <> "#slot"
+        }
+      }
+      compiled = compile_with_loader(root, %{document: remote, base_uri: "https://schemas.example/index.json"})
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_both(compiled, 2)
+    end
+
+    test "a retrieval alias cannot borrow a missing anchor from another owner with the same ID" do
+      root = %{
+        "$id" => @canonical,
+        "$defs" => %{"decoy" => %{"$anchor" => "missing", "const" => 1}},
+        "$ref" => @retrieval <> "#/default"
+      }
+      remote = %{"$id" => @canonical, "default" => %{"$ref" => @retrieval <> "#missing"}}
+      compiled = compile_with_loader(root, remote)
+      assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found", input: "#missing"}}]} =
+               validate_both(compiled, 1)
+    end
+
+    test "an unused definition cannot cache a remote extension before its anchors are discovered" do
+      remote = %{
+        "$id" => @retrieval,
+        "$defs" => %{"unused" => %{"$ref" => "#/ext"}},
+        "ext" => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+      }
+      ref = @retrieval <> "#/ext"
+      assert_pointer_link(%{}, ref, fn @retrieval -> {:ok, remote} end)
+      assert_pointer_link(%{"$defs" => %{"embedded" => remote}}, ref, nil)
+      assert {:ok, compiled} = JSONSchex.compile(remote)
+      refute Map.has_key?(compiled.local_refs, "#/ext")
+    end
+
+    for key <- ["$defs", "properties"] do
+      test "a pointer through #{key} reuses the registered child's bridge and pointer cache" do
+        alias JSONSchex.Validator.Reference
+        child = %{
+          "$id" => "dir/sub.json",
+          "$defs" => %{"bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"}},
+          "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}],
+          "default" => %{"allOf" => [%{"$ref" => "#bridge"}, %{"$ref" => "#hit"}]}
+        }
+        remote = %{"$id" => @retrieval, unquote(key) => %{"sub" => child}}
+        ref = @retrieval <> "#/" <> unquote(key) <> "/sub/default"
+        loader = fn @retrieval -> {:ok, remote} end
+        assert_pointer_link(%{}, ref, loader)
+        assert_pointer_link(%{"$defs" => %{"embedded" => remote}}, ref, nil)
+
+        assert {:ok, compiled} = JSONSchex.compile(%{}, loader: loader)
+        ctx = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+        assert {:ok, _, loaded} = Reference.resolve_ref(@retrieval, ctx)
+        base = "https://fetch.example/dir/sub.json"
+        registered = Map.fetch!(loaded.root_schema.defs, base)
+        assert Map.has_key?(registered.local_refs, "#/$defs/bridge")
+        for pointer <- [ref, base <> "#/default"] do
+          assert {:ok, target, entered} = Reference.resolve_ref(pointer, loaded)
+          assert target.owner_id === registered.owner_id
+          assert target.local_refs === registered.local_refs
+          assert Map.fetch!(entered.root_schema.defs, base <> "#hit").owner_id === registered.owner_id
+        end
+      end
+    end
+
+    test "a crossed hidden ID cannot borrow a different resource's registrations" do
+      alias JSONSchex.Validator.Reference
+      hidden = %{"$id" => @canonical, "leaf" => %{"const" => 1}, "$defs" => %{"v" => true}}
+      # Same URI and raw content in another document, or different content in this one.
+      for {caller, remote} <- [
+            {%{"$defs" => %{"foreign" => hidden}}, %{"default" => hidden}},
+            {%{}, %{"default" => hidden, "$defs" => %{"other" => Map.put(hidden, "title", "other")}}}
+          ] do
+        loader = fn @retrieval -> {:ok, remote} end
+        assert {:ok, compiled} = JSONSchex.compile(caller, loader: loader)
+        ctx = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+        assert {:ok, target, entered} = Reference.resolve_ref(@retrieval <> "#/default/leaf", ctx)
+        registered = Map.fetch!(entered.root_schema.defs, @canonical)
+        assert target.owner_id != registered.owner_id
+        assert target.local_refs == %{}
+      end
+    end
+
+    for ref <- ["#", "#/$defs/v", "#/definitions/v", "#/$defs/bridge"] do
+      test "an explicit #{ref} exposes anchors below a crossed resource ID" do
+        ref = unquote(ref)
+        value = %{"$defs" => %{"value" => %{"$anchor" => "hit", "const" => 1}}}
+        declarations =
+          case ref do
+            "#/$defs/bridge" -> %{"$defs" => %{"bridge" => %{"$ref" => "#/examples/0"}}, "examples" => [value]}
+            "#/definitions/v" -> %{"definitions" => %{"v" => value}}
+            _ -> %{"$defs" => %{"v" => value}}
+          end
+
+        leaf = %{"allOf" => [%{"$ref" => "#hit"}, %{"$ref" => ref}]}
+        child = Map.merge(declarations, %{"$id" => "sub/", "leaf" => leaf})
+        remote = %{"$id" => @retrieval, "default" => child}
+        pointer = @retrieval <> "#/default/leaf"
+        assert_pointer_link(%{}, pointer, fn @retrieval -> {:ok, remote} end)
+        assert_pointer_link(%{"$defs" => %{"embedded" => remote}}, pointer, nil)
+      end
+    end
+
+    test "an explicit definition on a second JIT hop still exposes its anchors" do
+      child = %{
+        "$id" => "hidden/",
         "$defs" => %{
-          "override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/default"},
+          "v" => %{"$anchor" => "hit", "const" => 1},
+          "next" => %{"allOf" => [%{"$ref" => "#hit"}, %{"$ref" => "#/$defs/v"}]}
+        },
+        "leaf" => %{"$ref" => "#/$defs/next"}
+      }
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default/leaf"}, %{"default" => child})
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const}, %{rule: :const}]} = validate_both(compiled, 2)
+    end
+
+    for bridge <- ["#bridge", "#/$defs/bridge", "base.json"] do
+      test "a selected pointer follows #{bridge} in the owner's structural scopes, including under not" do
+        bridge = unquote(bridge)
+        defs =
+          if bridge == "base.json" do
+            %{
+              "override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"},
+              "base" => %{
+                "$id" => "base.json",
+                "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "type" => "string"}},
+                "$dynamicRef" => "#slot"
+              }
+            }
+          else
+            %{"bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"}}
+          end
+
+        remote = %{
+          "$id" => @retrieval,
+          "$defs" => defs,
+          "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}],
+          "default" => %{"allOf" => [%{"$ref" => bridge}, %{"$ref" => "#hit"}]}
+        }
+        ref = @retrieval <> "#/default"
+        assert_pointer_link(%{}, ref, fn @retrieval -> {:ok, remote} end)
+        assert_pointer_link(%{"$defs" => %{"embedded" => remote}}, ref, nil)
+      end
+    end
+
+    @tag :performance
+    test "repeated JIT pointers do not rescan unrelated definitions or registered anchors" do
+      for ref <- ["#/$defs/1", "#bridge", "#slot", "#"], api <- [:validate, :valid?] do
+        small = jit_reductions(64, ref, api)
+        large = jit_reductions(512, ref, api)
+        assert large < 3 * small, "#{api} via #{ref}: #{small} -> #{large} reductions for fixed data"
+      end
+    end
+
+    test "an uncached root reference executes the containing document, not the fragment entry" do
+      doc = %{
+        "const" => 1,
+        "entry" => %{"items" => %{"$ref" => "#/default"}},
+        "default" => %{"$ref" => "#"}
+      }
+      for base <- [nil, @retrieval] do
+        assert {:ok, compiled} = JSONSchex.compile_fragment(doc, [base_uri: base] ++ @pointer_opts)
+        uncached = %{compiled | local_refs: %{}}
+        assert :ok = validate_local(uncached, [1])
+        assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_local(uncached, [2])
+      end
+    end
+
+    for origin <- [:retrieval, :anonymous] do
+      @tag :performance
+      test "JIT root references do not rescan a document with no $id (#{origin})" do
+        for api <- [:validate, :valid?] do
+          small = jit_reductions(64, "#", api, unquote(origin))
+          large = jit_reductions(512, "#", api, unquote(origin))
+          assert large < 3 * small, "#{api} via #: #{small} -> #{large} reductions for fixed data"
+        end
+      end
+    end
+
+    test "a JIT scan follows an outer dynamic override in a sibling resource of the same document" do
+      other = "https://e.test/other"
+      remote = %{
+        "$id" => @retrieval,
+        "$defs" => %{
           "base" => %{
             "$id" => "base.json",
-            "$defs" => %{"default_slot" => %{"$dynamicAnchor" => "slot", "type" => "string"}},
+            "$defs" => %{"fb" => %{"$dynamicAnchor" => "slot", "type" => "string"}},
             "$dynamicRef" => "#slot"
+          },
+          "sub" => %{
+            "$id" => "sub.json",
+            "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+            "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "sub_hit", "const" => 1}}}],
+            "$ref" => @retrieval <> "#/default"
           }
         },
-        "default" => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+        "default" => %{"allOf" => [%{"$ref" => "base.json"}, %{"$ref" => "sub.json#sub_hit"}]},
+        "$ref" => other
       }
+      loader = fn
+        @retrieval -> {:ok, remote}
+        ^other -> {:ok, %{"$id" => other, "$ref" => "https://fetch.example/sub.json"}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+      assert_pointer_link(%{}, @retrieval, loader)
+    end
 
-      link = %{"$ref" => "base.json"}
-      for rule <- [link, %{"not" => link}] do
-        schema = Map.merge(doc, rule)
-        assert {:ok, compiled} = JSONSchex.compile(schema, draft: "draft2020_12")
-        {_, [direct, standalone]} = compile_pointer_bundle(schema, entry: "#", draft: "draft2020_12")
+    test "a remote hop can return to an anchor registered by an earlier JIT target" do
+      other = "https://e.test/other"
+      remote = %{
+        "$id" => @retrieval,
+        "examples" => [
+          %{"$defs" => %{"v" => %{"$anchor" => "bridge", "$ref" => "#/examples/1"}}, "$ref" => other},
+          %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}
+        ],
+        "default" => %{"allOf" => [%{"$ref" => "#bridge"}, %{"$ref" => "#hit"}]}
+      }
+      loader = fn
+        @retrieval -> {:ok, remote}
+        ^other -> {:ok, %{"$id" => other, "$ref" => @retrieval <> "#/default"}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+      assert_pointer_link(%{}, @retrieval <> "#/examples/0", loader)
+    end
 
-        for candidate <- [compiled, direct, %{direct | local_refs: %{}}, standalone] do
-          if rule == link do
-            assert_pointer_values(candidate)
-          else
-            assert {:error, [%{rule: :not}]} = validate_local(candidate, 1)
-            assert :ok = validate_local(candidate, 2)
+    test "a JIT pointer follows a registered document anchor outside schema keywords" do
+      doc = %{
+        "$id" => @retrieval,
+        "components" => %{"schemas" => %{"Bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"}}},
+        "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}],
+        "entry" => %{"$ref" => @canonical},
+        "default" => %{"allOf" => [%{"$ref" => "#bridge"}, %{"$ref" => "#hit"}]}
+      }
+      loader = fn @canonical -> {:ok, %{"$ref" => @retrieval <> "#/default"}} end
+      assert {:ok, compiled} = JSONSchex.compile_fragment(doc, [loader: loader] ++ @pointer_opts)
+      assert_pointer_values(compiled)
+    end
+
+    test "a relative owner ID is applied once and inactive bridges do not expose other literals" do
+      remote = %{
+        "$id" => "dir/root.json",
+        "$defs" => %{
+          "bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"},
+          "unused" => %{"$anchor" => "unused", "$ref" => "#/examples/1"}
+        },
+        "examples" => [
+          %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}},
+          %{"$anchor" => "hidden", "$schema" => "https://unused.test/meta"}
+        ],
+        "default" => %{"allOf" => [%{"$ref" => "#hit"}, %{"$ref" => "#bridge"}]}
+      }
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default"}, remote)
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const}]} = validate_both(compiled, 2)
+    end
+
+    test "a second JIT hop inside a crossed ID cannot discover anchors through a hidden sibling" do
+      child = %{
+        "$id" => "hidden/",
+        "$defs" => %{"sibling" => %{"$anchor" => "hidden", "$ref" => "#/examples/0"}},
+        "examples" => [%{"$anchor" => "hit", "$schema" => "https://unused.test/meta"}],
+        "leaf" => %{"$ref" => "#/next"},
+        "next" => %{"$ref" => "#hidden"}
+      }
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default/leaf"}, %{"default" => child})
+      assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found", input: "#hidden"}}]} =
+               validate_both(compiled, 1)
+    end
+
+    test "a JIT anchor resolves pointers against the remote owner, not its selected leaf" do
+      remote = %{
+        "$id" => @canonical,
+        "$defs" => %{"value" => %{"const" => 1}},
+        "default" => %{
+          "$defs" => %{"v" => %{"$anchor" => "hit", "$ref" => "#/$defs/value"}, "value" => false},
+          "$ref" => "#hit"
+        }
+      }
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default"}, remote)
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const}]} = validate_both(compiled, 2)
+    end
+
+    test "a JIT scan discovers a sibling pointer's anchor without replacing structural scopes" do
+      remote = %{
+        "$defs" => %{"original" => %{"$anchor" => "fixed", "const" => 1}},
+        "examples" => [%{"$anchor" => "hit", "$ref" => "#fixed"}],
+        "default" => %{
+          "$defs" => %{"decoy" => %{"$anchor" => "fixed", "const" => 2}},
+          "allOf" => [%{"$ref" => "#hit"}, %{"$ref" => "#/examples/0"}]
+        }
+      }
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default"}, remote)
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}} | _]} = validate_both(compiled, 2)
+    end
+
+    test "a selected leaf cannot activate its own instance data through a resource pointer" do
+      remote = %{
+        "examples" => [true],
+        "default" => %{
+          "examples" => [%{"$anchor" => "hidden", "$schema" => "https://unused.test/meta"}],
+          "allOf" => [%{"$ref" => "#/examples/0"}, %{"$ref" => "#hidden"}]
+        }
+      }
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default"}, remote)
+      assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found", input: "#hidden"}}]} =
+               validate_both(compiled, 1)
+    end
+
+    test "an empty-base remote keeps JIT anchors separate from the anonymous caller" do
+      root = %{
+        "$defs" => %{"v" => %{"$anchor" => "hit", "const" => 2}},
+        "$ref" => @retrieval <> "#/default"
+      }
+      remote = %{"default" => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}}
+      compiled = compile_with_loader(root, %{document: remote, base_uri: ""})
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_both(compiled, 2)
+    end
+
+    test "an empty-base JIT target shares named resources but not bare anchors across a remote hop" do
+      other = "https://e.test/other"
+      target = %{
+        "$defs" => %{
+          "sub" => %{"$id" => @canonical, "$anchor" => "hit", "const" => 1},
+          "local" => %{"$anchor" => "local", "const" => 2}
+        },
+        "$ref" => other
+      }
+      loader = fn
+        @retrieval -> {:ok, %{document: %{"default" => target}, base_uri: ""}}
+        ^other -> {:ok, %{"$id" => other, "$ref" => @canonical <> "#hit"}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+      ref = @retrieval <> "#/default"
+      assert {:ok, compiled} = JSONSchex.compile(%{"$ref" => ref}, loader: loader)
+      assert_pointer_values(compiled)
+
+      context = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+      assert {:ok, _, selected} = JSONSchex.Validator.Reference.resolve_ref(ref, context)
+      assert Map.has_key?(selected.resource_defs, "#local")
+      refute Map.has_key?(selected.root_schema.defs, "#local")
+      assert Map.has_key?(selected.root_schema.defs, @canonical)
+      assert Map.has_key?(selected.root_schema.defs, @canonical <> "#hit")
+    end
+
+    for variant <- [:slot, :first, :bridge] do
+      @tag reentry: variant
+      test "a re-entered remote sees its original and newly selected JIT anchors (#{variant})", %{reentry: variant} do
+        first = %{"$defs" => %{"v" => %{"$anchor" => "first", "type" => "integer"}}, "$ref" => @canonical}
+        hit = %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}
+        slot = if variant == :bridge, do: %{"$ref" => "#/examples/1"}, else: %{"const" => 1}
+        dynamic = %{"$dynamicRef" => "#slot"}
+        target =
+          case variant do
+            :slot -> dynamic
+            :first -> %{"allOf" => [dynamic, %{"$ref" => "#first"}]}
+            :bridge -> %{"allOf" => [dynamic, %{"$ref" => "#hit"}]}
           end
+        remote = %{
+          "$ref" => @canonical,
+          "examples" => [first, hit],
+          "default" => Map.put(target, "$defs", %{"v" => Map.put(slot, "$dynamicAnchor", "slot")})
+        }
+        other = %{
+          "$id" => @canonical,
+          "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "const" => 2}},
+          "$ref" => @retrieval <> "#/default"
+        }
+        ref = if variant == :first, do: @retrieval <> "#/examples/0", else: @retrieval
+        for base <- ["", @retrieval] do
+          loader = fn
+            @retrieval -> {:ok, %{document: remote, base_uri: base}}
+            @canonical -> {:ok, other}
+            uri -> flunk("Unexpected loader URI: #{uri}")
+          end
+          link = %{"$ref" => ref}
+          assert {:ok, compiled} = JSONSchex.compile(link, loader: loader)
+          assert_pointer_values(compiled)
+          assert {:ok, negated} = JSONSchex.compile_fragment(%{"not" => link}, entry: "#", loader: loader)
+          assert {:error, [%{rule: :not}]} = validate_local(negated, 1)
+          assert :ok = validate_local(negated, 2)
         end
+      end
+    end
+
+    for route <- [:pointer, :structural, :through_parent, :parent, :reversed] do
+      @tag route: route
+      test "a pending dynamic anchor belongs to the historical child frame (#{route})", %{route: route} do
+        for base <- [@retrieval, ""] do
+          {loader, _back} = child_reentry(route, base)
+          link = %{"$ref" => @retrieval}
+          assert {:ok, compiled} = JSONSchex.compile(link, loader: loader)
+          assert_pointer_values(compiled)
+          assert {:ok, negated} = JSONSchex.compile_fragment(%{"not" => link}, entry: "#", loader: loader)
+          assert {:error, [%{rule: :not}]} = validate_local(negated, 1)
+          assert :ok = validate_local(negated, 2)
+        end
+      end
+    end
+
+    test "a parent JIT scan binds new child anchors to the child's pointer root and cache" do
+      alias JSONSchex.Validator.Reference
+      for base <- [@retrieval, ""] do
+        {loader, back} = child_reentry(:parent, base)
+        assert {:ok, compiled} = JSONSchex.compile(%{}, loader: loader)
+        context = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+        selected = Enum.reduce([@retrieval, "#/$defs/sub", @canonical, back], context, fn ref, ctx ->
+          assert {:ok, _, next} = Reference.resolve_ref(ref, ctx)
+          next
+        end)
+        defs = selected.root_schema.defs
+        child = Map.fetch!(defs, "https://e.test/sub")
+        assert child.owner_id != nil
+        assert Map.has_key?(child.local_refs, "#/$defs/cached")
+        for name <- ["slot", "hit"] do
+          anchor = Map.fetch!(defs, "https://e.test/sub#" <> name)
+          assert anchor.owner_id === child.owner_id
+          assert anchor.raw === child.raw
+          assert anchor.local_refs === child.local_refs
+        end
+      end
+    end
+
+    test "a named tuple frame borrows only its own missing shared anchor and enters via the registry" do
+      alias JSONSchex.Validator.Reference
+      sub = "https://e.test/sub"
+      key = sub <> "#slot"
+      raw = %{"$id" => sub, "$defs" => %{"v" => %{"$dynamicAnchor" => "slot", "const" => 1}}}
+      assert {:ok, original} = JSONSchex.compile(raw)
+      assert {:ok, shadow} = JSONSchex.compile(raw)
+      assert {:ok, plain} = JSONSchex.compile(%{"$id" => sub, "$anchor" => "slot"})
+      assert {:ok, root} = JSONSchex.compile(%{"$id" => @canonical, "$dynamicAnchor" => "slot", "const" => 2})
+      root = %{root | defs: Map.merge(root.defs, original.defs)}
+      ctx = JSONSchex.Types.ValidationContext.from_root_schema(root)
+      for {local, expected} <- [
+            {Map.delete(original.defs, key), sub},
+            {Map.delete(shadow.defs, key), @canonical},
+            {Map.put(original.defs, key, plain), @canonical}
+          ] do
+        stack = [@canonical, {sub, local}]
+        assert {:ok, target, entered} = Reference.resolve_dynamic_ref("#slot", %{ctx | scope_stack: stack})
+        assert target.source_id == expected
+        assert entered.resource_defs == nil
+      end
+    end
+
+    test "a named child frame cannot claim a pending slot from another document with the same ID" do
+      sub = "https://e.test/sub"
+      remote = %{
+        "$ref" => "#/$defs/sub",
+        "$defs" => %{"sub" => %{"$id" => sub, "$ref" => @canonical}}
+      }
+      shadow = %{
+        "$id" => sub,
+        "default" => %{
+          "$defs" => %{"slot" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+          "$dynamicRef" => "#slot"
+        },
+        "examples" => [%{"$anchor" => "unused", "$schema" => "https://unused.test/meta"}]
+      }
+      other = %{
+        "$id" => @canonical,
+        "$defs" => %{"sub" => shadow, "mid" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => sub <> "#/default"
+      }
+      loader = fn
+        @retrieval -> {:ok, %{document: remote, base_uri: ""}}
+        @canonical -> {:ok, other}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+      assert {:ok, compiled} = JSONSchex.compile(%{"$ref" => @retrieval}, loader: loader)
+      assert_pointer_values(compiled)
+    end
+
+    test "a pending dynamic decoy cannot replace a registered ordinary anchor in a historical frame" do
+      sub = "https://e.test/sub"
+      fallback = "https://e.test/fallback"
+      child = %{
+        "$id" => sub,
+        "$ref" => @canonical,
+        "$defs" => %{
+          "plain" => %{"$anchor" => "slot", "$ref" => "#/examples/0"},
+          "fallback" => %{"$id" => fallback, "$dynamicAnchor" => "slot", "const" => 2}
+        },
+        "examples" => [%{"$anchor" => "unused", "$schema" => "https://unused.test/meta"}],
+        "default" => %{
+          "$defs" => %{"decoy" => %{"$dynamicAnchor" => "slot"}},
+          "$dynamicRef" => fallback <> "#slot"
+        }
+      }
+      remote = %{"$ref" => "#/$defs/sub", "$defs" => %{"sub" => child}}
+      other = %{
+        "$id" => @canonical,
+        "$defs" => %{"mid" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => sub <> "#/default"
+      }
+      for base <- ["", @retrieval] do
+        loader = fn
+          @retrieval -> {:ok, %{document: remote, base_uri: base}}
+          @canonical -> {:ok, other}
+          uri -> flunk("Unexpected loader URI: #{uri}")
+        end
+        assert {:ok, compiled} = JSONSchex.compile(%{"$ref" => @retrieval}, loader: loader)
+        assert_pointer_values(compiled)
+      end
+    end
+
+    test "only frames belonging to the same empty-base remote share JIT registrations" do
+      alias JSONSchex.Validator.Reference
+      first = %{"$anchor" => "first", "const" => 1}
+      slot = %{"$dynamicAnchor" => "slot", "const" => 1}
+      remote = %{"examples" => [first], "default" => %{"$defs" => %{"v" => slot}}}
+      other = %{"$defs" => %{"other" => %{"$anchor" => "other"}}}
+      loader = fn
+        @retrieval -> {:ok, %{document: remote, base_uri: ""}}
+        @canonical -> {:ok, %{document: other, base_uri: ""}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+      assert {:ok, compiled} = JSONSchex.compile(%{}, loader: loader)
+      context = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+      assert {:ok, _, entered} = Reference.resolve_ref(@retrieval <> "#/examples/0", context)
+      assert {:ok, _, middle} = Reference.resolve_ref(@canonical, entered)
+      assert {:ok, _, back} = Reference.resolve_ref(@retrieval <> "#/default", middle)
+      assert [{"", current}, {"", separate}, {"", previous}, ""] = back.scope_stack
+      assert current === previous
+      assert current === back.resource_defs
+      assert Map.has_key?(separate, "#other")
+      refute Map.has_key?(current, "#other")
+      for key <- ["#first", "#slot"] do
+        assert Map.has_key?(current, key)
+        refute Map.has_key?(separate, key)
+        refute Map.has_key?(back.root_schema.defs, key)
+      end
+      assert {:ok, _, restored} = Reference.resolve_ref(@retrieval <> "#first", middle)
+      assert restored.resource_defs === entered.resource_defs
+      refute Map.has_key?(restored.resource_defs, "#slot")
+    end
+
+    test "an outer anonymous or isolated override still wins over a pending declaration on re-entry" do
+      outer = "https://e.test/outer"
+      caller = %{
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => @retrieval
+      }
+      remote = %{
+        "$ref" => @canonical,
+        "default" => %{
+          "$defs" => %{"slot" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+          "$dynamicRef" => "#slot"
+        },
+        "examples" => [%{"$anchor" => "unused", "$schema" => "https://unused.test/meta"}]
+      }
+      loader = fn
+        ^outer -> {:ok, %{document: caller, base_uri: ""}}
+        @retrieval -> {:ok, %{document: remote, base_uri: ""}}
+        @canonical -> {:ok, %{"$id" => @canonical, "$ref" => @retrieval <> "#/default"}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+      for root <- [caller, %{"$ref" => outer}] do
+        assert {:ok, compiled} = JSONSchex.compile(root, loader: loader)
+        assert_pointer_values(compiled)
+      end
+    end
+
+    test "an anonymous caller's override hides an empty-base remote's dynamic fallback during JIT discovery" do
+      root = %{
+        "$defs" => %{"outer" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => @retrieval <> "#/default"
+      }
+      remote = %{
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "examples" => [%{"$anchor" => "unused", "$schema" => "https://unused.test/meta"}],
+        "default" => %{"$dynamicRef" => "#slot"}
+      }
+      compiled = compile_with_loader(root, %{document: remote, base_uri: ""})
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_both(compiled, 2)
+    end
+
+    test "a named caller's dynamic override cannot select a JIT decoy with the same ID" do
+      root = %{
+        "$id" => @canonical,
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => @retrieval <> "#/default"
+      }
+      decoy = %{
+        "$id" => @canonical,
+        "$dynamicAnchor" => "slot",
+        "$ref" => "#/examples/0",
+        "examples" => [%{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}]
+      }
+      remote = %{
+        "$id" => @retrieval,
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "const" => 2}},
+        "default" => %{"$defs" => %{"decoy" => decoy}, "$dynamicRef" => "#slot"}
+      }
+      compiled = compile_with_loader(root, remote)
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_both(compiled, 2)
+    end
+
+    test "an empty-base JIT dynamic anchor overrides a named inner resource" do
+      target = %{
+        "$defs" => %{
+          "outer" => %{"$dynamicAnchor" => "slot", "const" => 1},
+          "inner" => %{"$id" => @canonical, "$dynamicAnchor" => "slot", "const" => 2}
+        },
+        "$dynamicRef" => @canonical <> "#slot"
+      }
+      remote = %{document: %{"default" => target}, base_uri: ""}
+      compiled = compile_with_loader(%{"$ref" => @retrieval <> "#/default"}, remote)
+      assert :ok = validate_both(compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_both(compiled, 2)
+    end
+
+    test "a dynamic override selects an outer literal or extension through an embedded or loaded base, including under not" do
+      base = %{
+        "$defs" => %{"default_slot" => %{"$dynamicAnchor" => "slot", "type" => "string"}},
+        "$dynamicRef" => "#slot"
+      }
+      for key <- ["default", "ext"] do
+        doc = %{
+          "$id" => "https://e.test/outer",
+          "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/" <> key}},
+          key => %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}
+        }
+        embedded = put_in(doc, ["$defs", "base"], Map.put(base, "$id", "base.json"))
+        assert_pointer_link(embedded, "base.json", nil)
+        assert_pointer_link(doc, "base.json", fn "https://e.test/base.json" -> {:ok, base} end)
       end
     end
 
@@ -1504,7 +2164,111 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
     [entry: entry, draft: "draft2020_12", loader: loader]
   end
 
+  # Enter the child before the competing remote, then expose its slot either
+  # from the child itself or through a pointer in the parent's selected leaf.
+  defp child_reentry(route, base) do
+    sub = "https://e.test/sub"
+    hit = %{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}
+    slot = %{"$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/1"}}}
+    child = %{
+      "$id" => sub,
+      "$ref" => @canonical,
+      "$defs" => %{"cached" => %{"type" => "integer"}},
+      "examples" => [slot, hit]
+    }
+    {remote, back} =
+      if route in [:parent, :reversed] do
+        refs = [
+          %{"$ref" => sub <> "#/examples/0"},
+          %{"$dynamicRef" => sub <> "#slot"},
+          %{"$ref" => sub <> "#hit"}
+        ]
+        target = %{"allOf" => if(route == :reversed, do: Enum.reverse(refs), else: refs)}
+        remote = %{"$ref" => "#/$defs/sub", "$defs" => %{"sub" => child}, "default" => target}
+        {remote, @retrieval <> "#/default"}
+      else
+        target = Map.put(slot, "allOf", [%{"$dynamicRef" => "#slot"}, %{"$ref" => "#hit"}])
+        child = Map.put(child, "default", target)
+        remote =
+          if route == :structural,
+            do: %{"allOf" => [child]},
+            else: %{"$ref" => "#/$defs/sub", "$defs" => %{"sub" => child}}
+        back = if route == :through_parent, do: @retrieval <> "#/$defs/sub/default", else: sub <> "#/default"
+        {remote, back}
+      end
+    other = %{
+      "$id" => @canonical,
+      "$defs" => %{"mid" => %{"$dynamicAnchor" => "slot", "const" => 2}},
+      "$ref" => back
+    }
+    loader = fn
+      @retrieval -> {:ok, %{document: remote, base_uri: base}}
+      @canonical -> {:ok, other}
+      uri -> flunk("Unexpected loader URI: #{uri}")
+    end
+    {loader, back}
+  end
+
+  # Force a cache miss for anonymous pointers too. Keep compilation, process
+  # copying and warm-up outside the measured interval.
+  defp jit_reductions(size, ref, api, origin \\ :declared) do
+    defs = Map.new(1..size, fn i ->
+      {Integer.to_string(i), %{"$anchor" => "a#{i}", "type" => "integer"}}
+    end)
+    keyword = if ref == "#slot", do: "$dynamicRef", else: "$ref"
+    raw = %{
+      "$id" => @retrieval,
+      "$defs" => Map.merge(defs, %{
+        "bridge" => %{"$anchor" => "bridge", "$ref" => "#/$defs/1"},
+        "slot" => %{"$dynamicAnchor" => "slot", "$ref" => "#/$defs/1"}
+      }),
+      "default" => %{keyword => ref},
+      "items" => %{"$ref" => if(origin == :anonymous, do: "#/default", else: @retrieval <> "#/default")}
+    }
+    raw = if origin == :declared, do: raw, else: Map.delete(raw, "$id")
+    opts = if origin == :retrieval, do: [base_uri: @retrieval], else: []
+    Task.async(fn ->
+      assert {:ok, compiled} = JSONSchex.compile(raw, opts)
+      compiled =
+        if origin == :anonymous do
+          %{compiled | local_refs: Map.delete(compiled.local_refs, "#/default")}
+        else
+          compiled
+        end
+      refute Map.has_key?(compiled.local_refs, "#/default")
+      refute Map.has_key?(compiled.local_refs, "#")
+      data = List.duplicate(1, 32)
+      apply(JSONSchex, api, [compiled, [1]])
+      :erlang.garbage_collect()
+      {:reductions, before} = Process.info(self(), :reductions)
+      result = apply(JSONSchex, api, [compiled, data])
+      {:reductions, after_run} = Process.info(self(), :reductions)
+      assert result in [:ok, true]
+      after_run - before
+    end) |> Task.await()
+  end
+
   # The standalone bundle must work without access to the discovery loader.
+  defp assert_pointer_link(doc, ref, loader) do
+    link = %{"$ref" => ref}
+    opts = [draft: "draft2020_12", loader: loader]
+
+    for rule <- [link, %{"not" => link}] do
+      schema = Map.merge(doc, rule)
+      assert {:ok, compiled} = JSONSchex.compile(schema, opts)
+      {_, [direct, standalone]} = compile_pointer_bundle(schema, [entry: "#"] ++ opts)
+
+      for candidate <- [compiled, direct, %{direct | local_refs: %{}}, standalone] do
+        if rule == link do
+          assert_pointer_values(candidate)
+        else
+          assert {:error, [%{rule: :not}]} = validate_local(candidate, 1)
+          assert :ok = validate_local(candidate, 2)
+        end
+      end
+    end
+  end
+
   defp compile_pointer_bundle(doc, opts) do
     assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
     assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)

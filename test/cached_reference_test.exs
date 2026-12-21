@@ -90,6 +90,69 @@ defmodule JSONSchex.Test.CachedReference do
       end
     end
 
+    test "uncached pointers keep the lexical owner distinct from the selected rules (#{draft})" do
+      dialect = if @draft == "draft2020_12", do: "https://json-schema.org/draft/2020-12/schema"
+      leaf = %{"const" => 1, "$defs" => %{"decoy" => false}}
+      child = %{
+        "$id" => "inner.json",
+        "definitions" => %{"value" => %{"const" => 2}},
+        "properties" => %{"v" => %{"$ref" => "#/definitions/value"}},
+        "default" => leaf,
+        "examples" => [false]
+      }
+      raw = %{
+        "$id" => @caller,
+        "definitions" => %{"value" => %{"const" => 3}},
+        "properties" => %{"v" => %{"$ref" => "#/definitions/value"}},
+        "default" => leaf,
+        "examples" => [child, true]
+      }
+      raw = if dialect, do: Map.put(raw, "$schema", dialect), else: raw
+      assert {:ok, root} = JSONSchex.compile(raw, draft: @draft)
+      ctx = ValidationContext.from_root_schema(root)
+      assert Map.has_key?(ctx.local_refs, "#/definitions/value")
+
+      for source <- [ctx, %{ctx | owner_id: nil}] do
+        assert {:ok, target, _} = Reference.resolve_ref("#/default", source)
+        assert target.raw === raw
+        assert target.owner_id === source.owner_id
+        assert target.document_dialect === dialect
+        expected_refs = if @draft == "draft2020_12", do: source.local_refs, else: %{}
+        assert target.local_refs === expected_refs
+      end
+
+      # Inheriting a dialect for compilation must not add $schema to the raw child.
+      assert {:ok, resource, _} = Reference.resolve_ref("#/examples/0", ctx)
+      assert resource.raw === child
+      assert resource.document_dialect === dialect
+      assert resource.owner_id != nil and resource.owner_id != root.owner_id
+      assert Map.has_key?(resource.local_refs, "#/definitions/value")
+      assert JSONSchex.valid?(resource, %{"v" => 2})
+      refute JSONSchex.valid?(resource, %{"v" => 3})
+
+      for source <- [ctx, %{ctx | owner_id: nil}] do
+        assert {:ok, nested, _} = Reference.resolve_ref("#/examples/0/default", source)
+        assert nested.raw === child
+        assert nested.document_dialect === dialect
+        assert nested.owner_id != nil and nested.owner_id != root.owner_id
+        assert nested.local_refs == %{}
+        assert JSONSchex.valid?(nested, 1)
+        refute JSONSchex.valid?(nested, 2)
+      end
+
+      for {ref, raw_owner, id, valid?} <- [
+            {"#/examples/1", raw, root.owner_id, true},
+            {"#/examples/0/examples/0", child, nil, false}
+          ] do
+        assert {:ok, boolean, _} = Reference.resolve_ref(ref, ctx)
+        assert boolean.raw === raw_owner
+        assert boolean.owner_id === id
+        assert boolean.document_dialect === dialect
+        assert boolean.local_refs == %{}
+        assert JSONSchex.valid?(boolean, 1) == valid?
+      end
+    end
+
     test "fragment-only cached pointers do not use the shared registry (#{draft})" do
       assert {:ok, wrong} = JSONSchex.compile(false, draft: @draft)
 

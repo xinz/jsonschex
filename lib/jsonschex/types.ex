@@ -9,8 +9,12 @@ defmodule JSONSchex.Types do
 
     For registered reference targets, `raw`, `owner_id`, and `local_refs`
     describe the owning resource's JSON Pointer root, O(1) identity token, and
-    pointer cache, not necessarily the selected node. Structural children
-    inherit that reference context during validation. `document_dialect` keeps
+    pointer cache, not necessarily the selected node. For a Draft 2020-12
+    anchor below its resource root, `scope_raw` retains the declaration itself
+    so JIT discovery can follow its references without rescanning the owner.
+    The owner token pairs a document identity with a resource identity so JIT
+    discovery can distinguish embedded resources from independently loaded ones.
+    Structural children inherit that reference context during validation. `document_dialect` keeps
     the containing document's Draft 2020-12 `$schema` URI available when a
     pointer starts at an embedded resource. `dynamic_anchor` retains
     the selected node's own `$dynamicAnchor` name, independently of its owning
@@ -30,6 +34,7 @@ defmodule JSONSchex.Types do
             # Used for error reporting context
             source_id: String.t() | nil,
             raw: map() | boolean() | nil,
+            scope_raw: map() | nil,
             document_dialect: String.t() | nil,
             owner_id: term() | nil,
             loader:
@@ -50,6 +55,7 @@ defmodule JSONSchex.Types do
       :defs,
       :source_id,
       :raw,
+      :scope_raw,
       :document_dialect,
       :owner_id,
       :dynamic_anchor,
