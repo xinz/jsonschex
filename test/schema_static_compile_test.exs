@@ -68,6 +68,25 @@ defmodule JSONSchex.Test.SchemaStaticCompile do
     assert error.rule == :format
   end
 
+  test "an embedded and serialized schema keeps the source of a JIT bridge anchor" do
+    require JSONSchex.Schema
+
+    schema = JSONSchex.Schema.compile!(%{
+      "$id" => "https://e.test/root",
+      "$defs" => %{"bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"}},
+      "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}],
+      "default" => %{"allOf" => [%{"$ref" => "#bridge"}, %{"$ref" => "#hit"}]}
+    })
+
+    for compiled <- [schema, :erlang.binary_to_term(:erlang.term_to_binary(schema))] do
+      context = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+      assert {:ok, _, selected} = JSONSchex.Validator.Reference.resolve_ref("#/default", context)
+      assert {:ok, hit, _} = JSONSchex.Validator.Reference.resolve_ref("#hit", selected)
+      assert :ok = JSONSchex.validate(hit, 1)
+      refute JSONSchex.valid?(hit, 2)
+    end
+  end
+
   test "~X compiles Elixir schema literals" do
     schema = JSONSchex.Test.SchemaStaticCompile.SigilModule.schema()
 

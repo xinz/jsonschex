@@ -8,6 +8,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix Draft 2020-12 reference resolution when JSON Pointers select schemas in remote or embedded resources during validation. Losing track of anchors or resolving pointers against the wrong resource could cause `ref_not_found` errors or let invalid input pass under `not`. ([#60](https://github.com/xinz/jsonschex/pull/60))
+
 Speed up `JSONSchex.bundle_fragment/2` for Draft 7 and Draft 2020-12 by avoiding exponentially many visits to shared schemas. The order in which the loader receives external resource requests may change. ([#59](https://github.com/xinz/jsonschex/pull/59))
 
 Fix a Draft 2020-12 compilation regression that could cause exponentially many scans of shared schemas when resolving JSON Pointers. The compiler now ignores differences in dynamic scope that cannot affect downstream `$dynamicRef` resolution. ([#58](https://github.com/xinz/jsonschex/pull/58))

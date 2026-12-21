@@ -426,6 +426,44 @@ defmodule JSONSchex.Test.CompilerReuse do
       end
     end
 
+    for {caller, remote} <- [{@standard, @custom}, {@custom, @standard}] do
+      test "a remote JIT scan leaves a caller's embedded bridge in its own dialect (#{caller})" do
+        sub = %{
+          "$id" => "sub.json",
+          "$defs" => %{"bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"}},
+          "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}, "$ref" => "#hit"}]
+        }
+        bridge = %{"$ref" => "https://example.test/sub.json#bridge"}
+        remote = %{
+          "$schema" => unquote(remote),
+          "$id" => "https://example.test/r",
+          "$ref" => bridge["$ref"],
+          "default" => bridge
+        }
+        loader = fn
+          @custom -> {:ok, %{"$vocabulary" => %{@core => true}}}
+          "https://example.test/r" -> {:ok, remote}
+          uri -> flunk("Unexpected loader URI: #{uri}")
+        end
+
+        for ref <- ["r", "r#/default"] do
+          caller = %{
+            "$schema" => unquote(caller),
+            "$id" => @root,
+            "$defs" => %{"sub" => sub},
+            "$ref" => ref
+          }
+          assert {:ok, compiled} = JSONSchex.compile(caller, loader: loader)
+          if caller["$schema"] == @standard do
+            assert_const_checked(compiled)
+          else
+            assert :ok = JSONSchex.validate(compiled, 2)
+            assert JSONSchex.valid?(compiled, 2)
+          end
+        end
+      end
+    end
+
     test "a target's own dialect takes precedence over its resource, then the document" do
       child = %{
         "$id" => "child.json",
