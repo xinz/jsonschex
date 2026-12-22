@@ -50,12 +50,14 @@ defmodule JSONSchex.Validator.ShortCircuit do
   def valid?(%Schema{} = root_schema, data) do
     valid_entry?(root_schema, data, root_schema)
   catch
-    {Pattern, %Error{}} ->
+    {Reference, :unresolved} ->
+      false
+    {source, %Error{}} when source in [Pattern, Reference] ->
       false
   end
 
-  # Internal entry point for generated predicates too. Only the outer predicate
-  # catches pattern errors: a nested `not` must not invert them into a match.
+  # Only the outer predicate catches aborts. Interpreted content schemas can
+  # also propagate a detailed error through this boolean path.
   @spec valid_entry?(Schema.t(), term(), ValidationContext.t() | Schema.t()) :: boolean()
   def valid_entry?(%Schema{needs_evaluated_annotations: true} = schema, data, ctx)
       when is_map(data) or is_list(data) do
@@ -406,7 +408,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
         valid_entry?(target_schema, data, target_ctx)
 
       {:error, _} ->
-        false
+        throw({Reference, :unresolved})
     end
   end
 
@@ -452,7 +454,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
         valid_entry?(target_schema, data, target_ctx)
 
       {:error, _} ->
-        false
+        throw({Reference, :unresolved})
     end
   end
 
@@ -1005,7 +1007,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
         end
 
       {:error, _} ->
-        :error
+        throw({Reference, :unresolved})
     end
   end
 
@@ -1062,7 +1064,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
         end
 
       {:error, _} ->
-        :error
+        throw({Reference, :unresolved})
     end
   end
 

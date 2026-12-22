@@ -93,8 +93,19 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
     refute_received :runtime_loader_called
     schema = reorder_rules(compiled, [:ref, :patternProperties, :additionalProperties])
 
+    # The non-string key deliberately raises if regex matching runs. A failed
+    # resolution must stop before it, but a resolved mismatch must not.
+    assert {:error, [%{rule: :ref, context: %{contrast: "load_remote", error_detail: :unavailable}}]} =
+             JSONSchex.validate(schema, %{1 => true})
+    assert_received :runtime_loader_called
+
+    resolved = %{schema | loader: fn _uri ->
+      send(parent, :runtime_loader_called)
+      {:ok, false}
+    end}
+
     assert_raise FunctionClauseError, fn ->
-      JSONSchex.validate(schema, %{1 => true})
+      JSONSchex.validate(resolved, %{1 => true})
     end
 
     assert_received :runtime_loader_called

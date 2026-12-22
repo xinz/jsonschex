@@ -177,6 +177,16 @@ JSONSchex.format_error(error)
 # => "At /user/age: Value -5 is less than minimum 0"
 ```
 
+If a visited `$ref` or `$dynamicRef` cannot be resolved, `validate/2` stops and
+returns only the `:ref` or `:dynamicRef` error. Check `error.context` for the
+reference and failure details. An unavailable target is not a mismatch: `not`
+cannot turn it into a success, and `if` cannot use it to select `else`.
+
+`valid?/2` returns `false` on a resolution failure it encounters. It does not
+load skipped branches. For example, if the first `anyOf` branch matches and no
+annotations are needed, `valid?/2` can return `true` while `validate/2` reports
+an unresolved reference in a later branch.
+
 Regex engine failures return `:indeterminate_pattern` and stop validation. See
 the [regex validation guide](guide/regex_validation.md) for execution limits,
 error details, and guidance on avoiding excessive backtracking.
