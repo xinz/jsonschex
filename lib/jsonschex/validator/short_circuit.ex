@@ -1385,20 +1385,18 @@ defmodule JSONSchex.Validator.ShortCircuit do
        when max != nil and count > max,
        do: :error
 
-  defp eval_contains_partial([], _sub, min, max, idx, count, _ctx, {:items_from, start, map}) do
-    if count >= min and (max == nil or count <= max) do
-      {:ok, mark_eval_from(map, min(start, idx))}
-    else
-      :error
-    end
-  end
+  defp eval_contains_partial([], _sub, min, _max, _idx, count, _ctx, _acc)
+       when count < min,
+       do: :error
 
-  defp eval_contains_partial([], _sub, min, max, idx, count, _ctx, acc) do
-    if count >= min and (max == nil or count <= max) do
-      if map_size(acc) == idx, do: {:ok, :all_items}, else: {:ok, acc}
-    else
-      :error
-    end
+  defp eval_contains_partial([], _sub, _min, _max, idx, _count, _ctx, acc)
+       when is_map(acc) and map_size(acc) == idx,
+       do: {:ok, :all_items}
+
+  defp eval_contains_partial([], _sub, _min, _max, idx, _count, _ctx, acc) do
+    # The empty suffix at the array end preserves its length for later
+    # merges without counting the list again or covering any extra index.
+    {:ok, mark_eval_from(acc, idx)}
   end
 
   defp eval_contains_partial([item | rest], sub, min, max, idx, count, ctx, acc)
