@@ -17,6 +17,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   alias JSONSchex.PredefinedPattern
   alias JSONSchex.Types.{Error, Rule, Schema, ValidationContext}
   alias JSONSchex.Validator.{Keywords, Pattern, Reference}
+  require JSONSchex.Compiler
   require Schema
 
   @pure_assertion_rules [
@@ -96,13 +97,32 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp ensure_context(%Schema{} = root_schema), do: ValidationContext.from_root_schema(root_schema)
 
+  @compile {:inline, pair_candidate?: 2, has_pattern_sibling?: 1}
+  defp pair_candidate?(:patternProperties, [_ | _]), do: true
+  defp pair_candidate?(:additionalProperties, %{always_valid?: false, patterns: [_ | _]}), do: true
+  defp pair_candidate?(_, _), do: false
+
+  # Both siblings belong to the compiler's local tier. Stop at the first
+  # deferred rule or finalizer instead of scanning the entire remaining list.
+  defp has_pattern_sibling?([%Rule{name: name, params: params} | _])
+       when name in [:patternProperties, :additionalProperties],
+       do: pair_candidate?(name, params)
+
+  defp has_pattern_sibling?([%Rule{name: name} | rest]) when JSONSchex.Compiler.is_local_rule(name),
+    do: has_pattern_sibling?(rest)
+
+  defp has_pattern_sibling?(_), do: false
+
   defp run_rules([], _data, _ctx), do: true
 
-  defp run_rules([%Rule{name: name, params: params} | rest], data, ctx) do
-    if check_rule(name, params, data, ctx) do
-      run_rules(rest, data, ctx)
+  defp run_rules([%Rule{name: name, params: params} | rest] = rules, data, ctx) do
+    if pair_candidate?(name, params) and is_map(data) and map_size(data) > 0 and has_pattern_sibling?(rest) do
+      case step_pattern_rules(rules, data, ctx, nil) do
+        {:ok, tail, _} -> run_rules(tail, data, ctx)
+        :error -> false
+      end
     else
-      false
+      check_rule(name, params, data, ctx) and run_rules(rest, data, ctx)
     end
   end
 
@@ -723,10 +743,17 @@ defmodule JSONSchex.Validator.ShortCircuit do
     if run_saturated_rules(rules, data, ctx), do: {:ok, acc}, else: :error
   end
 
-  defp run_eval_rules([%Rule{name: name, params: params} | rest], data, ctx, acc) do
-    case eval_rule(name, params, data, ctx, acc) do
-      {:ok, next_acc} -> run_eval_rules(rest, data, ctx, next_acc)
-      :error -> :error
+  defp run_eval_rules([%Rule{name: name, params: params} | rest] = rules, data, ctx, acc) do
+    if pair_candidate?(name, params) and is_map(data) and map_size(data) > 0 and has_pattern_sibling?(rest) do
+      case step_pattern_rules(rules, data, ctx, acc) do
+        {:ok, tail, next_acc} -> run_eval_rules(tail, data, ctx, next_acc)
+        :error -> :error
+      end
+    else
+      case eval_rule(name, params, data, ctx, acc) do
+        {:ok, next_acc} -> run_eval_rules(rest, data, ctx, next_acc)
+        :error -> :error
+      end
     end
   end
 
@@ -738,8 +765,15 @@ defmodule JSONSchex.Validator.ShortCircuit do
     run_saturated_rules(rest, data, ctx)
   end
 
-  defp run_saturated_rules([%Rule{name: name, params: params} | rest], data, ctx) do
-    check_rule(name, params, data, ctx) and run_saturated_rules(rest, data, ctx)
+  defp run_saturated_rules([%Rule{name: name, params: params} | rest] = rules, data, ctx) do
+    if pair_candidate?(name, params) and is_map(data) and map_size(data) > 0 and has_pattern_sibling?(rest) do
+      case step_pattern_rules(rules, data, ctx, nil) do
+        {:ok, tail, _} -> run_saturated_rules(tail, data, ctx)
+        :error -> false
+      end
+    else
+      check_rule(name, params, data, ctx) and run_saturated_rules(rest, data, ctx)
+    end
   end
 
   # --- Pure Assertions ---
@@ -1271,6 +1305,114 @@ defmodule JSONSchex.Validator.ShortCircuit do
         :error
     end
   end
+
+  # Keep the original rule and key order: validating an additional value while
+  # scanning patterns could skip a later regex abort, or invoke a loader early.
+  # nil means boolean-only validation, including already saturated objects.
+  defp step_pattern_rules([%Rule{name: name, params: params} | rest] = rules, data, ctx, acc) do
+    with {patterns, %{always_valid?: false} = additional} <- JSONSchex.Validator.matching_pattern_rules(rules),
+         false <- is_nil(acc) and Enum.all?(patterns, &match?({_, %Schema{rules: []}, _}, &1)) do
+      iter = :maps.next(:maps.iterator(data))
+      {between, [_sibling | tail]} =
+        Enum.split_while(rest, &(&1.name not in [:patternProperties, :additionalProperties]))
+
+      with {:ok, pending, acc} <- classify_keys(iter, name, patterns, additional, ctx, acc, []),
+           {:ok, acc} <- run_between(between, data, ctx, acc),
+           {:ok, acc} <- validate_pending(:lists.reverse(pending), patterns, additional.schema, ctx, acc) do
+        {:ok, tail, acc}
+      end
+    else
+      _ when is_nil(acc) ->
+        if check_rule(name, params, data, ctx), do: {:ok, rest, nil}, else: :error
+
+      _ ->
+        with {:ok, acc} <- eval_rule(name, params, data, ctx, acc), do: {:ok, rest, acc}
+    end
+  end
+
+  defp run_between([], _data, _ctx, acc), do: {:ok, acc}
+
+  defp run_between(rules, data, ctx, nil) do
+    if run_saturated_rules(rules, data, ctx), do: {:ok, nil}, else: :error
+  end
+
+  defp run_between(rules, data, ctx, acc), do: run_eval_rules(rules, data, ctx, acc)
+
+  defp classify_keys(:none, _, _, _, _, acc, pending), do: {:ok, pending, acc}
+
+  defp classify_keys({key, val, iter}, :patternProperties, patterns, additional, ctx, acc, pending) do
+    case eval_key_against_patterns(patterns, key, val, ctx, false) do
+      {:ok, true} ->
+        classify_keys(:maps.next(iter), :patternProperties, patterns, additional, ctx, mark_key(acc, key), pending)
+
+      {:ok, false} ->
+        pending =
+          if MapSet.member?(additional.known_props, key), do: pending, else: [{key, val, :additional} | pending]
+        classify_keys(:maps.next(iter), :patternProperties, patterns, additional, ctx, acc, pending)
+
+      :error ->
+        :error
+    end
+  end
+
+  defp classify_keys({key, val, iter}, :additionalProperties, patterns, additional, ctx, acc, pending) do
+    # Declared keys skip additionalProperties only. For other keys remember the
+    # first match as a shared list suffix, leaving later regexes unevaluated.
+    match = if MapSet.member?(additional.known_props, key), do: :known, else: first_match(patterns, key)
+
+    case match do
+      [] ->
+        if valid_entry?(additional.schema, val, ctx) do
+          classify_keys(:maps.next(iter), :additionalProperties, patterns, additional, ctx, mark_key(acc, key), pending)
+        else
+          :error
+        end
+
+      _ ->
+        pending = [{key, val, match} | pending]
+        classify_keys(:maps.next(iter), :additionalProperties, patterns, additional, ctx, acc, pending)
+    end
+  end
+
+  defp first_match([], _key), do: []
+
+  defp first_match([{_, _, matcher} | rest] = patterns, key) do
+    if PredefinedPattern.match?(matcher, key), do: patterns, else: first_match(rest, key)
+  end
+
+  defp first_match([{regex, _} | rest] = patterns, key) do
+    if Pattern.match?(regex, key, [key]), do: patterns, else: first_match(rest, key)
+  end
+
+  defp validate_pending([], _, _, _, acc), do: {:ok, acc}
+
+  defp validate_pending([{key, val, match} | rest], patterns, sub, ctx, acc) do
+    case validate_pending_key(match, key, val, patterns, sub, ctx) do
+      {:ok, true} -> validate_pending(rest, patterns, sub, ctx, mark_key(acc, key))
+      {:ok, false} -> validate_pending(rest, patterns, sub, ctx, acc)
+      :error -> :error
+    end
+  end
+
+  defp validate_pending_key(:additional, _key, val, _patterns, sub, ctx) do
+    if valid_entry?(sub, val, ctx), do: {:ok, true}, else: :error
+  end
+
+  defp validate_pending_key(:known, key, val, patterns, _sub, ctx) do
+    eval_key_against_patterns(patterns, key, val, ctx, false)
+  end
+
+  defp validate_pending_key([first | remaining], key, val, _patterns, _sub, ctx) do
+    # Both compiled pattern tuples store the subschema at index 1.
+    if valid_entry?(elem(first, 1), val, ctx) do
+      eval_key_against_patterns(remaining, key, val, ctx, true)
+    else
+      :error
+    end
+  end
+
+  defp mark_key(nil, _key), do: nil
+  defp mark_key(acc, key), do: :maps.put(key, true, acc)
 
   defp any_pattern_match?([], _key), do: false
 

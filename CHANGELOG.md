@@ -10,6 +10,8 @@
 
 ### Bug Fixes and Improvements
 
+Avoid repeating regex matches in `valid?/2` when `patternProperties` and `additionalProperties` share the same patterns. Object validation still checks every applicable subschema in rule order, including when collecting annotations for `unevaluatedProperties`.
+
 Reject malformed UTF-8 binaries instead of raising exceptions when validating `ipv6`, `uri`, `uri-reference`, `iri`, `iri-reference`, `uri-template`, and `regex` formats. With format assertions enabled, `valid?/2` returns `false` and `validate/2` reports a `:format` error for these inputs. ([#70](https://github.com/xinz/jsonschex/pull/70))
 
 Fix `email` and `idn-email` to reject unmatched quotes and both raw and escaped ASCII control characters in quoted local parts. `idn-email` now enforces the same 64-byte local-part limit as `email`, counting UTF-8 bytes, quotes, and escapes. ([#69](https://github.com/xinz/jsonschex/pull/69))

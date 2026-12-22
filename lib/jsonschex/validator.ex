@@ -463,29 +463,39 @@ defmodule JSONSchex.Validator do
   # validate_entry/5 call, so child schemas and later validations cannot reuse
   # annotations, errors, reference state, or match facts from this object.
   defp pattern_match_cache(rules, data) when is_map(data) and map_size(data) > 0 do
+    case matching_pattern_rules(rules) do
+      {_, %{known_props: known}} ->
+        if has_additional_candidate?(data, known), do: %{source: nil, matches: %{}}
+
+      nil ->
+        nil
+    end
+  end
+
+  defp pattern_match_cache(_rules, _data), do: nil
+
+  # Both engines can reuse matches only for the same ordered matcher sequence.
+  @doc false
+  def matching_pattern_rules(rules) do
     case sibling_pattern_rules(rules) do
       {%Rule{params: compiled_patterns},
        %Rule{
          params: %{
            patterns: patterns,
-           known_props: %MapSet{} = known_props,
+           known_props: %MapSet{},
            schema: _schema,
            always_valid?: always_valid?
-         }
+         } = additional
        }}
       when is_list(compiled_patterns) and is_list(patterns) and is_boolean(always_valid?) ->
-        if compiled_patterns != [] and
-             same_pattern_sequence?(compiled_patterns, patterns) and
-             has_additional_candidate?(data, known_props) do
-          %{source: nil, matches: %{}}
+        if compiled_patterns != [] and same_pattern_sequence?(compiled_patterns, patterns) do
+          {compiled_patterns, additional}
         end
 
       _ ->
         nil
     end
   end
-
-  defp pattern_match_cache(_rules, _data), do: nil
 
   defp sibling_pattern_rules(rules) do
     Enum.reduce_while(rules, {nil, nil}, fn

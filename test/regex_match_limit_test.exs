@@ -219,6 +219,20 @@ defmodule JSONSchex.Test.RegexMatchLimitTest do
         assert_rule_error(schema, [@nonmatch], :contains)
       end
 
+      test "valid? preserves the first sibling's short circuit under not", %{draft: draft} do
+        # Only pattern-first execution reaches the second key's regex limit
+        # before additionalProperties rejects the first key.
+        schema = compile_schema(%{"not" => pattern_siblings(false)}, draft)
+        [%Rule{name: :not, params: child} = negation] = schema.rules
+        data = %{"0" => 1, @long => 1}
+        assert {"0", _, _} = :maps.next(:maps.iterator(data))
+
+        for [first, _] = order <- @sibling_orders do
+          reordered = %{schema | rules: [%{negation | params: reorder_rules(child, order)}]}
+          assert JSONSchex.valid?(reordered, data) == (first == :additionalProperties)
+        end
+      end
+
       test "cached patternProperties and additionalProperties abort in both sibling orders", %{draft: draft} do
         for additional <- [true, false, %{"type" => "integer"}] do
           compiled = compile_schema(pattern_siblings(additional), draft)
@@ -279,6 +293,7 @@ defmodule JSONSchex.Test.RegexMatchLimitTest do
 
         # additionalProperties stops at ^a. patternProperties must still test
         # the later regex rather than treating the first match as sufficient.
+        refute JSONSchex.valid?(schema, %{@long => 1})
         assert_indeterminate(schema, %{@long => "not an int"}, [@long])
         assert :ok == JSONSchex.validate(schema, %{@short => 1})
         assert_rule_error(schema, %{@short => "not an int"}, :type, [@short])
