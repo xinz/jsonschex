@@ -21,6 +21,7 @@ defmodule JSONSchex.Validator do
   alias JSONSchex.Types.{Error, Rule, Schema, ValidationContext}
 
   alias JSONSchex.Validator.{Pattern, Reference, Rules}
+  require Schema
 
   @empty_mapset MapSet.new()
 
@@ -46,12 +47,10 @@ defmodule JSONSchex.Validator do
       true
   """
   @spec validate(Schema.t(), term()) :: :ok | {:error, list(Error.t())}
-  def validate(%Schema{needs_evaluated_annotations: needs_eval} = root_schema, data) do
+  def validate(%Schema{} = root_schema, data) do
     ctx = ValidationContext.from_root_schema(root_schema)
 
-    initial_evaluated = if needs_eval, do: @empty_mapset, else: nil
-
-    case validate_entry(root_schema, data, [], ctx, initial_evaluated) do
+    case validate_entry(root_schema, data, [], ctx, nil) do
       {:ok, _annotations} ->
         :ok
 
@@ -113,7 +112,8 @@ defmodule JSONSchex.Validator do
           {:ok, MapSet.t() | nil} | {:error, validation_error_list()}
   def validate_entry(schema, data, path, context, initial_evaluated \\ @empty_mapset)
 
-  def validate_entry(%Schema{needs_evaluated_annotations: true} = schema, data, path, context, nil) do
+  def validate_entry(%Schema{needs_evaluated_annotations: true} = schema, data, path, context, nil)
+      when Schema.matches_annotation_target(schema, data) do
     case validate_entry(schema, data, path, context, @empty_mapset) do
       {:ok, _} -> {:ok, nil}
       {:error, _} = err -> err
