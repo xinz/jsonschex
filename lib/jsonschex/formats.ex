@@ -104,24 +104,16 @@ defmodule JSONSchex.Formats do
   end
 
   defp format_valid?("uri", data) do
-    valid_percent_encoding?(data) and
+    valid_uri_encoding?(data) and
       match?({:ok, %URI{scheme: s}} when s != nil and s != "", URI.new(data))
   end
 
   defp format_valid?("uri-reference", data) do
-    valid_percent_encoding?(data) and
-      match?({:ok, _}, URI.new(data))
+    valid_uri_encoding?(data) and match?({:ok, _}, URI.new(data))
   end
 
-  defp format_valid?("iri", data) do
-    uri_string = replace_non_ascii_chars_by_uri_encode(data)
-    format_valid?("uri", uri_string)
-  end
-
-  defp format_valid?("iri-reference", data) do
-    uri_string = replace_non_ascii_chars_by_uri_encode(data)
-    format_valid?("uri-reference", uri_string)
-  end
+  defp format_valid?("iri", data), do: valid_iri?(data, "uri")
+  defp format_valid?("iri-reference", data), do: valid_iri?(data, "uri-reference")
 
   defp format_valid?("uri-template", data) do
     JSONSchex.Formats.URITemplate.valid?(data)
@@ -159,20 +151,24 @@ defmodule JSONSchex.Formats do
 
   defp format_valid?(_, _), do: true # Unknown formats pass by default
 
-  defp replace_non_ascii_chars_by_uri_encode(data) do
-    Regex.replace(~r/[^\x00-\x7F]/u, data, fn c ->
-      URI.encode(c)
-    end)
+  defp valid_iri?(data, uri_format) do
+    if String.valid?(data) do
+      uri = Regex.replace(~r/[^\x00-\x7F]/u, data, &URI.encode/1)
+      format_valid?(uri_format, uri)
+    else
+      false
+    end
   end
 
-  defp valid_percent_encoding?(<<>>), do: true
+  # URI syntax is ASCII. Check raw bytes without decoding percent-encoded octets.
+  defp valid_uri_encoding?(<<>>), do: true
 
-  defp valid_percent_encoding?(<<?%, h1, h2, rest::binary>>)
+  defp valid_uri_encoding?(<<?%, h1, h2, rest::binary>>)
        when is_ascii_hex?(h1) and is_ascii_hex?(h2),
-       do: valid_percent_encoding?(rest)
+       do: valid_uri_encoding?(rest)
 
-  defp valid_percent_encoding?(<<?%, _::binary>>), do: false
-  defp valid_percent_encoding?(<<_, rest::binary>>), do: valid_percent_encoding?(rest)
+  defp valid_uri_encoding?(<<c, rest::binary>>) when c < 0x80 and c != ?%, do: valid_uri_encoding?(rest)
+  defp valid_uri_encoding?(_), do: false
 
   defp parse_duration_date_or_week(bin) do
     case consume_digits(bin) do

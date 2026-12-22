@@ -63,15 +63,11 @@ defmodule JSONSchex.Formats.IP do
   by the JSON Schema specification.
   """
   @spec valid_ipv6?(binary()) :: boolean()
-  def valid_ipv6?(data) when is_binary(data) do
-    if String.contains?(data, ":") and not String.contains?(data, "%") do
-      case :inet.parse_ipv6_address(String.to_charlist(data)) do
-        {:ok, _} -> true
-        _ -> false
-      end
-    else
-      false
-    end
+  # From "::" to six four-digit groups followed by a dotted-decimal IPv4 address.
+  def valid_ipv6?(data) when is_binary(data) and byte_size(data) in 2..45 do
+    # IPv6 text is ASCII; let :inet reject non-ASCII bytes without decoding UTF-8.
+    String.contains?(data, ":") and not String.contains?(data, "%") and
+      match?({:ok, _}, :inet.parse_ipv6_address(:binary.bin_to_list(data)))
   end
 
   def valid_ipv6?(_), do: false

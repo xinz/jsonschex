@@ -78,4 +78,7 @@ defmodule JSONSchex.Formats.Regex do
   defp validation_shadow(<<char::utf8, rest::binary>>, :normal, acc) do
     validation_shadow(rest, :normal, [<<char::utf8>> | acc])
   end
+
+  # Neither UTF-8 clause can consume a malformed or truncated sequence.
+  defp validation_shadow(<<_, _::binary>>, _context, _acc), do: :error
 end

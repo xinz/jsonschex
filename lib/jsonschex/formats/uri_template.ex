@@ -3,7 +3,10 @@ defmodule JSONSchex.Formats.URITemplate do
   Validates `uri-template` format according to RFC 6570.
   """
 
-  def valid?(data) do
+  # Validate before splitting: the Unicode literal regex requires well-formed UTF-8.
+  def valid?(data), do: String.valid?(data) and valid_template?(data)
+
+  defp valid_template?(data) do
     valid_expressions? =
       Regex.scan(~r/\{([^{}]*)\}/, data)
       |> Enum.all?(fn [_, content] ->
