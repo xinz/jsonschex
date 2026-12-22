@@ -10,7 +10,7 @@
 
 ### Bug Fixes and Improvements
 
-Skip unnecessary annotation collection for `unevaluatedProperties` on arrays and `unevaluatedItems` on objects. `valid?/2` can now skip references in branches that no longer need to contribute annotations; `validate/2` retains detailed diagnostics. Recompile cached schemas and modules using `defvalidator` to benefit from the optimization.
+Skip unnecessary annotation collection for `unevaluatedProperties` on arrays and `unevaluatedItems` on objects. `valid?/2` can now skip references in branches that no longer need to contribute annotations; `validate/2` retains detailed diagnostics. Recompile cached schemas and modules using `defvalidator` to benefit from the optimization. ([#68](https://github.com/xinz/jsonschex/pull/68))
 
 Short-circuit array `anyOf` validation in `valid?/2` when successful branches together cover every index, including complementary `contains` matches. References in later branches are then skipped; `validate/2` still visits those branches for diagnostics. ([#67](https://github.com/xinz/jsonschex/pull/67))
 
