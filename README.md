@@ -245,6 +245,12 @@ Add only the dependencies your application needs alongside `:jsonschex` in `mix.
 | `{:decimal, "~> 3.2"}` | High-precision `multipleOf` checks. Without it, native arithmetic can lose precision or overflow. |
 | `{:idna, "~> 6.0 or ~> 7.1"}` | Internationalized domain names in `idn-hostname` and `idn-email` format checks. |
 
+With `decimal` installed, `multipleOf` uses the exact integer represented by an
+integer-valued float, whether it is the input or the divisor. Fractional floats
+keep their decimal interpretation, so `0.3` is a multiple of `0.1`. Validation
+cannot recover digits already lost during JSON decoding. For large integers,
+use JSON integer literals rather than decimal or exponential notation.
+
 ## Guides
 
 See the `guide/` directory for detailed documentation:
