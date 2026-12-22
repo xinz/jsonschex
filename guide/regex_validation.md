@@ -1,11 +1,40 @@
 # Regex Validation Guide
 
-This guide explains regex execution failures and error reporting for schema
+This guide covers matching, execution limits, and error reporting for schema
 patterns in Draft 7 and Draft 2020-12.
+
+## End anchors and line endings
+
+In both drafts, non-multiline `$` matches only at the actual end of the input,
+following [ECMA-262](https://tc39.es/ecma262/#sec-compileassertion). For example,
+`^ok$` matches `"ok"` but not `"ok\n"` or `"ok\r\n"`. Patterns are not implicitly
+anchored: `^ok` still matches `"ok\n"`, and `\$` matches a literal dollar sign.
+
+Earlier versions also matched `$` immediately before a final LF. If a line ending
+is part of your data, match it explicitly. These examples use JSON escaping:
+
+```json
+{"pattern": "^ok\\n?$"}
+```
+
+This accepts `"ok"` or `"ok\n"`. To also allow a single CRLF, use:
+
+```json
+{"pattern": "^ok(?:\\r?\\n)?$"}
+```
+
+The same rule applies to `propertyNames` patterns and `patternProperties`.
+A key such as `"ok\n"` no longer matches `^ok$`. With `additionalProperties: false`
+that can reject a previously allowed key. Conversely, if `^ok$` maps to `false`
+and other keys are allowed, `"ok\n"` is no longer forbidden by that pattern.
+Review both allow and deny rules, including `unevaluatedProperties` in Draft 2020-12.
+
+When upgrading, rebuild cached schemas from their sources and recompile modules
+that embed schemas or use `defvalidator`.
 
 ## Predefined pattern shapes
 
-The compiler checks each `pattern` as a regex first. For shapes such as `^active$`, `^x-api-`, or `^[0-9]{4}$`, `JSONSchex.PredefinedPattern` also builds a binary matcher. The schema keeps the original regex for diagnostics. Other patterns, such as `^(yes|no)$`, use the regex engine directly.
+The compiler checks each `pattern` as a regex first. For shapes such as `^active$`, `^x-api-`, or `^[0-9]{4}$`, `JSONSchex.PredefinedPattern` also builds a binary matcher. The schema keeps the original regex for diagnostics. Other patterns, such as `^o+k$`, use the regex engine directly.
 
 ## Regex execution failures
 

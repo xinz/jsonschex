@@ -5,6 +5,35 @@ defmodule JSONSchex.Compiler.ECMARegexTest do
   doctest JSONSchex.Compiler.ECMARegex
 
   describe "compile/1" do
+    test "non-multiline dollar asserts the actual end, including inside branches and lookaheads" do
+      for source <- ["^ok$", "^ok$|^no$", "^ok(?=$)", ~S"^ok\r?$"] do
+        assert {:ok, regex} = ECMARegex.compile(source)
+        assert Regex.match?(regex, "ok")
+        refute Regex.match?(regex, "ok\n")
+        refute Regex.match?(regex, "ok\r\n")
+      end
+    end
+
+    test "literal dollars and explicitly consumed line endings retain their meaning" do
+      for {source, accepted, rejected} <- [
+            {~S"^ok\$", ["ok$", "ok$\n"], ["ok"]},
+            {~S"^ok\$$", ["ok$"], ["ok", "ok$\n"]},
+            {"^ok[$]$", ["ok$"], ["ok", "ok$\n"]},
+            {~S"^ok\n?$", ["ok", "ok\n"], ["ok\n\n", "ok\r\n"]},
+            {~S"^ok(?:\r?\n)?$", ["ok", "ok\n", "ok\r\n"], ["ok\r", "ok\n\n"]},
+            {"$", ["", "ok\n"], []}
+          ] do
+        assert {:ok, regex} = ECMARegex.compile(source)
+        for value <- accepted, do: assert(Regex.match?(regex, value))
+        for value <- rejected, do: refute(Regex.match?(regex, value))
+      end
+    end
+
+    test "the PCRE inline multiline extension still matches a line boundary" do
+      assert {:ok, regex} = ECMARegex.compile("(?m)^ok$")
+      assert Regex.match?(regex, "ok\nnext")
+    end
+
     test "property name expansion" do
       cases = [
         {"\\p{Letter}", "a", true},
