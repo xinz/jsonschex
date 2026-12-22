@@ -1,7 +1,47 @@
 defmodule JSONSchex.Formats.EmailTest do
   use ExUnit.Case, async: true
 
+  alias JSONSchex.Formats
   alias JSONSchex.Formats.Email
+
+  for format <- ["email", "idn-email"] do
+    test "#{format} requires a distinct, unescaped closing quote at the end of the local part" do
+      for local <- [~S("), ~S("open), ~S(close"), ~S("a"b"), ~S("a\"), ~S("a"b)] do
+        refute Formats.valid?(unquote(format), local <> "@example.com"), inspect(local)
+      end
+
+      for local <- [~S(""), ~S(" "), ~S("a@b"), ~S("a\""), ~S("a\\"), ~S("a\ b")] do
+        assert Formats.valid?(unquote(format), local <> "@example.com"), inspect(local)
+      end
+    end
+
+    test "#{format} rejects ASCII controls even inside quoted pairs" do
+      for byte <- [127 | Enum.to_list(0..31)], escape <- ["", "\\"] do
+        address = "\"a" <> escape <> <<byte>> <> "b\"@example.com"
+        refute Formats.valid?(unquote(format), address), inspect(address)
+      end
+    end
+
+    test "#{format} counts quotes and escapes toward the 64-byte local-part limit" do
+      for size <- [64, 65] do
+        plain = String.duplicate("a", size)
+        quoted = "\"" <> String.duplicate("a", size - 4) <> ~S(\"")
+        assert byte_size(quoted) == size
+        for local <- [plain, quoted] do
+          assert Formats.valid?(unquote(format), local <> "@example.com") == (size == 64)
+        end
+      end
+    end
+  end
+
+  test "idn-email measures raw UTF-8 bytes without normalizing the local part" do
+    for local <- [String.duplicate("é", 32), String.duplicate("e\u0301", 21) <> "a"] do
+      assert byte_size(local) == 64
+      assert Email.valid_idn?(local <> "@example.com")
+      refute Email.valid_idn?(local <> "a@example.com")
+      refute Email.valid?(local <> "@example.com")
+    end
+  end
 
   test "email splits at the last at-sign, including quoted local parts" do
     assert Email.valid?("user@example.com")

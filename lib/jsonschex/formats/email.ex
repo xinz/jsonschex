@@ -1,17 +1,18 @@
 defmodule JSONSchex.Formats.Email do
   @moduledoc """
-  Validates `email` format according to RFC 5322 (Addr-Spec).
-  Includes support for quoted strings in local part and IP literals in domain.
+  Validates `email` and `idn-email` mailboxes, including quoted local parts
+  and IP address literals. Both formats limit the local part to 64 octets
+  (RFC 5321 §4.5.3.1.1). `idn-email` also accepts UTF-8 local parts (RFC 6531).
   """
+
+  import JSONSchex.Guards, only: [is_ascii_printable?: 1]
 
   def valid?(data) when is_binary(data) and byte_size(data) > 254 do
     false
   end
   def valid?(data) when is_binary(data) do
-    # Fast path: use :binary.split to find the last "@" without allocating
-    # intermediate lists via String.split + List.pop_at + Enum.join.
     case split_local_domain(data) do
-      {local, domain} -> validate_local(local) and validate_domain(domain)
+      {local, domain} -> validate_local(local, :ascii) and validate_domain(domain)
       :error -> false
     end
   end
@@ -25,7 +26,7 @@ defmodule JSONSchex.Formats.Email do
   def valid_idn?(data) when is_binary(data) do
     if String.valid?(data) do
       case split_local_domain(data) do
-        {local, domain} -> validate_local_idn(local) and validate_domain_idn(domain)
+        {local, domain} -> validate_local(local, :utf8) and validate_domain_idn(domain)
         :error -> false
       end
     else
@@ -55,133 +56,44 @@ defmodule JSONSchex.Formats.Email do
     end
   end
 
-  defp validate_local(local) when byte_size(local) == 0, do: false
-  defp validate_local(local) when byte_size(local) > 64, do: false
-  defp validate_local("\"" <> _ = local) do
-    if String.ends_with?(local, "\"") do
-      validate_quoted_local(local)
-    else
-      validate_unquoted_local(local)
-    end
-  end
-  defp validate_local(local), do: validate_unquoted_local(local)
+  # Count the wire representation, including surrounding quotes and escapes.
+  defp validate_local(local, _mode) when byte_size(local) not in 1..64, do: false
+  defp validate_local(<<?", rest::binary>>, mode), do: validate_quoted_local(rest, mode)
+  defp validate_local(local, mode), do: validate_dot_string(local, mode, true)
 
-  defp validate_quoted_local(local) do
-    # Remove surrounding quotes
-    inner = String.slice(local, 1..-2//1)
-    validate_quoted_inner(inner, :ascii)
-  end
+  # valid_idn?/1 validates the entire UTF-8 sequence before scanning.
+  # Every byte of a non-ASCII UTF-8 character has its high bit set.
+  defguardp is_utf8_non_ascii_byte(c, mode) when mode == :utf8 and c >= 0x80
 
-  # Empty quoted content is valid for both email formats.
-  defp validate_quoted_inner(<<>>, _mode), do: true
-  # Plain email requires ASCII even after a backslash; idn-email permits UTF-8.
-  defp validate_quoted_inner(<<?\\, c, rest::binary>>, mode)
-       when c < 128 or mode == :utf8 do
-    validate_quoted_inner(rest, mode)
-  end
-  # Reject a trailing backslash, an invalid escape, or an unescaped quote.
-  defp validate_quoted_inner(<<?\\, _::binary>>, _mode), do: false
-  defp validate_quoted_inner(<<?", _::binary>>, _mode), do: false
-  defp validate_quoted_inner(<<c, rest::binary>>, mode)
-       when c < 128 or mode == :utf8 do
-    validate_quoted_inner(rest, mode)
-  end
-  defp validate_quoted_inner(_, _mode), do: false
+  # ASCII control bytes are invalid even after a backslash (RFC 5321 §4.1.2).
+  defguardp is_quoted_byte(c, mode) when is_ascii_printable?(c) or is_utf8_non_ascii_byte(c, mode)
 
-  defp validate_unquoted_local(local) do
-    case local do
-      # Leading dot
-      <<?., _::binary>> -> false
-      _ -> validate_unquoted_local_chars(local, false)
-    end
-  end
+  # Only an unescaped quote at the end closes the opening quote.
+  defp validate_quoted_local(<<?">>, _mode), do: true
+  defp validate_quoted_local(<<?\\, c, rest::binary>>, mode) when is_quoted_byte(c, mode),
+    do: validate_quoted_local(rest, mode)
 
-  # Reached end of string: valid only if we saw at least one char and last wasn't a dot
-  defp validate_unquoted_local_chars(<<>>, _prev_dot), do: true
+  defp validate_quoted_local(<<c, rest::binary>>, mode) when c not in [?", ?\\] and is_quoted_byte(c, mode),
+    do: validate_quoted_local(rest, mode)
 
-  # Dot handling: reject trailing dot (handled by reaching end after dot)
-  # and consecutive dots
-  defp validate_unquoted_local_chars(<<?., _::binary>>, true = _prev_was_dot), do: false
-  defp validate_unquoted_local_chars(<<?., rest::binary>>, _prev_dot) do
-    case rest do
-      <<>> -> false  # trailing dot
-      _ -> validate_unquoted_local_chars(rest, true)
-    end
-  end
+  defp validate_quoted_local(_, _mode), do: false
 
-  # Alphanumeric ranges (most common chars — checked first for speed)
-  defp validate_unquoted_local_chars(<<c, rest::binary>>, _prev_dot)
-       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 do
-    validate_unquoted_local_chars(rest, false)
-  end
+  # RFC 6531 §3.3 extends atext with non-ASCII UTF-8 characters.
+  defguardp is_atext(c, mode)
+            when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or
+                   c in ~c"!#$%&'*+-/=?^_`{|}~" or is_utf8_non_ascii_byte(c, mode)
 
-  # Special characters allowed in unquoted local part (RFC 5321 atext)
-  defp validate_unquoted_local_chars(<<c, rest::binary>>, _prev_dot)
-       when c == ?! or c == ?# or c == ?$ or c == ?% or c == ?& or c == ?' or
-            c == ?* or c == ?+ or c == ?- or c == ?/ or c == ?= or c == ?? or
-            c == ?^ or c == ?_ or c == ?` or c == ?{ or c == ?| or c == ?} or
-            c == ?~ do
-    validate_unquoted_local_chars(rest, false)
-  end
+  # RFC 5321 §4.1.2: Dot-string = Atom *("." Atom), where Atom = 1*atext.
+  # In "john.smith+work", the dot separates two atoms: "john" and "smith+work".
+  defp validate_dot_string(<<>>, _mode, needs_atom?), do: not needs_atom?
 
-  # Any other character is invalid
-  defp validate_unquoted_local_chars(_, _), do: false
+  defp validate_dot_string(<<?., rest::binary>>, mode, false),
+    do: validate_dot_string(rest, mode, true)
 
-  defp validate_local_idn(local) when byte_size(local) == 0, do: false
+  defp validate_dot_string(<<c, rest::binary>>, mode, _needs_atom?) when is_atext(c, mode),
+    do: validate_dot_string(rest, mode, false)
 
-  defp validate_local_idn("\"" <> _ = local) do
-    if String.ends_with?(local, "\"") do
-      validate_quoted_local_idn(local)
-    else
-      validate_unquoted_local_idn(local)
-    end
-  end
-
-  defp validate_local_idn(local), do: validate_unquoted_local_idn(local)
-
-  defp validate_quoted_local_idn(local) do
-    inner = String.slice(local, 1..-2//1)
-    validate_quoted_inner(inner, :utf8)
-  end
-
-  defp validate_unquoted_local_idn(local) do
-    case local do
-      <<?., _::binary>> -> false
-      _ -> validate_unquoted_local_idn_chars(local, false)
-    end
-  end
-
-  defp validate_unquoted_local_idn_chars(<<>>, _prev_dot), do: true
-
-  defp validate_unquoted_local_idn_chars(<<?., _::binary>>, true = _prev_was_dot), do: false
-  defp validate_unquoted_local_idn_chars(<<?., rest::binary>>, _prev_dot) do
-    case rest do
-      <<>> -> false
-      _ -> validate_unquoted_local_idn_chars(rest, true)
-    end
-  end
-
-  # ASCII alphanumeric
-  defp validate_unquoted_local_idn_chars(<<c, rest::binary>>, _prev_dot)
-       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 do
-    validate_unquoted_local_idn_chars(rest, false)
-  end
-
-  # ASCII atext special characters
-  defp validate_unquoted_local_idn_chars(<<c, rest::binary>>, _prev_dot)
-       when c == ?! or c == ?# or c == ?$ or c == ?% or c == ?& or c == ?' or
-            c == ?* or c == ?+ or c == ?- or c == ?/ or c == ?= or c == ?? or
-            c == ?^ or c == ?_ or c == ?` or c == ?{ or c == ?| or c == ?} or
-            c == ?~ do
-    validate_unquoted_local_idn_chars(rest, false)
-  end
-
-  # Non-ASCII UTF-8 characters (byte >= 128 starts a multi-byte sequence)
-  defp validate_unquoted_local_idn_chars(<<c, rest::binary>>, _prev_dot) when c > 127 do
-    validate_unquoted_local_idn_chars(rest, false)
-  end
-
-  defp validate_unquoted_local_idn_chars(_, _), do: false
+  defp validate_dot_string(_, _mode, _needs_atom?), do: false
 
   defp validate_domain(""), do: false
   defp validate_domain(domain) when byte_size(domain) > 255, do: false

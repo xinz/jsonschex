@@ -171,6 +171,10 @@ When `format_assertion` is enabled, the following format values are supported:
 - `email` — Email address (e.g., `"user@example.com"`)
 - `idn-email` — Internationalized email address (requires `idna` dependency)
 
+Both formats limit the local part (before the final `@`) to 64 bytes, including surrounding quotes and backslashes ([RFC 5321 §4.5.3.1.1](https://www.rfc-editor.org/rfc/rfc5321#section-4.5.3.1.1)). `idn-email` counts the original UTF-8 bytes without normalizing the local part ([RFC 6531 §3.3](https://www.rfc-editor.org/rfc/rfc6531#section-3.3)). For example, 32 copies of `é` (U+00E9) use all 64 bytes.
+
+A quoted local part must end with an unescaped double quote. The empty quoted form `""@example.com` is valid. ASCII control characters (including CR, LF, TAB, and DEL) are invalid even after a backslash ([RFC 5321 §4.1.2](https://www.rfc-editor.org/rfc/rfc5321#section-4.1.2)).
+
 #### Hostname Formats
 - `hostname` — DNS hostname (e.g., `"example.com"`)
 - `idn-hostname` — Internationalized hostname (requires `idna` dependency)
