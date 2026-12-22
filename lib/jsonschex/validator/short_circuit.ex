@@ -1296,6 +1296,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp eval_dependent_schemas(:none, _data, _ctx, acc), do: {:ok, acc}
 
+  defp eval_dependent_schemas(remaining, data, ctx, acc) when is_saturated(data, acc) do
+    if check_dependent_schemas(remaining, data, ctx), do: {:ok, acc}, else: :error
+  end
+
   defp eval_dependent_schemas({prop, sub_schema, iter}, data, ctx, acc) do
     if :maps.is_key(prop, data) do
       case eval_entry(sub_schema, data, ctx) do

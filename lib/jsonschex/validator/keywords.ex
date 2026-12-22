@@ -1512,24 +1512,13 @@ defmodule JSONSchex.Validator.Keywords do
   Also used by the legacy `dependencies` keyword for schema-valued entries.
   """
   def validate_dependent_schemas(data, compiled_deps, path, root, evaluated) when is_map(data) do
-    reduce_dependent_schemas(
-      Map.to_list(compiled_deps),
-      data,
-      path,
-      root,
-      [],
-      initial_eval_acc(evaluated)
-    )
+    reduce_dependent_schemas(Map.to_list(compiled_deps), data, path, root, [], sub_evaluated(evaluated))
   end
 
   def validate_dependent_schemas(_, _, _, _, _), do: :ok
 
-  defp reduce_dependent_schemas([], _data, _path, _root, [], nil), do: :ok
-  defp reduce_dependent_schemas([], _data, _path, _root, [], []), do: :ok
-
-  defp reduce_dependent_schemas([], _data, _path, _root, [], eval_keys) do
-    {:ok, MapSet.new(List.flatten(eval_keys))}
-  end
+  defp reduce_dependent_schemas([], _data, _path, _root, [], keys) when keys in [nil, @empty_mapset], do: :ok
+  defp reduce_dependent_schemas([], _data, _path, _root, [], eval_keys), do: {:ok, eval_keys}
 
   defp reduce_dependent_schemas([], _data, _path, _root, errs, _eval_keys) do
     {:error, List.flatten(errs)}
@@ -1537,19 +1526,19 @@ defmodule JSONSchex.Validator.Keywords do
 
   defp reduce_dependent_schemas([{prop, schema} | rest], data, path, root, errs, eval_keys) do
     if Map.has_key?(data, prop) do
-      case Validator.validate_entry(schema, data, path, root, sub_evaluated(eval_keys)) do
+      # A child still runs its own finalizers when the caller stops requesting
+      # annotations. Failed dependencies discard the entire keyword's annotations.
+      child_eval = if eval_keys != nil and MapSet.size(eval_keys) < map_size(data), do: @empty_mapset
+
+      case Validator.validate_entry(schema, data, path, root, child_eval) do
+        {:ok, nil} ->
+          reduce_dependent_schemas(rest, data, path, root, errs, eval_keys)
+
         {:ok, new_keys} ->
-          reduce_dependent_schemas(
-            rest,
-            data,
-            path,
-            root,
-            errs,
-            record_sub_eval(eval_keys, new_keys)
-          )
+          reduce_dependent_schemas(rest, data, path, root, errs, union_eval_sets(eval_keys, new_keys))
 
         {:error, new_errs} ->
-          reduce_dependent_schemas(rest, data, path, root, [new_errs | errs], eval_keys)
+          reduce_dependent_schemas(rest, data, path, root, [new_errs | errs], nil)
       end
     else
       reduce_dependent_schemas(rest, data, path, root, errs, eval_keys)
