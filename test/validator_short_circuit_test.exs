@@ -1010,9 +1010,13 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       {gap_finalizers, gap_rest} =
         Enum.split_with(gap_base.rules, &(&1.name == :unevaluatedItems))
 
-      gap_with_from = %{gap_base | rules: gap_rest ++ [items_rule] ++ gap_finalizers}
-      assert_parity(gap_with_from, ["head", "uncovered", 1, 99], false)
-      assert_parity(gap_with_from, ["head", 99, 1, 2], true)
+      # A real items suffix must survive the end boundary recorded by contains
+      # in either rule order, without masking gaps before the suffix.
+      for rules <- [gap_rest ++ [items_rule], [items_rule | gap_rest]] do
+        gap_with_from = %{gap_base | rules: rules ++ gap_finalizers}
+        assert_parity(gap_with_from, ["head", "uncovered", 1, 99], false)
+        assert_parity(gap_with_from, ["head", 99, 1, 2], true)
+      end
 
       # Nested unevaluatedItems subschema evaluates all remaining indices for outer.
       {:ok, nested_uneval} =
@@ -1197,6 +1201,56 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       assert JSONSchex.valid?(combined_any_of, ["x", "y", 3])
       assert_received {:loaded, "https://example.test/combined-branch2.json"}
       drain_loaded_messages()
+    end
+
+    test "anyOf skips a later reference only when successful branches cover every distinct index" do
+      nulls = %{"contains" => %{"type" => "null"}}
+      strings = %{"contains" => %{"type" => "string"}}
+      prefix = %{"prefixItems" => [true]}
+      missing = %{"$ref" => "#/missing"}
+
+      for {branches, data, covered?} <- [
+            {[nulls, strings], [nil, "s", nil, "t"], true},
+            {[nulls, nulls, strings], [nil, "s"], true},
+            {[prefix, strings], [1, "s", "t"], true},
+            {[strings, prefix], [1, "s", "t"], true},
+            {[nulls, nulls], [nil, "s"], false},
+            {[nulls, strings], [nil, 1, "s"], false},
+            {[nulls, Map.put(strings, "minContains", 2)], [nil, "s"], false},
+            {[nulls, Map.put(strings, "maxContains", 1)], [nil, "s", "t"], false}
+          ] do
+        raw = %{"anyOf" => branches, "unevaluatedItems" => false}
+        {:ok, schema} = JSONSchex.compile(raw)
+        assert_parity(schema, data, covered?)
+
+        # A true finalizer makes the reference the only reason to fail here.
+        {:ok, probe} = JSONSchex.compile(%{"anyOf" => branches ++ [missing], "unevaluatedItems" => true})
+        assert JSONSchex.valid?(probe, data) == covered?
+        assert {:error, [%{rule: :ref, context: %{input: "#/missing"}}]} = JSONSchex.validate(probe, data)
+      end
+    end
+
+    @tag :performance
+    test "anyOf stops scanning contains branches after complementary matches cover the array" do
+      contains = fn type -> %{"contains" => %{"type" => type}} end
+      [small, large] =
+        for n <- [128, 512] do
+          data = List.duplicate([nil, "s"], div(n, 2)) |> List.flatten()
+          branches = [contains.("null"), contains.("string") | List.duplicate(contains.("boolean"), n)]
+          {:ok, schema} = JSONSchex.compile(%{"anyOf" => branches, "unevaluatedItems" => false})
+          validation_reductions(schema, data, true)
+        end
+
+      assert large < 8 * small, "quadrupling items and branches used #{large} vs #{small} reductions"
+    end
+
+    @tag :performance
+    test "partial anyOf prefixes do not scan an unevaluated tail to check coverage" do
+      branches = List.duplicate(%{"prefixItems" => [true]}, 128)
+      {:ok, schema} = JSONSchex.compile(%{"anyOf" => branches, "unevaluatedItems" => false})
+      short = validation_reductions(schema, [1, 2], false)
+      long = validation_reductions(schema, List.duplicate(1, 32_768), false)
+      assert long < 3 * short, "adding a tail used #{long} vs #{short} reductions"
     end
 
     test "contains stops collecting indices when its matching prefix meets the items suffix" do
