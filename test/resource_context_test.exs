@@ -49,6 +49,24 @@ defmodule JSONSchex.Test.ResourceContext do
            ]
   end
 
+  test "Draft 7 exposes fragment IDs without changing a qualified pointer root" do
+    parent = "https://e.test/doc"
+    owner = "https://e.test/c#tag"
+    child = %{"$id" => "#other", "z" => %{"$ref" => "#/w"}}
+    inner = %{"$id" => "c#tag", "y" => child}
+
+    doc = %{"default" => inner}
+    assert {:ok, source} = ResourceContext.resolve(doc, parent, "/default/y/z", draft: "draft7")
+    assert source.inherited_base == "https://e.test/c#other"
+    assert {:ok, context} = ResourceContext.resolve(doc, parent, "/default/y/z", draft: "draft7", base_mode: :reference)
+    assert context.resource == inner
+    assert context.path_in_resource == ["y", "z"]
+    assert context.resources == [{inner, parent}, {child, owner}]
+    assert context.inherited_base == owner
+    assert ResourceContext.reference_base(child, owner, "draft7") == owner
+    assert ResourceContext.effective_base(child, owner, "draft7") == "https://e.test/c#other"
+  end
+
   test "returns a target that is itself a resource root" do
     target = %{"$id" => "nested/target.json", "type" => "integer"}
     document = %{"schemas" => [target]}

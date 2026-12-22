@@ -2,7 +2,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   @moduledoc false
 
   alias JSONSchex.Compiler.Fragment
-  alias JSONSchex.Compiler.Fragment.{Layout, ReferenceRewrite}
+  alias JSONSchex.Compiler.Fragment.{Layout, ReferenceAddress, ReferenceRewrite}
   alias JSONSchex.Draft7.ScopeRules, as: Draft7ScopeRules
   alias JSONSchex.Draft202012.ScopeDependencies
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
@@ -219,7 +219,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp index_schema_tree(%State{draft: "draft7"} = state, raw, current_base, source) when is_map(raw) do
     schema = Draft7ScopeRules.schema_for_scope(raw)
-    base = ResourceContext.effective_base(schema, current_base, "draft7")
+    base = ResourceContext.reference_base(schema, current_base, "draft7")
 
     {state, source} =
       case schema do
@@ -268,11 +268,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   # A pointer can enter an anonymous, opaque object. For each newly discovered
   # resource remember the outermost root that would expose it if mounted.
   # The source is branch-local, so siblings of that root stay independent.
-  defp index_draft7_root(state, id, base, raw, parent, source) do
-    {uri, fragment} = URIUtil.split_fragment(base)
-
+  defp index_draft7_root(state, id, uri, raw, parent, source) do
     cond do
-      URIUtil.base(id) == "" or not is_nil(fragment) or Map.has_key?(state.resource_roots, uri) ->
+      URIUtil.base(id) == "" or not is_nil(URIUtil.fragment(uri)) or Map.has_key?(state.resource_roots, uri) ->
         {state, source}
 
       source == :structural ->
@@ -341,7 +339,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp fallback_scope(value, role, base, "draft7") do
     schema? = SchemaTraversal.schema_context?(value, role, "draft7")
     children = if schema?, do: Draft7ScopeRules.schema_for_scope(value), else: value
-    {children, ResourceContext.effective_base(children, base, "draft7"), schema?}
+    {children, ResourceContext.reference_base(children, base, "draft7"), schema?}
   end
 
   defp fallback_scope(value, role, base, draft) do
@@ -524,7 +522,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp walk_indexed_reachable(raw, current_base, dynamic_scope, state) when is_map(raw) do
     schema = if state.draft == "draft7", do: Draft7ScopeRules.schema_for_scope(raw), else: raw
-    new_base = ResourceContext.effective_base(schema, current_base, state.draft)
+    new_base = ResourceContext.reference_base(schema, current_base, state.draft)
     dynamic_scope = put_dynamic_scope(dynamic_scope, URIUtil.resource_base(new_base))
 
     with {:ok, state} <- follow_schema_refs(schema, new_base, dynamic_scope, state) do
@@ -580,7 +578,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
       cond do
         is_nil(target) and is_binary(anchor) and not URIUtil.pointer_fragment?(anchor) ->
-          wait_for_anchor(state, canonical_ref_uri(resolved, state.base_aliases), :dynamic_ref, dynamic_scope)
+          wait_for_anchor(state, canonical_ref_uri(resolved, state), :dynamic_ref, dynamic_scope)
 
         dynamic_anchor_target?(target, anchor) ->
           case winning_dynamic_anchor_uri(dynamic_scope, anchor, state) do
@@ -613,8 +611,21 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp winning_dynamic_anchor_uri(_dynamic_scope, _anchor, _state), do: nil
 
   defp follow_ref(ref, current_base, dynamic_scope, state, read \\ nil) do
-    resolved = URIUtil.resolve(current_base, ref)
-    uri = canonical_ref_uri(resolved, state.base_aliases)
+    if state.draft == "draft7" and ReferenceAddress.local_pointer?(current_base, ref, state.pointer_roots) do
+      # A pointer inside c#tag is local to that object, not a reference to c.
+      key = {ref, {:local, current_base}}
+      {raw, parent} = Map.fetch!(state.resource_roots, current_base)
+      case find_resource_target(raw, parent, current_base, URIUtil.fragment(ref), state) do
+        {:ok, target, base, state} -> visit_target(key, target, base, nil, read, state)
+        nil -> visit_target(key, nil, nil, nil, read, state)
+      end
+    else
+      follow_resolved_ref(URIUtil.resolve(current_base, ref), dynamic_scope, state, read)
+    end
+  end
+
+  defp follow_resolved_ref(resolved, dynamic_scope, state, read) do
+    uri = canonical_ref_uri(resolved, state)
     key = visit_key(uri, dynamic_scope, state)
 
     case state.visited_refs do
@@ -628,7 +639,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         with {:ok, target, target_base, state} <- reachable_target(resolved, state) do
           # The first load can reveal a redirect. Register the canonical key
           # before descending so a recursive reference through either URI stops.
-          canonical = canonical_ref_uri(resolved, state.base_aliases)
+          canonical = canonical_ref_uri(resolved, state)
           key = if canonical == uri, do: key, else: visit_key(canonical, dynamic_scope, state)
           visit_target(key, target, target_base, dynamic_scope, read, state)
         else
@@ -697,7 +708,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
   defp put_reachable_anchor(state, resolved, target, target_base) when is_map(target) do
-    canonical_uri = canonical_ref_uri(resolved, state.base_aliases)
+    canonical_uri = canonical_ref_uri(resolved, state)
     {base, fragment} = URIUtil.split_fragment(canonical_uri)
 
     cond do
@@ -708,7 +719,14 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         state
 
       true ->
-        anchor = %{base: base, parent: target_base, target: target}
+        # A bare fragment nested under c#tag must be mounted inside that
+        # qualified owner so its local pointers do not start at c.
+        owner =
+          if state.draft == "draft7" and match?(%{"$id" => "#" <> _}, target) and
+               Map.has_key?(state.pointer_roots, target_base),
+            do: target_base,
+            else: base
+        anchor = %{base: owner, parent: target_base, target: target}
         %{state | reachable_anchors: Map.put_new(state.reachable_anchors, canonical_uri, anchor)}
     end
   end
@@ -779,7 +797,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp find_target(nil, _state), do: nil
   defp find_target(resolved, state) do
     {base, fragment} = URIUtil.split_fragment(resolved)
-    effective_base = Map.get(state.base_aliases, base, base)
+    effective_base = ReferenceAddress.redirected_base(base, fragment, state.base_aliases, state)
 
     case Map.get(state.resource_roots, effective_base) do
       nil when state.draft == "draft7" and is_binary(fragment) ->
@@ -805,7 +823,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp find_resource_target(resource, inherited_base, effective_base, fragment, state) do
     if URIUtil.pointer_fragment?(fragment) do
-      case ResourceContext.resolve(resource, inherited_base, fragment, draft: state.draft) do
+      case ResourceContext.resolve(resource, inherited_base, fragment, draft: state.draft, base_mode: :reference) do
         {:ok, context} ->
           {:ok, context.target, context.inherited_base, index_pointer_resources(state, resource, context)}
 
@@ -821,18 +839,46 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   # A pointer may cross an otherwise hidden resource before selecting a leaf.
   # Remember its identity for subsequent references, without indexing siblings.
-  defp index_pointer_resources(%State{draft: "draft2020_12"} = state, resource, %{target: target, resources: resources})
+  defp index_pointer_resources(state, resource, %{target: target, resources: resources})
        when is_map(target) or is_boolean(target) do
     Enum.reduce(resources, state, fn
       {^resource, _}, acc -> acc
       {^target, _}, acc -> acc
-      {raw, parent}, acc ->
-        base = ResourceContext.effective_base(raw, parent, state.draft)
-        put_resource_root(acc, base, raw, parent, :pointer)
+      {raw, parent}, acc -> index_crossed_resource(acc, raw, parent)
     end)
   end
 
   defp index_pointer_resources(state, _resource, _context), do: state
+
+  defp index_crossed_resource(%State{draft: "draft7"} = state, %{"$id" => id} = raw, parent) do
+    uri = ResourceContext.effective_base(raw, parent, "draft7")
+    fragment = URIUtil.fragment(uri)
+
+    # Crossed IDs expose their own names, but never displace a structural anchor.
+    state =
+      if is_binary(fragment) and not Map.has_key?(state.anchors, uri),
+        do: index_fragment_id(state, id, parent, raw, :authoritative),
+        else: state
+
+    cond do
+      URIUtil.base(id) == "" or URIUtil.same_base?(uri, parent) -> state
+      is_nil(fragment) ->
+        {state, _} = index_draft7_root(state, id, uri, raw, parent, :pointer)
+        state
+      true ->
+        # A qualified ID owns local pointers, not the fragment-free URI.
+        %{
+          state
+          | resource_roots: Map.put_new(state.resource_roots, uri, {raw, parent}),
+            pointer_roots: Map.put_new(state.pointer_roots, uri, uri)
+        }
+    end
+  end
+
+  defp index_crossed_resource(state, raw, parent) do
+    base = ResourceContext.effective_base(raw, parent, state.draft)
+    put_resource_root(state, base, raw, parent, :pointer)
+  end
 
   defp find_anchor(uri, %{waiting_anchors: waiting}) when is_map_key(waiting, uri), do: nil
   defp find_anchor(anchor_uri, state) do
@@ -889,10 +935,10 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp document_resource_base(%{"$id" => id}, _fallback_base) when is_binary(id), do: URIUtil.resource_base(id)
   defp document_resource_base(_document, fallback_base), do: URIUtil.resource_base(fallback_base)
 
-  defp canonical_ref_uri(nil, _base_aliases), do: nil
-  defp canonical_ref_uri(uri, base_aliases) do
+  defp canonical_ref_uri(nil, _state), do: nil
+  defp canonical_ref_uri(uri, state) do
     {base, fragment} = URIUtil.split_fragment(uri)
-    URIUtil.join_fragment(Map.get(base_aliases, base, base), fragment)
+    URIUtil.join_fragment(ReferenceAddress.redirected_base(base, fragment, state.base_aliases, state), fragment)
   end
 
   defp entry_resource_context(document, base_uri, path, draft) do
@@ -936,9 +982,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   # Keep the strongest requirement per resource regardless of traversal order:
   # roots need the original rules, pointers need the owner, anchors need only their name.
   defp reached_bases(graph, _context) do
-    Enum.reduce(graph.visited_refs, %{}, fn {{uri, _scope}, _}, acc ->
-      {base, fragment} = URIUtil.split_fragment(uri)
-      base = Map.get(graph.base_aliases, base, base)
+    Enum.reduce(graph.visited_refs, %{}, fn {key, _}, acc ->
+      {base, fragment} = ReferenceAddress.visit_address(key)
+      base = ReferenceAddress.redirected_base(base, fragment, graph.base_aliases, graph)
 
       cond do
         not Map.has_key?(graph.resource_roots, base) or Map.has_key?(graph.external_resources, base) -> acc

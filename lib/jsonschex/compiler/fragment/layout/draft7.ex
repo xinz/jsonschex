@@ -143,10 +143,10 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
     Enum.reduce_while(anchors, {:ok, %{}}, fn {uri, anchor}, {:ok, groups} = acc ->
       cond do
-        MapSet.member?(index.anchors, uri) ->
+        Map.has_key?(index.anchors, uri) ->
           {:cont, acc}
 
-        path = anchor_path(index.resources, anchor) ->
+        path = anchor_path(index, anchor) ->
           groups = Map.update(groups, path, %{uri => anchor}, &Map.put(&1, uri, anchor))
           {:cont, {:ok, groups}}
 
@@ -158,11 +158,8 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   # Qualified fragment IDs can name independent targets without a resource
   # at their shared base. A bare #name must never lose its pointer owner.
-  defp anchor_path(resources, %{base: base, target: %{"$id" => id}}) do
-    case Map.fetch(resources, base) do
-      {:ok, path} -> path
-      :error -> if URIUtil.base(id) != "", do: []
-    end
+  defp anchor_path(index, %{base: base, target: %{"$id" => id}}) do
+    index.resources[base] || index.anchors[base] || if URIUtil.base(id) != "", do: []
   end
 
   # A local fragment now lives inside its owner. A qualified relative ID must

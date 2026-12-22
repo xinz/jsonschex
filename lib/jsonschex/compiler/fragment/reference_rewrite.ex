@@ -1,12 +1,13 @@
 defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   @moduledoc false
 
-  alias JSONSchex.Compiler.Fragment.PointerRoutes
+  alias JSONSchex.Compiler.Fragment.{PointerRoutes, ReferenceAddress}
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
 
   # Rewriting runs only after discovery. It never loads or registers resources.
-  defstruct [:draft, :redirects, :relocations, :context_slot, pointers: %{}, route: %{}, targets: %{}]
+  defstruct [:draft, :redirects, :relocations, :context_slot,
+             pointer_roots: %{}, anchors: %{}, pointers: %{}, route: %{}, targets: %{}]
 
   @type relocations :: %{optional(String.t()) => %{slot: [String.t()], keys: [String.t()], root?: boolean()}}
 
@@ -21,7 +22,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
           relocate_pointer(fragment, Map.get(relocations, base)) != fragment
         end)
 
-      %{plan | pointers: routes, targets: targets}
+      %{plan | pointer_roots: graph.pointer_roots, anchors: graph.anchors, pointers: routes, targets: targets}
     else
       plan
     end
@@ -155,11 +156,11 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # Inside a crossed resource, follow only selected paths. A nested $id can
   # add routes reached independently through that resource's own URI.
   defp rewrite_instance(data, parent, plan) do
-    base = ResourceContext.effective_base(data, parent, plan.draft)
-    plan = if plan.draft == "draft2020_12", do: enter_resource(plan, parent, base), else: plan
+    base = ResourceContext.reference_base(data, parent, plan.draft)
+    plan = enter_resource(plan, parent, base)
 
     # A root reference can select the resource independently of the path into it.
-    if plan.draft == "draft2020_12" and match?(%{selected: true}, plan.route) do
+    if match?(%{selected: true}, plan.route) do
       object(data, parent, plan, :schema, [], false)
     else
       data
@@ -173,11 +174,14 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     schema? = SchemaTraversal.schema_context?(schema, role, plan.draft)
     instance_owner? = PointerRoutes.instance_owner?(schema?, plan.draft, resource_root?)
     ref_object? = plan.draft == "draft7" and schema? and Map.has_key?(schema, "$ref")
-    base = ResourceContext.effective_base(schema, parent, plan.draft)
+    base = ResourceContext.reference_base(schema, parent, plan.draft)
 
     plan =
       cond do
-        resource_root? -> %{plan | route: Map.get(plan.pointers, URIUtil.resource_base(base), %{})}
+        resource_root? ->
+          # A promoted qualified owner must mount its own copies, not those of c.
+          owner = if Map.has_key?(plan.pointer_roots, base), do: base, else: URIUtil.resource_base(base)
+          %{plan | route: Map.get(plan.pointers, owner, %{})}
         ref_object? -> plan
         true -> enter_resource(plan, parent, base)
       end
@@ -221,8 +225,8 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   defp put_copies(schema, _base, _plan), do: schema
 
   defp rewrite_ref(ref, current_base, plan) do
-    {base, fragment} = URIUtil.split_fragment(URIUtil.resolve(current_base, ref))
-    target = Map.get(plan.redirects, base, base)
+    {base, fragment} = ReferenceAddress.ref_address(current_base, ref, plan.pointer_roots)
+    target = ReferenceAddress.redirected_base(base, fragment, plan.redirects, plan)
     pointer =
       fragment
       |> executable_pointer(target, plan.targets)

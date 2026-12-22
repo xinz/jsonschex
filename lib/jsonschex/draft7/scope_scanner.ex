@@ -149,7 +149,10 @@ defmodule JSONSchex.Draft7.ScopeScanner do
   # Crossed ancestors contribute fallback identities, never traversal of siblings.
   defp register_fallback_resource(%{"$ref" => _}, _base_uri, _owner, fallbacks), do: fallbacks
   defp register_fallback_resource(%{"$id" => id} = raw_schema, base_uri, owner, fallbacks) when is_binary(id) do
-    Map.put_new(fallbacks, URIUtil.resolve(base_uri, id) || "", scope_entry(raw_schema, owner))
+    # Pointer lookups omit an empty fragment, including for a crossed `child#`.
+    uri = URIUtil.resolve(base_uri, id) || ""
+    key = if URIUtil.base(id) == "", do: uri, else: URIUtil.strip_empty_fragment(uri)
+    Map.put_new(fallbacks, key, scope_entry(raw_schema, owner))
   end
   defp register_fallback_resource(_raw_schema, _base_uri, _owner, fallbacks), do: fallbacks
 
