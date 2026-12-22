@@ -5,7 +5,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
   alias JSONSchex.Draft202012.{ScopeScanner, Vocabulary}
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
 
-  @metadata_vocabulary Vocabulary.keyword("title")
+  @metadata_vocabulary Vocabulary.metadata()
 
   def defs_key(), do: "$defs"
 
@@ -89,12 +89,19 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
   # Leave definitions, annotations and document extensions at their original
   # addresses unless the entry would overwrite them.
   defp displaced_keys(resource, entry) do
-    Enum.filter(Map.keys(resource), fn
-      key when key in ["$id", "$schema", "$vocabulary"] -> false
-      key when is_map_key(entry, key) -> true
-      key when key in ["$defs", "$comment"] -> false
-      key when key in ["dependencies", "additionalItems"] -> true
-      key -> Vocabulary.keyword(key) not in [nil, @metadata_vocabulary]
+    resource
+    |> Map.keys()
+    |> Enum.filter(fn
+      key when key in ["$id", "$schema", "$vocabulary"] ->
+        false
+      key when is_map_key(entry, key) ->
+        true
+      key when key in ["$defs", "$comment"] ->
+        false
+      key when key in ["dependencies", "additionalItems"] ->
+        true
+      key ->
+        Vocabulary.keyword(key) not in [nil, @metadata_vocabulary]
     end)
   end
 

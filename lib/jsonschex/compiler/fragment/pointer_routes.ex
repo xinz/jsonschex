@@ -1,6 +1,7 @@
 defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   @moduledoc false
 
+  alias JSONSchex.Compiler.Fragment.ReferenceAddress
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
 
@@ -10,21 +11,23 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     schema? or (draft == "draft2020_12" and resource_root?)
   end
 
+
   # Plan before emitting any caller: a pointer can target a later resource or
   # reach the same instance data through both parent and child resource URIs.
   def build(graph, redirects, entry, relocated?) do
     initial = %{
       routes: %{}, candidates: %{}, dependents: %{}, changed: [], next: 0,
-      entry: entry, draft: graph.draft, redirects: redirects, relocated?: relocated?
+      entry: entry, draft: graph.draft, redirects: redirects, relocated?: relocated?,
+      pointer_roots: graph.pointer_roots, anchors: graph.anchors
     }
 
     graph.visited_refs
-    |> Enum.reduce(initial, fn {{uri, _scope}, _}, acc ->
-      {base, fragment} = URIUtil.split_fragment(uri)
+    |> Enum.reduce(initial, fn {key, _}, acc ->
+      {base, fragment} = ReferenceAddress.visit_address(key)
       base = Map.get(redirects, base, base)
       case pointer_tokens(fragment) do
         {:ok, tokens} -> plan_target(graph, base, tokens, acc)
-        _ when is_nil(fragment) and graph.draft == "draft2020_12" -> index_path(graph, base, [], acc)
+        _ when is_nil(fragment) -> index_path(graph, base, [], acc)
         _ -> acc
       end
     end)
@@ -80,12 +83,12 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     index_ref(acc, ref, parent, id)
   end
 
-  defp index_refs(raw, parent, id, acc) when is_map(raw) do
-    base = ResourceContext.effective_base(raw, parent, acc.draft)
+  defp index_refs(raw, parent, id, %{draft: draft} = acc) when is_map(raw) do
+    base = ResourceContext.reference_base(raw, parent, draft)
     acc = if URIUtil.same_base?(parent, base), do: acc, else: depend_on(acc, base, id)
 
     acc =
-      if acc.draft == "draft2020_12" do
+      if draft == "draft2020_12" do
         acc |> index_ref(raw["$ref"], base, id) |> index_ref(raw["$dynamicRef"], base, id)
       else
         acc
@@ -97,9 +100,10 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
   defp index_refs(_raw, _parent, _id, acc), do: acc
 
   defp index_ref(acc, ref, parent, id) when is_binary(ref) do
-    {base, fragment} = URIUtil.split_fragment(URIUtil.resolve(parent, ref))
+    {base, fragment} = ReferenceAddress.ref_address(parent, ref, acc.pointer_roots)
 
-    if Map.has_key?(acc.redirects, base) or acc.relocated?.(base, fragment) do
+    if ReferenceAddress.redirected_base(base, fragment, acc.redirects, acc) != base or
+         acc.relocated?.(base, fragment) do
       %{acc | changed: [id | acc.changed]}
     else
       case pointer_tokens(fragment) do
@@ -159,7 +163,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
 
         candidate ->
           {candidate, acc} = ensure_copy(candidate, owner, base, target, inherited, graph, acc)
-          suffix = if tail != [], do: {ResourceContext.effective_base(target, inherited, graph.draft), tail}
+          suffix = if tail != [], do: {ResourceContext.reference_base(target, inherited, graph.draft), tail}
           candidate = %{candidate | sources: Map.put(candidate.sources, source, suffix)}
           acc = %{acc | candidates: Map.put(acc.candidates, id, candidate)}
 
@@ -169,12 +173,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
           end
       end
     else
-      _ when graph.draft == "draft7" ->
-        # Only Draft 7 needs routes through otherwise ignored $ref siblings.
-        routes = put_route(acc.routes, [base | tokens], &Map.put(&1, :selected, true))
-        index_path(graph, base, tokens, %{acc | routes: routes})
-      _ ->
-        index_path(graph, base, tokens, acc)
+      _ -> index_path(graph, base, tokens, acc)
     end
   end
 
@@ -182,10 +181,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     prefix = Enum.reverse(prefix)
     # The path to a literal's owner can expose resources even if the literal
     # itself needs no copy. Crossing the owner does not select its keywords.
-    acc =
-      if graph.draft == "draft2020_12" and prefix != [],
-        do: index_path(graph, base, prefix, acc, :crossed),
-        else: acc
+    acc = if prefix == [], do: acc, else: index_path(graph, base, prefix, acc, :crossed)
 
     {slot, next} = target_slot(schema, acc.entry, acc.next)
     {suffix, copy} = scoped_copy(slot, target, uri, inherited)
@@ -205,22 +201,21 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
          {:ok, {raw, parent}} <- Map.fetch(graph.resource_roots, base),
          {:ok, %{target: target, inherited_base: inherited, resources: resources}}
          when is_map(target) or is_boolean(target) <-
-           ResourceContext.resolve_path(raw, parent, tokens, draft: graph.draft) do
+           ResourceContext.resolve_path(raw, parent, tokens, draft: graph.draft, base_mode: :reference) do
+      # Even a boolean leaf can expose intermediate resources whose siblings
+      # are selected through their own URIs later.
+      routes = put_route(acc.routes, [base | tokens], &Map.put(&1, mode, true))
       acc =
-        if graph.draft == "draft2020_12" do
-          # Even a boolean leaf can expose intermediate resources whose siblings
-          # are selected through their own URIs later.
-          routes = put_route(acc.routes, [base | tokens], &Map.put(&1, mode, true))
-          Enum.reduce(resources, %{acc | routes: routes}, fn {resource, parent}, acc ->
-            uri = ResourceContext.effective_base(resource, parent, graph.draft)
-            if URIUtil.same_base?(base, uri), do: acc, else: depend_on(acc, uri, base)
-          end)
-        else
-          acc
-        end
+        Enum.reduce(resources, %{acc | routes: routes}, fn {resource, parent}, acc ->
+          uri = ResourceContext.reference_base(resource, parent, graph.draft)
+          if URIUtil.same_base?(base, uri), do: acc, else: depend_on(acc, uri, base)
+        end)
 
       if mode == :selected, do: index_refs(target, inherited, base, acc), else: acc
     else
+      _ when graph.draft == "draft7" and mode == :selected and tokens != [] ->
+        # Draft 7 also needs explicit routes through otherwise ignored $ref siblings.
+        %{acc | routes: put_route(acc.routes, [base | tokens], &Map.put(&1, :selected, true))}
       _ -> acc
     end
   end
@@ -242,18 +237,18 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
 
   # A leaf below a hidden resource may refer to siblings outside the leaf.
   # Move the resource boundary, not just the leaf, and retain the local path.
-  defp literal_target(%{"$id" => id} = raw, base, {:literal, owner} = role, [key | rest] = tokens, path, "draft2020_12")
+  defp literal_target(%{"$id" => id} = raw, base, {:literal, owner} = role, [key | rest] = tokens, path, draft)
        when is_binary(id) do
-    uri = ResourceContext.effective_base(raw, base, "draft2020_12")
+    uri = ResourceContext.reference_base(raw, base, draft)
     if URIUtil.same_base?(uri, base) do
-      literal_target(raw[key], uri, role, rest, [key | path], "draft2020_12")
+      literal_target(raw[key], uri, role, rest, [key | path], draft)
     else
       {owner, path, base, raw, tokens}
     end
   end
 
   defp literal_target(raw, base, role, [key | rest], path, draft) when is_map(raw) do
-    uri = ResourceContext.effective_base(raw, base, draft)
+    uri = ResourceContext.reference_base(raw, base, draft)
     value = Map.get(raw, key)
     child =
       case role do

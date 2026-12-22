@@ -48,7 +48,8 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   defp add_resource(moves, uri, raw, entry, mode) do
     # Even an unconstrained root needs a distinct target to avoid re-entering the entry.
     case displaced_keys(raw, entry, mode) do
-      [] when mode != :nested_with_root -> moves
+      [] when mode != :nested_with_root ->
+        moves
       keys ->
         move = %{slot: [ReferenceRewrite.storage_key(raw, entry)], keys: keys, root?: mode == :nested_with_root}
         Map.put(moves, URIUtil.resource_base(uri), move)
@@ -61,11 +62,17 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   # rewritten $ref) run in the same slot without applying its $id twice.
   defp displaced_keys(raw, _entry, :resource) when not is_map_key(raw, "$ref"), do: []
   defp displaced_keys(raw, entry, mode) do
-    Enum.filter(Map.keys(raw), fn
-      key when key in ["$schema", "$id"] -> false
-      "$ref" -> mode == :nested_with_root
-      "definitions" -> Map.has_key?(raw, "$ref") or Map.has_key?(entry, "definitions")
-      key -> Dialect.keyword?(key) or (mode != :resource and Map.has_key?(entry, key))
+    raw
+    |> Map.keys()
+    |> Enum.filter(fn
+      key when key in ["$schema", "$id"] ->
+        false
+      "$ref" ->
+        mode == :nested_with_root
+      "definitions" ->
+        Map.has_key?(raw, "$ref") or Map.has_key?(entry, "definitions")
+      key ->
+        Dialect.keyword?(key) or (mode != :resource and Map.has_key?(entry, key))
     end)
   end
 
@@ -143,10 +150,10 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
     Enum.reduce_while(anchors, {:ok, %{}}, fn {uri, anchor}, {:ok, groups} = acc ->
       cond do
-        MapSet.member?(index.anchors, uri) ->
+        Map.has_key?(index.anchors, uri) ->
           {:cont, acc}
 
-        path = anchor_path(index.resources, anchor) ->
+        path = anchor_path(index, anchor) ->
           groups = Map.update(groups, path, %{uri => anchor}, &Map.put(&1, uri, anchor))
           {:cont, {:ok, groups}}
 
@@ -158,11 +165,8 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   # Qualified fragment IDs can name independent targets without a resource
   # at their shared base. A bare #name must never lose its pointer owner.
-  defp anchor_path(resources, %{base: base, target: %{"$id" => id}}) do
-    case Map.fetch(resources, base) do
-      {:ok, path} -> path
-      :error -> if URIUtil.base(id) != "", do: []
-    end
+  defp anchor_path(index, %{base: base, target: %{"$id" => id}}) do
+    index.resources[base] || index.anchors[base] || if URIUtil.base(id) != "", do: []
   end
 
   # A local fragment now lives inside its owner. A qualified relative ID must

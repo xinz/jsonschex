@@ -444,6 +444,251 @@ defmodule JSONSchex.Test.Draft7Bundle do
       assert_parity(doc, opts)
     end
 
+    for key <- ["default", "x-extension"] do
+      test "a pointer through #{key} resolves sibling pointers without a loader" do
+        inner = %{"$id" => "https://e.test/c", "x" => %{"$ref" => "#/y"}, "y" => %{"const" => 1}}
+        link = %{"$ref" => "#/" <> unquote(key) <> "/x"}
+        doc = %{unquote(key) => inner, "allOf" => [link]}
+
+        assert_parity(doc, entry: "#", draft: "draft7")
+      end
+
+      test "a conflicting loader cannot replace the resource crossed in #{key}" do
+        loader = fn uri ->
+          send(self(), {:loaded, uri})
+          {:ok, %{base_uri: "https://cdn.test/t", document: %{"y" => %{"const" => 2}}}}
+        end
+        inner = %{"$id" => "dir/c", "x" => %{"$ref" => "#/y"}, "y" => %{"const" => 1}}
+        link = %{"$ref" => "#/" <> unquote(key) <> "/x"}
+        doc = %{"$id" => @base, unquote(key) => inner, "allOf" => [link]}
+        schemas = compile_both(doc, entry: "#", draft: "draft7", loader: loader)
+        refute_received {:loaded, _}
+        for compiled <- schemas, do: assert_values(compiled)
+      end
+    end
+
+    test "an empty fragment on a crossed ID still identifies the local resource" do
+      loader = fn uri -> flunk("unexpected load: #{uri}") end
+      for key <- ["default", "x-extension"] do
+        inner = %{"$id" => "c#", "x" => %{"$ref" => "c#/y"}, "y" => %{"const" => 1}}
+        doc = %{"$id" => @base, key => inner, "allOf" => [%{"$ref" => "#/" <> key <> "/x"}]}
+        assert_parity(doc, entry: "#", draft: "draft7", loader: loader)
+      end
+    end
+
+    test "a fragment-only ID keeps the enclosing pointer root" do
+      for base <- [@base, "dir/"], id <- ["#tag", "#", ""] do
+        inner = %{"$id" => id, "x" => %{"$ref" => "#/y"}, "y" => %{"const" => 2}}
+        doc = %{
+          "$id" => base, "default" => inner, "y" => %{"const" => 1},
+          "allOf" => [%{"$ref" => "#/default/x"}]
+        }
+        assert_parity(doc, entry: "#", draft: "draft7")
+      end
+    end
+
+    test "a crossed qualified ID keeps its local pointer separate from the fragment-free URI" do
+      inner = %{"$id" => "c#tag", "x" => %{"$ref" => "#/y"}, "y" => %{"const" => 1}}
+      link = %{"$ref" => "#/default/x"}
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [link]}
+      assert_parity(doc, entry: "#", draft: "draft7")
+
+      loader = fn "https://e.test/c" ->
+        send(self(), :loaded)
+        {:ok, %{document: %{"y" => %{"type" => "integer"}}, base_uri: "https://cdn.test/t"}}
+      end
+      external = %{"$ref" => "c#/y"}
+      for refs <- [[link, external], [external, link]] do
+        opts = [entry: "#", draft: "draft7", loader: loader]
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(%{doc | "allOf" => refs}, opts)
+        assert_received :loaded
+        refute_received :loaded
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft7")
+        assert_values(standalone)
+      end
+    end
+
+    test "a crossed qualified ID exposes its own name without loading its base" do
+      anchor = %{"$ref" => "c#tag"}
+      link = %{"$ref" => "#/default/x"}
+      loader = fn "https://e.test/c" ->
+        send(self(), :loaded)
+        {:ok, %{"definitions" => %{"t" => %{"$id" => "#tag", "const" => 2}}}}
+      end
+
+      for {x, refs} <- [{%{"type" => "integer"}, [link, anchor]}, {anchor, [link]}] do
+        inner = %{"$id" => "c#tag", "const" => 1, "x" => x}
+        doc = %{"$id" => @base, "default" => inner, "allOf" => refs}
+        assert_parity(doc, entry: "#", draft: "draft7", loader: loader)
+        refute_received :loaded
+        assert_parity(doc, entry: "#", draft: "draft7")
+      end
+    end
+
+    for id <- ["#tag", "c#tag"] do
+      test "the crossed anchor #{id} mounts its redirected rules outside the literal" do
+        inner = %{
+          "$id" => unquote(id), "x" => %{"$ref" => unquote(id)},
+          "allOf" => [%{"$ref" => "v"}]
+        }
+        doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default/x"}]}
+        opts = nested_redirect_opts()
+        assert_parity(doc, opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert bundle["default"] === inner
+        assert Enum.any?(bundle["definitions"], fn {_, target} ->
+          target["allOf"] == [%{"$ref" => "https://cdn.test/v"}]
+        end)
+      end
+    end
+
+    test "a crossed fragment cannot displace a structural anchor" do
+      for id <- ["#tag", "c#tag"] do
+        doc = %{
+          "$id" => @base,
+          "definitions" => %{"named" => %{"$id" => id, "const" => 1}},
+          "default" => %{"$id" => id, "x" => true, "allOf" => [%{"$ref" => "unused"}]},
+          "allOf" => [%{"$ref" => "#/default/x"}, %{"$ref" => id}]
+        }
+        assert_parity(doc, entry: "#", draft: "draft7")
+      end
+    end
+
+    for key <- ["default", "x-extension"] do
+      test "local pointers in #{key} keep their qualified root across fragment IDs" do
+        inner = %{
+          "$id" => "c#tag", "x" => %{"$ref" => "#/y/z"},
+          "y" => %{"$id" => "#other", "z" => %{"$ref" => "#/w"}}, "w" => %{"const" => 1}
+        }
+        doc = %{"$id" => @base, unquote(key) => inner, "allOf" => [%{"$ref" => "#/" <> unquote(key) <> "/x"}]}
+        assert_parity(doc, entry: "#", draft: "draft7", loader: fn uri -> flunk("unexpected load: #{uri}") end)
+      end
+    end
+
+    test "a structural fragment under a qualified root follows local pointers through redirects" do
+      child = %{"$id" => "#other", "allOf" => [%{"$ref" => "#/w"}]}
+      inner = %{"$id" => "c#tag", "x" => %{"$ref" => "#"}, "allOf" => [child], "w" => %{"$ref" => "v"}}
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default/x"}]}
+      assert_parity(doc, nested_redirect_opts())
+    end
+
+    for name <- ["c#tag", "#other"] do
+      test "a redirect for c does not take over #{name} inside the qualified pointer root" do
+        inner = %{
+          "$id" => "c#tag", "x" => %{"$ref" => "#/y/z"},
+          "y" => %{"$id" => "#other", "z" => %{"$ref" => unquote(name)}, "allOf" => [%{"$ref" => "#/w"}]},
+          "w" => %{"const" => 1}, "const" => 1
+        }
+        link = %{"$ref" => "#/default/x"}
+        external = %{"$ref" => "c#/remote"}
+        loader = fn "https://e.test/c" ->
+          remote = %{"remote" => true, "definitions" => %{"fake" => %{"$id" => "#tag", "const" => 2}}}
+          {:ok, %{document: remote, base_uri: "https://cdn.test/c"}}
+        end
+
+        for refs <- [[link, external], [external, link]] do
+          doc = %{"$id" => @base, "default" => inner, "allOf" => refs}
+          assert_parity(doc, entry: "#", draft: "draft7", loader: loader)
+        end
+      end
+    end
+
+    test "a mounted fragment keeps executable literals on its qualified pointer root" do
+      child = %{"$id" => "#other", "z" => %{"$ref" => "#other"}, "allOf" => [%{"$ref" => "#/examples/0"}]}
+      inner = %{
+        "$id" => "c#tag", "x" => %{"$ref" => "#/y/z"}, "y" => child,
+        "examples" => [%{"$ref" => "v"}]
+      }
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default/x"}]}
+      assert_parity(doc, nested_redirect_opts())
+    end
+
+    test "a qualified root with no local routes does not borrow a remote redirect" do
+      inner = %{"$id" => "c#tag", "x" => %{"$ref" => "v"}, "unused" => %{"$ref" => "#/w"}}
+      doc = %{
+        "$id" => @base, "x-extension" => inner,
+        "allOf" => [%{"$ref" => "#/x-extension/x"}, %{"$ref" => "c#/z"}]
+      }
+      loader = fn
+        "https://e.test/c" -> {:ok, %{document: %{"z" => true}, base_uri: "https://cdn.test/c"}}
+        "https://e.test/v" -> {:ok, %{document: %{"const" => 1}, base_uri: "https://cdn.test/v"}}
+      end
+      opts = [entry: "#", draft: "draft7", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["x-extension"]["unused"] === inner["unused"]
+      assert [_, %{"$ref" => "https://cdn.test/c#/z"}] = bundle["allOf"]
+      assert_parity(doc, opts)
+    end
+
+    test "a crossed ref ignores its sibling ID without hiding an actual remote resource" do
+      inner = %{
+        "$ref" => "unreachable", "$id" => "c", "y" => %{"const" => 2},
+        "x" => %{"$ref" => "#/y"}
+      }
+      doc = %{
+        "$id" => @base, "default" => inner, "y" => %{"type" => "integer"},
+        "allOf" => [%{"$ref" => "#/default/x"}, %{"$ref" => "c#/y"}]
+      }
+      loader = fn "https://e.test/c" ->
+        send(self(), :loaded)
+        {:ok, %{"y" => %{"const" => 1}}}
+      end
+      schemas = compile_both(doc, entry: "#", draft: "draft7", loader: loader)
+      assert_received :loaded
+      refute_received :loaded
+      for compiled <- schemas, do: assert_values(compiled)
+    end
+
+    test "a redirected sibling uses the crossed resource without loading it or rewriting the literal" do
+      remote = %{"$ref" => "../v"}
+      inner = %{"$id" => "dir/c", "x" => %{"$ref" => "#/y"}, "y" => remote, "unused" => remote}
+      doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default/x"}]}
+      loader = fn uri ->
+        send(self(), {:loaded, uri})
+        {:ok, %{document: %{"const" => 1}, base_uri: "https://cdn.test/v"}}
+      end
+      opts = [entry: "#", draft: "draft7", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert_received {:loaded, "https://e.test/v"}
+      refute_received {:loaded, _}
+      assert bundle["default"] === inner
+      [ref] = bundle["allOf"]
+      assert {:ok, [slot, "x"]} = ExJSONPointer.decode_path(ref["$ref"])
+      refute slot == "default"
+      assert bundle[slot]["y"] == %{"$ref" => "https://cdn.test/v"}
+      assert bundle[slot]["unused"] === remote
+      assert_parity(doc, opts)
+    end
+
+    test "nested pointers keep the crossed owner when its sibling or root redirects" do
+      remote = %{"$ref" => "https://e.test/v"}
+      for {inner, extra} <- [
+            {%{"x" => %{"$ref" => "#"}, "allOf" => [remote]}, []},
+            {%{"x" => true, "y" => remote}, [%{"$ref" => "outer/c#/y"}]},
+            {%{"x" => %{"$ref" => "#/y"}, "y" => remote}, []}
+          ] do
+        literal = %{"$id" => "outer/", "sub" => Map.put(inner, "$id", "c")}
+        link = %{"$ref" => "#/examples/0/sub/x"}
+        doc = %{"$id" => @base, "examples" => [literal], "allOf" => [link | extra]}
+        assert_parity(doc, nested_redirect_opts())
+      end
+    end
+
+    test "a pointer through ignored ref siblings can still enter a deeper resource" do
+      inner = %{"$id" => "c", "x" => %{"$ref" => "#/y"}, "y" => %{"$ref" => "v"}}
+      ignored = %{"$id" => "ignored/", "$ref" => "unreachable", "sub" => inner}
+      for key <- ["default", "x-extension"] do
+        link = %{"$ref" => "#/" <> key <> "/sub/x"}
+        doc = %{"$id" => @base, key => ignored, "not" => link}
+        for compiled <- compile_both(doc, nested_redirect_opts()) do
+          assert {:error, [%{rule: :not, path: []}]} = JSONSchex.validate(compiled, 1)
+          refute JSONSchex.valid?(compiled, 1)
+          assert :ok = JSONSchex.validate(compiled, 2)
+          assert JSONSchex.valid?(compiled, 2)
+        end
+      end
+    end
+
     test "a nested resource rewrites an explicitly selected extension without changing the literal" do
       inner = %{"$id" => "inner.json", "x" => %{"$ref" => "v"}, "allOf" => [%{"$ref" => "#/x"}]}
       doc = %{"$id" => @base, "default" => inner, "allOf" => [%{"$ref" => "#/default"}]}

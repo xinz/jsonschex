@@ -8,7 +8,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7.ResourceIndex do
   # here would make opaque pointer data look like a visible mounting location.
   def build(bundle) do
     base = ResourceContext.effective_base(bundle, nil, "draft7")
-    index = %{resources: %{URIUtil.resource_base(base) => []}, anchors: MapSet.new()}
+    index = %{resources: %{URIUtil.resource_base(base) => []}, anchors: %{}}
     visit(bundle, nil, [], index)
   end
 
@@ -30,7 +30,8 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7.ResourceIndex do
 
     cond do
       is_binary(fragment) and not URIUtil.pointer_fragment?(fragment) ->
-        %{index | anchors: MapSet.put(index.anchors, base)}
+        # A qualified anchor may itself own a reached fragment-only ID.
+        %{index | anchors: Map.put_new(index.anchors, base, path)}
 
       is_nil(fragment) and URIUtil.base(id) != "" ->
         # The selected root can also occur inside the mounted context. Prefer
