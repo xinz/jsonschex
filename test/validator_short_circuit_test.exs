@@ -429,6 +429,43 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       assert_parity(if_then_else, %{"kind" => "b", "b_val" => "x"}, false)
     end
 
+    for {api, expected} <- [valid?: true, validate: :ok] do
+      @tag :performance
+      test "#{api}/2 collects full object coverage only once across dependentSchemas" do
+        [small, large] =
+          for n <- [128, 512] do
+            data = Map.new(1..n, &{Integer.to_string(&1), nil})
+            deps = Map.new(data, fn {key, _} -> {key, %{"additionalProperties" => true}} end)
+            {:ok, schema} = JSONSchex.compile(%{"dependentSchemas" => deps, "unevaluatedProperties" => false})
+            validation_reductions(schema, data, unquote(expected), &JSONSchex.unquote(api)/2)
+          end
+
+        assert large < 8 * small, "quadrupling keys and dependencies used #{large} vs #{small} reductions"
+      end
+    end
+
+    test "only saturated dependencies can skip an optional reference in a later anyOf" do
+      data = %{"a" => 1, "b" => 2}
+      # Follow the dependency iterator rather than assuming alphabetical order.
+      {first, _, iter} = :maps.next(:maps.iterator(data))
+      {second, _, _} = :maps.next(iter)
+      missing = %{"$ref" => "#/missing"}
+      optional = %{"anyOf" => [true, missing]}
+      full = %{"additionalProperties" => true}
+      partial = %{"properties" => %{first => true}}
+
+      for {coverage, child, expected} <- [{full, optional, true}, {partial, optional, false}, {full, missing, false}] do
+        {:ok, schema} =
+          JSONSchex.compile(%{
+            "dependentSchemas" => %{first => coverage, second => child},
+            "unevaluatedProperties" => true
+          })
+
+        assert JSONSchex.valid?(schema, data) == expected
+        assert {:error, [%{rule: :ref, context: %{input: "#/missing"}}]} = JSONSchex.validate(schema, data)
+      end
+    end
+
     test "dependentSchemas and legacy dependencies preserve evaluated keys and trigger isolation" do
       {:ok, dep_schema} =
         JSONSchex.compile(%{
@@ -1315,10 +1352,10 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
     validation_reductions(compiled, data, true)
   end
 
-  defp validation_reductions(compiled, data, expected) do
-    ^expected = JSONSchex.valid?(compiled, data)
+  defp validation_reductions(compiled, data, expected, validate \\ &JSONSchex.valid?/2) do
+    ^expected = validate.(compiled, data)
     {:reductions, before_count} = Process.info(self(), :reductions)
-    ^expected = JSONSchex.valid?(compiled, data)
+    ^expected = validate.(compiled, data)
     {:reductions, after_count} = Process.info(self(), :reductions)
     after_count - before_count
   end

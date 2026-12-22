@@ -109,6 +109,55 @@ defmodule JSONSchex.Test.ValidatorEvaluatedKeysMergeTest do
     assert evaluated == MapSet.new(["a", "b", "shared"])
   end
 
+  test "full dependentSchemas coverage does not skip assertions or leak into child finalizers" do
+    for keyword <- ["dependentSchemas", "dependencies"] do
+      {:ok, schema} =
+        JSONSchex.compile(%{
+          keyword => %{
+            "a" => %{"additionalProperties" => true},
+            "b" => %{"properties" => %{"a" => true, "b" => true}, "unevaluatedProperties" => false},
+            "c" => %{"required" => ["missing"]},
+            "d" => false
+          },
+          "unevaluatedProperties" => true
+        })
+
+      data = %{"a" => 1, "b" => 2}
+      assert :ok = JSONSchex.validate(schema, data)
+      assert JSONSchex.valid?(schema, data)
+
+      # Only the child's finalizer rejects this key, despite full parent coverage.
+      extra = Map.put(data, "extra", 3)
+      refute JSONSchex.valid?(schema, extra)
+      assert {:error, [%{rule: :unevaluatedProperties, path: ["extra"]}]} = JSONSchex.validate(schema, extra)
+
+      # Detailed validation must retain both failures and skip the absent "d".
+      both = Map.put(data, "c", 3)
+      refute JSONSchex.valid?(schema, both)
+      assert {:error, errors} = JSONSchex.validate(schema, both)
+      assert Enum.sort(Enum.map(errors, &{&1.rule, &1.path})) == [required: [], unevaluatedProperties: ["c"]]
+    end
+  end
+
+  test "overlapping dependentSchemas annotations must cover distinct keys before saturation" do
+    {:ok, schema} =
+      JSONSchex.compile(%{
+        "dependentSchemas" => %{
+          "a" => %{"properties" => %{"a" => true, "b" => true}},
+          "b" => %{"properties" => %{"b" => true}},
+          "c" => %{"properties" => %{"c" => true}}
+        },
+        "unevaluatedProperties" => false
+      })
+
+    data = %{"a" => 1, "b" => 2, "c" => 3}
+    assert :ok = JSONSchex.validate(schema, data)
+    assert JSONSchex.valid?(schema, data)
+    extra = Map.put(data, "other", 4)
+    refute JSONSchex.valid?(schema, extra)
+    assert {:error, [%{rule: :unevaluatedProperties, path: ["other"]}]} = JSONSchex.validate(schema, extra)
+  end
+
   test "schema-valued legacy dependencies unions triggered evaluated keys" do
     assert {:ok, schema} =
              JSONSchex.compile(%{
