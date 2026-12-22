@@ -36,7 +36,9 @@ defmodule JSONSchex.Compiler.Predicates.MultipleOf do
 
     @doc """
     Checks if `instance` is a multiple of `divisor`.
-    Uses `Decimal` for high precision.
+    Integer-valued floats use the exact integer they represent. Fractional
+    floats use `Decimal.from_float/1` so decimal inputs such as `0.3` and `0.1`
+    retain their decimal interpretation.
     """
     @spec valid?(number() | String.t() | D.t(), number() | String.t() | D.t()) :: boolean()
     def valid?(instance, divisor) do
@@ -54,7 +56,11 @@ defmodule JSONSchex.Compiler.Predicates.MultipleOf do
     # quotient is an integer avoids Decimal context rounding and quotient limits.
     defp exact_multiple?(%D{coef: coefficient_i, exp: exponent_i}, %D{coef: coefficient_d, exp: exponent_d}) do
       case exponent_i - exponent_d do
-        shift when shift >= 0 ->
+        # Equal scales cancel, so even a large integral float needs no factoring.
+        0 ->
+          rem(coefficient_i, coefficient_d) == 0
+
+        shift when shift > 0 ->
           remaining_divisor = div(coefficient_d, Integer.gcd(coefficient_i, coefficient_d))
           divides_power_of_ten?(remaining_divisor, shift)
 
@@ -97,7 +103,13 @@ defmodule JSONSchex.Compiler.Predicates.MultipleOf do
     defp to_decimal(%D{} = val), do: val
     defp to_decimal(val) when is_integer(val), do: D.new(val)
     defp to_decimal(val) when is_binary(val), do: D.new(val)
-    defp to_decimal(val) when is_float(val), do: D.from_float(val)
+
+    # The shortest decimal that round-trips to a float can name a different
+    # integer (e.g. 2^55 prints as 3.602879701896397e16).
+    defp to_decimal(val) when is_float(val) do
+      integer = trunc(val)
+      if val == integer, do: D.new(integer), else: D.from_float(val)
+    end
   else
     @doc """
     Checks if `instance` is a multiple of `divisor`.

@@ -10,6 +10,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `multipleOf` with the optional `decimal` dependency in Draft 7 and Draft 2020-12. Integer-valued floats now use the exact integer they represent as either the instance or the divisor, avoiding false matches and rejections for large values. Fractional floats such as `0.3` and `0.1` retain their decimal interpretation. ([#65](https://github.com/xinz/jsonschex/pull/65))
+
 Fix `JSONSchex.bundle_fragment/2` for Draft 7 when JSON Pointers cross an embedded `$id`. Bundling now resolves local resources and named anchors without calling the loader for them and preserves local references across redirects. Regenerate affected bundles from their original source documents. ([#62](https://github.com/xinz/jsonschex/pull/62))
 
 Fix `JSONSchex.bundle_fragment/2` for Draft 2020-12 when JSON Pointers cross an embedded `$id` inside instance values. Standalone bundles now preserve sibling and root references across redirects without changing the original values, preventing `ref_not_found` errors and incorrect validation under `not`. Regenerate affected bundles from their original source documents. ([#61](https://github.com/xinz/jsonschex/pull/61))
