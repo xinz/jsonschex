@@ -4,8 +4,7 @@
 
 ### Breaking Changes
 
-- In Draft 7 and Draft 2020-12, non-multiline `$` now matches only at the end of the input, not before a final LF. This affects `pattern`, `propertyNames`, and `patternProperties`, including rules that deny matching keys. Match optional line endings explicitly, rebuild cached schemas, and recompile modules that embed schemas or use `defvalidator`. See the [migration examples](guide/regex_validation.md#end-anchors-and-line-endings).
-
+- In Draft 7 and Draft 2020-12, non-multiline `$` now matches only at the end of the input, not before a final LF. This affects `pattern`, `propertyNames`, and `patternProperties`, including rules that deny matching keys. Match optional line endings explicitly, rebuild cached schemas, and recompile modules that embed schemas or use `defvalidator`. See the [migration examples](guide/regex_validation.md#end-anchors-and-line-endings). ([#64](https://github.com/xinz/jsonschex/pull/64))
 - Unresolved `$ref` and `$dynamicRef` targets now stop validation instead of counting as mismatches. `JSONSchex.validate/2` returns only the first resolution failure (`:ref` or `:dynamicRef`), even under `not`, `anyOf`, `oneOf`, or `if`. `JSONSchex.valid?/2` returns `false` on failures it encounters and still skips branches after short-circuiting. Fix missing targets or configure a loader instead of relying on resolution failures for branch selection. Recompile modules that use `defvalidator` when upgrading. ([#63](https://github.com/xinz/jsonschex/pull/63))
 - Removed `"JSONSchex.URIUtil.local_ref/1"`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
 
