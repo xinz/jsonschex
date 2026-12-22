@@ -181,6 +181,10 @@ defmodule JSONSchex do
   Returns `:ok` or `{:error, [Error.t()]}`. Use `JSONSchex.format_error/1` on
   individual errors to produce human-readable messages.
 
+  If a visited `$ref` or `$dynamicRef` cannot be resolved, validation stops and
+  returns only that `:ref` or `:dynamicRef` error. A mismatch against a resolved
+  target is an ordinary validation result and can still be inverted by `not`.
+
   ## Examples
 
       iex> {:ok, schema} = JSONSchex.compile(%{"type" => "integer"})
@@ -207,9 +211,10 @@ defmodule JSONSchex do
   matching branch in `anyOf` when no `unevaluatedProperties`/`unevaluatedItems`
   annotations are needed, or once every property of an object instance is already
   evaluated), avoiding error struct allocation when detailed diagnostics are not
-  needed. A regex engine error encountered during evaluation returns `false`;
-  branches skipped after the result is known are not checked for such errors. Use
-  `validate/2` when you need full diagnostics.
+  needed. A reference resolution or regex engine failure stops evaluation and
+  returns `false`. Skipped branches are not checked, so `valid?/2` can return
+  `true` even when `validate/2` reports a failure in a later `anyOf` branch.
+  Use `validate/2` when you need diagnostics.
 
   ## Examples
 

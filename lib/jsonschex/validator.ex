@@ -30,9 +30,9 @@ defmodule JSONSchex.Validator do
   @doc """
   Validates data against a compiled schema.
 
-  Regex engine errors abort validation with an `:indeterminate_pattern` error.
-  They are not ordinary schema mismatches and cannot be inverted or suppressed
-  by subschema combinators.
+  Reference resolution failures (`:ref`, `:dynamicRef`) and regex engine errors
+  (`:indeterminate_pattern`) abort validation. Only the first such error is
+  returned; subschema combinators cannot invert or suppress it.
 
   ## Examples
 
@@ -59,7 +59,7 @@ defmodule JSONSchex.Validator do
         {:error, flatten_and_format_errors(errors, data)}
     end
   catch
-    {Pattern, %Error{} = error} ->
+    {source, %Error{} = error} when source in [Pattern, Reference] ->
       {:error, [error]}
   end
 

@@ -22,12 +22,12 @@ defmodule JSONSchex.StaticCompiler do
       prefix: prefix,
       counter: 0,
       helpers: [],
-      may_abort_on_pattern?: false,
+      may_abort?: false,
       context: ValidationContext.from_root_schema(schema),
       context_helper: nil
     }
     {expr, final_state} = compile_schema(schema, var, state)
-    {expr, Enum.reverse(final_state.helpers), final_state.may_abort_on_pattern?}
+    {expr, Enum.reverse(final_state.helpers), final_state.may_abort?}
   end
 
   # --- Schema Node Compilation ---
@@ -356,7 +356,7 @@ defmodule JSONSchex.StaticCompiler do
     ast =
       if type == "string", do: check, else: quote(do: not is_binary(unquote(var)) or unquote(check))
 
-    {ast, %{state | may_abort_on_pattern?: true}}
+    {ast, %{state | may_abort?: true}}
   end
 
   defp compile_rule(%Rule{name: :format, params: format}, type, _schema, var, state) do
@@ -694,12 +694,11 @@ defmodule JSONSchex.StaticCompiler do
          _type,
          _schema,
          var,
-         state
+         %{may_abort?: prev_abort?} = state
        ) do
-    prev_abort? = state.may_abort_on_pattern?
-    {if_ast, state} = compile_schema(compiled_if, var, %{state | may_abort_on_pattern?: false})
-    if_may_abort? = state.may_abort_on_pattern?
-    state = %{state | may_abort_on_pattern?: prev_abort? or if_may_abort?}
+    {if_ast, state} = compile_schema(compiled_if, var, %{state | may_abort?: false})
+    if_may_abort? = state.may_abort?
+    state = %{state | may_abort?: prev_abort? or if_may_abort?}
 
     {then_ast, state} =
       if compiled_then != nil, do: compile_schema(compiled_then, var, state), else: {true, state}
@@ -803,8 +802,8 @@ defmodule JSONSchex.StaticCompiler do
         ShortCircuit.valid_entry?(unquote(Macro.escape(schema)), unquote(var), unquote(context_helper)())
       end
 
-    # An interpreted rule (including a runtime reference target) can run PCRE.
-    {ast, %{state | may_abort_on_pattern?: true}}
+    # Interpreted rules can resolve references or run PCRE at runtime.
+    {ast, %{state | may_abort?: true}}
   end
 
   # Embed the scope once, not once per fallback expression. Fully specialized

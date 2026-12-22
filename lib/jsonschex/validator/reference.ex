@@ -11,7 +11,7 @@ defmodule JSONSchex.Validator.Reference do
   alias JSONSchex.ResourceContext
   alias JSONSchex.Draft202012.Schemas, as: Draft202012Schemas
   alias JSONSchex.Draft7.Schemas, as: Draft7Schemas
-  alias JSONSchex.Types.{ErrorContext, Schema, ValidationContext}
+  alias JSONSchex.Types.{Error, ErrorContext, Schema, ValidationContext}
 
   @empty_mapset MapSet.new()
 
@@ -21,7 +21,7 @@ defmodule JSONSchex.Validator.Reference do
           resolved_uri: String.t() | nil
         }
   @type validation_context :: {list(), MapSet.t() | nil, ValidationContext.t()}
-  @type validation_result :: {:ok, MapSet.t() | nil} | {:error, list() | ErrorContext.t()}
+  @type validation_result :: {:ok, MapSet.t() | nil} | {:error, list()}
 
   @compile {:inline, context_for_registered_target: 2}
 
@@ -45,8 +45,8 @@ defmodule JSONSchex.Validator.Reference do
       {:ok, schema, target_context} ->
         validate_resolved_target(schema, data, path, target_context, evaluated)
 
-      {:error, _} = error ->
-        error
+      {:error, context} ->
+        abort_resolution(:dynamicRef, context, path, data)
     end
   end
 
@@ -114,8 +114,8 @@ defmodule JSONSchex.Validator.Reference do
       {:ok, schema, target_context} ->
         validate_resolved_target(schema, data, path, target_context, evaluated)
 
-      {:error, _} = error ->
-        error
+      {:error, context} ->
+        abort_resolution(:ref, context, path, data)
     end
   end
 
@@ -132,9 +132,15 @@ defmodule JSONSchex.Validator.Reference do
       {:ok, schema, target_context} ->
         validate_resolved_target(schema, data, path, target_context, evaluated)
 
-      {:error, _} = error ->
-        error
+      {:error, context} ->
+        abort_resolution(:ref, context, path, data)
     end
+  end
+
+  # Only resolution failures abort. A resolved target can still return ordinary
+  # validation errors that a combinator is allowed to invert or discard.
+  defp abort_resolution(rule, context, path, data) do
+    throw({__MODULE__, %Error{rule: rule, context: context, path: path, value: data}})
   end
 
   # Target schemas evaluate with an isolated annotation scope (Draft 2020-12):
