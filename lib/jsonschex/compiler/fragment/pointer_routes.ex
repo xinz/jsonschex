@@ -83,12 +83,12 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
     index_ref(acc, ref, parent, id)
   end
 
-  defp index_refs(raw, parent, id, acc) when is_map(raw) do
-    base = ResourceContext.reference_base(raw, parent, acc.draft)
+  defp index_refs(raw, parent, id, %{draft: draft} = acc) when is_map(raw) do
+    base = ResourceContext.reference_base(raw, parent, draft)
     acc = if URIUtil.same_base?(parent, base), do: acc, else: depend_on(acc, base, id)
 
     acc =
-      if acc.draft == "draft2020_12" do
+      if draft == "draft2020_12" do
         acc |> index_ref(raw["$ref"], base, id) |> index_ref(raw["$dynamicRef"], base, id)
       else
         acc

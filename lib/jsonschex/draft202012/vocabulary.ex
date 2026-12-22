@@ -67,6 +67,9 @@ defmodule JSONSchex.Draft202012.Vocabulary do
   @doc "Returns the format-assertion vocabulary URI."
   def format_assertion(), do: @vocab_format_assertion
 
+  @doc "Returns the meta-data vocabulary URI."
+  def metadata(), do: @vocab_meta_data
+
   @doc """
   Returns the vocabulary URI for a given JSON Schema keyword, or `nil` if unknown.
   """

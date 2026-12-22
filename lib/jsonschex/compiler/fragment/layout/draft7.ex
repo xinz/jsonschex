@@ -48,7 +48,8 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   defp add_resource(moves, uri, raw, entry, mode) do
     # Even an unconstrained root needs a distinct target to avoid re-entering the entry.
     case displaced_keys(raw, entry, mode) do
-      [] when mode != :nested_with_root -> moves
+      [] when mode != :nested_with_root ->
+        moves
       keys ->
         move = %{slot: [ReferenceRewrite.storage_key(raw, entry)], keys: keys, root?: mode == :nested_with_root}
         Map.put(moves, URIUtil.resource_base(uri), move)
@@ -61,11 +62,17 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   # rewritten $ref) run in the same slot without applying its $id twice.
   defp displaced_keys(raw, _entry, :resource) when not is_map_key(raw, "$ref"), do: []
   defp displaced_keys(raw, entry, mode) do
-    Enum.filter(Map.keys(raw), fn
-      key when key in ["$schema", "$id"] -> false
-      "$ref" -> mode == :nested_with_root
-      "definitions" -> Map.has_key?(raw, "$ref") or Map.has_key?(entry, "definitions")
-      key -> Dialect.keyword?(key) or (mode != :resource and Map.has_key?(entry, key))
+    raw
+    |> Map.keys()
+    |> Enum.filter(fn
+      key when key in ["$schema", "$id"] ->
+        false
+      "$ref" ->
+        mode == :nested_with_root
+      "definitions" ->
+        Map.has_key?(raw, "$ref") or Map.has_key?(entry, "definitions")
+      key ->
+        Dialect.keyword?(key) or (mode != :resource and Map.has_key?(entry, key))
     end)
   end
 

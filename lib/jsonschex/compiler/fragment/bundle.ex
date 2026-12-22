@@ -861,7 +861,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         else: state
 
     cond do
-      URIUtil.base(id) == "" or URIUtil.same_base?(uri, parent) -> state
+      URIUtil.base(id) == "" or URIUtil.same_base?(uri, parent) ->
+        state
       is_nil(fragment) ->
         {state, _} = index_draft7_root(state, id, uri, raw, parent, :pointer)
         state
@@ -987,11 +988,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       base = ReferenceAddress.redirected_base(base, fragment, graph.base_aliases, graph)
 
       cond do
-        not Map.has_key?(graph.resource_roots, base) or Map.has_key?(graph.external_resources, base) -> acc
-        is_nil(fragment) -> Map.put(acc, base, :root)
-        acc[base] == :root -> acc
-        URIUtil.pointer_fragment?(fragment) -> Map.put(acc, base, :pointer)
-        true -> Map.put_new(acc, base, :anchor)
+        Map.has_key?(graph.resource_roots, base) == false or Map.has_key?(graph.external_resources, base) ->
+          acc
+        is_nil(fragment) ->
+          Map.put(acc, base, :root)
+        acc[base] == :root ->
+          acc
+        URIUtil.pointer_fragment?(fragment) ->
+          Map.put(acc, base, :pointer)
+        true ->
+          Map.put_new(acc, base, :anchor)
       end
     end)
   end
