@@ -3,6 +3,48 @@ defmodule JSONSchex.Formats.RegressionTest do
 
   alias JSONSchex.Formats
   alias JSONSchex.Formats.URITemplate
+  alias JSONSchex.Types.{Error, ErrorContext}
+
+  for {format, valid} <- [
+        {"ipv6", "::"},
+        {"uri", "https://example.org/%FF"},
+        {"uri-reference", "/%C3%A9"},
+        {"iri", "https://例.test/路径"},
+        {"iri-reference", "/café"},
+        {"uri-template", "/用户/{id}"},
+        {"regex", "^[é中]+$"}
+      ] do
+    test "#{format} rejects malformed UTF-8 without raising" do
+      format = unquote(format)
+      valid = unquote(valid)
+      invalid = [<<0xFF, 0xFE>>, <<0xE2, 0x82>>, valid <> <<0x80>>, valid <> <<0xF0, 0x9F>>]
+
+      assert Formats.valid?(format, valid)
+      assert :ok = Formats.validate(format, valid)
+      for value <- invalid do
+        refute Formats.valid?(format, value)
+        assert {:error, %ErrorContext{contrast: ^format, input: ^value}} = Formats.validate(format, value)
+      end
+
+      for draft <- ["draft7", "draft2020_12"] do
+        {:ok, schema} = JSONSchex.compile(%{"format" => format}, draft: draft, format_assertion: true)
+        assert JSONSchex.valid?(schema, valid)
+        assert :ok = JSONSchex.validate(schema, valid)
+
+        for value <- invalid do
+          refute JSONSchex.valid?(schema, value)
+          assert {:error, [%Error{rule: :format, path: [], value: ^value, context: context}]} =
+                   JSONSchex.validate(schema, value)
+          assert %ErrorContext{contrast: ^format, input: ^value} = context
+        end
+      end
+    end
+  end
+
+  test "invalid UTF-8 inside regex classes and URI template expressions is rejected" do
+    refute Formats.valid?("regex", "[" <> <<0xFF>> <> "]")
+    refute Formats.valid?("uri-template", "{?" <> <<0xFF>> <> "}")
+  end
 
   test "regex format follows ECMA-262 rather than PCRE extensions" do
     for pattern <- ["(?<n>a)\\k<n>", "(?<=a+)b", "[]", "[^]", "\\cA"] do
