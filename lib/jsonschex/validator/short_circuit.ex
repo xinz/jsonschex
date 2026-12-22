@@ -3,10 +3,9 @@ defmodule JSONSchex.Validator.ShortCircuit do
   # Short-circuiting boolean validation engine.
   #
   # Avoids allocating `%Error{}`, `%ErrorContext{}`, and `path` lists across all
-  # schema nodes. Nodes with `needs_evaluated_annotations: false` run in zero-
-  # allocation boolean mode (`valid_entry?/3`). Nodes with
-  # `needs_evaluated_annotations: true` collect Draft 2020-12 annotations
-  # bottom-up via `eval_entry/3`. Maps track individual keys and indices;
+  # schema nodes. `valid_entry?/3` starts collecting annotations only for an
+  # applicable finalizer. Same-location children can also be asked directly
+  # for annotations via `eval_entry/3`. Maps track individual keys and indices;
   # arrays can also use `{:items_from, start, map}` for a covered suffix or
   # `:all_items` for full coverage. Child locations and remaining assertions
   # on fully covered objects or arrays run in boolean mode.
@@ -18,6 +17,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   alias JSONSchex.PredefinedPattern
   alias JSONSchex.Types.{Error, Rule, Schema, ValidationContext}
   alias JSONSchex.Validator.{Keywords, Pattern, Reference}
+  require Schema
 
   @pure_assertion_rules [
     :boolean_schema,
@@ -60,7 +60,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
   # also propagate a detailed error through this boolean path.
   @spec valid_entry?(Schema.t(), term(), ValidationContext.t() | Schema.t()) :: boolean()
   def valid_entry?(%Schema{needs_evaluated_annotations: true} = schema, data, ctx)
-      when is_map(data) or is_list(data) do
+      when Schema.matches_annotation_target(schema, data) do
     match?({:ok, _}, eval_entry(schema, data, ctx))
   end
 
@@ -438,7 +438,7 @@ defmodule JSONSchex.Validator.ShortCircuit do
     Keywords.validate_content_assertion(data, media_type, encoding, []) == :ok
   end
 
-  # Scalar fast path: unevaluated* rules are no-ops for non-matching JSON types.
+  # Finalizers are no-ops for non-matching instance types.
   defp check_rule(:unevaluatedProperties, _params, data, _ctx) when not is_map(data), do: true
   defp check_rule(:unevaluatedItems, _params, data, _ctx) when not is_list(data), do: true
 

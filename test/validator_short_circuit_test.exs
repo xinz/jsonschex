@@ -4,6 +4,7 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
   test "compiler sets needs_evaluated_annotations statically" do
     {:ok, plain} = JSONSchex.compile(%{"type" => "object", "properties" => %{"a" => %{"type" => "integer"}}})
     refute plain.needs_evaluated_annotations
+    assert plain.annotation_target == nil
 
     {:ok, with_uneval_props} =
       JSONSchex.compile(%{
@@ -15,6 +16,7 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       })
 
     assert with_uneval_props.needs_evaluated_annotations
+    assert with_uneval_props.annotation_target == :object
 
     {:ok, with_uneval_items} =
       JSONSchex.compile(%{
@@ -23,6 +25,95 @@ defmodule JSONSchex.Validator.ShortCircuitTest do
       })
 
     assert with_uneval_items.needs_evaluated_annotations
+    assert with_uneval_items.annotation_target == :array
+
+    both = %{"unevaluatedProperties" => false, "unevaluatedItems" => false}
+    {:ok, schema} = JSONSchex.compile(both)
+    assert schema.annotation_target == :both
+    {:ok, draft7} = JSONSchex.compile(both, draft: "draft7")
+    refute draft7.needs_evaluated_annotations
+    assert draft7.annotation_target == nil
+  end
+
+  describe "instance-specific annotation tracking" do
+    test "older embedded schemas without an annotation target still enforce finalizers" do
+      for {keyword, data} <- [{"unevaluatedProperties", %{"a" => 1}}, {"unevaluatedItems", [1]}] do
+        {:ok, schema} = JSONSchex.compile(%{keyword => false})
+        legacy = Map.delete(schema, :annotation_target)
+        refute JSONSchex.valid?(legacy, data)
+        assert JSONSchex.validate(legacy, data) == JSONSchex.validate(schema, data)
+      end
+    end
+
+    test "only applicable finalizers keep anyOf searching for annotations" do
+      for {data, applicable, unrelated} <- [
+            {[1], "unevaluatedItems", "unevaluatedProperties"},
+            {%{"a" => 1}, "unevaluatedProperties", "unevaluatedItems"}
+          ] do
+        raw = %{"anyOf" => [true, %{"$ref" => "#/missing"}], unrelated => false}
+
+        for {doc, expected} <- [{raw, true}, {Map.put(raw, applicable, true), false}],
+            wrapper <- [doc, %{"$defs" => %{"node" => doc}, "$ref" => "#/$defs/node"}] do
+          {:ok, schema} = JSONSchex.compile(wrapper)
+          assert JSONSchex.valid?(schema, data) == expected
+          assert {:error, [%{rule: :ref, context: %{input: "#/missing"}}]} = JSONSchex.validate(schema, data)
+        end
+      end
+    end
+
+    test "same-location children contribute annotations even when their own finalizer is unrelated" do
+      for {child, finalizer, covered, gap} <- [
+            {%{"prefixItems" => [true], "unevaluatedProperties" => false}, "unevaluatedItems", [1], [1, 2]},
+            {%{"properties" => %{"a" => true}, "unevaluatedItems" => false}, "unevaluatedProperties",
+             %{"a" => 1}, %{"a" => 1, "b" => 2}}
+          ], keyword <- ["allOf", "anyOf"], branch <- [child, %{"$ref" => "#/$defs/node"}] do
+        raw = %{"$defs" => %{"node" => child}, keyword => [branch], finalizer => false}
+        {:ok, schema} = JSONSchex.compile(raw)
+        assert_parity(schema, covered, true)
+        assert_parity(schema, gap, false)
+      end
+    end
+
+    test "both finalizers apply independently at a child location" do
+      child = %{
+        "properties" => %{"a" => true}, "prefixItems" => [true],
+        "unevaluatedProperties" => false, "unevaluatedItems" => false
+      }
+      {:ok, schema} = JSONSchex.compile(%{"properties" => %{"nested" => child}})
+
+      for value <- [%{"a" => 1}, [1], 1], do: assert_parity(schema, %{"nested" => value}, true)
+      for {value, rule, key} <- [{%{"b" => 1}, :unevaluatedProperties, "b"}, {[1, 2], :unevaluatedItems, 1}] do
+        data = %{"nested" => value}
+        refute JSONSchex.valid?(schema, data)
+        assert {:error, [%{rule: ^rule, path: [^key, "nested"]}]} = JSONSchex.validate(schema, data)
+      end
+    end
+
+    @tag :performance
+    test "unevaluatedProperties does not force contains to scan an array after the first match" do
+      [small, large] =
+        for n <- [128, 512] do
+          data = List.duplicate([nil, "s"], div(n, 2)) |> List.flatten()
+          branches = List.duplicate(%{"contains" => %{"type" => "null"}}, n)
+          {:ok, schema} = JSONSchex.compile(%{"allOf" => branches, "unevaluatedProperties" => false})
+          validation_reductions(schema, data, true)
+        end
+
+      assert large < 8 * small, "quadrupling items and branches used #{large} vs #{small} reductions"
+    end
+
+    @tag :performance
+    test "unevaluatedItems does not force detailed validation to collect object keys" do
+      [small, large] =
+        for n <- [128, 512] do
+          data = Map.new(1..n, &{Integer.to_string(&1), nil})
+          branches = List.duplicate(%{"additionalProperties" => true}, n)
+          {:ok, schema} = JSONSchex.compile(%{"allOf" => branches, "unevaluatedItems" => false})
+          validation_reductions(schema, data, :ok, &JSONSchex.validate/2)
+        end
+
+      assert large < 8 * small, "quadrupling keys and branches used #{large} vs #{small} reductions"
+    end
   end
 
   test "valid?/2 preserves unevaluatedProperties annotations across multiple matching anyOf branches" do

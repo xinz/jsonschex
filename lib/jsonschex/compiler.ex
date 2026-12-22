@@ -677,7 +677,7 @@ defmodule JSONSchex.Compiler do
       end
 
     with {:ok, compiled_defs, local_refs} <- compile_local_defs(effective_schema, base, vocabs, ctx),
-         {:ok, rules, needs_evaluated_annotations} <-
+         {:ok, rules, annotation_target} <-
            compile_standard_keywords(effective_schema, base, vocabs, ctx, ref_rule) do
       {:ok,
        %Schema{
@@ -693,7 +693,8 @@ defmodule JSONSchex.Compiler do
          format_assertion: ctx.format_assertion,
          content_assertion: ctx.content_assertion,
          draft: ctx.draft,
-         needs_evaluated_annotations: needs_evaluated_annotations,
+         needs_evaluated_annotations: annotation_target != nil,
+         annotation_target: annotation_target,
          # Runtime dispatch flag: true only when entering this node alters the active URI scope.
          needs_scope_update: base != parent_base
        }}
@@ -790,16 +791,15 @@ defmodule JSONSchex.Compiler do
            compile_unevaluted("unevaluatedProperties", uneval_props, base, vocabs, ctx),
          {:ok, items_rule} <-
            compile_unevaluted("unevaluatedItems", uneval_items, base, vocabs, ctx) do
-      finalizers =
+      {finalizers, target} =
         case {props_rule, items_rule} do
-          {nil, nil} -> []
-          {p, nil} -> [p]
-          {nil, i} -> [i]
-          {p, i} -> [p, i]
+          {nil, nil} -> {[], nil}
+          {p, nil} -> {[p], :object}
+          {nil, i} -> {[i], :array}
+          {p, i} -> {[p, i], :both}
         end
 
-      rules = order_rules(base_rules, ref_rule, finalizers)
-      {:ok, rules, finalizers != []}
+      {:ok, order_rules(base_rules, ref_rule, finalizers), target}
     end
   end
 

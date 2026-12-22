@@ -87,6 +87,11 @@ defmodule JSONSchex.Test.StaticValidatorTest do
       "unevaluatedProperties" => false
     }
 
+    JSONSchex.Schema.defvalidator :validate_array_annotations, %{
+      "anyOf" => [true, %{"$ref" => "#/missing"}],
+      "unevaluatedItems" => false
+    }
+
     JSONSchex.Schema.defvalidator :validate_numeric_enum, %{
       "enum" => [1, "two", true]
     }
@@ -230,6 +235,16 @@ defmodule JSONSchex.Test.StaticValidatorTest do
     assert :ok == SampleValidators.validate_hybrid_uneval(%{"a" => 1, "b" => "ok"})
     assert {:error, [%{rule: :unevaluatedProperties, path: ["c"]}]} =
              SampleValidators.validate_hybrid_uneval(%{"a" => 1, "b" => "ok", "c" => true})
+  end
+
+  test "generated predicates only collect annotations for matching instance types" do
+    assert SampleValidators.validate_array_annotations?(%{"a" => 1})
+    refute SampleValidators.validate_array_annotations?([1])
+
+    for data <- [%{"a" => 1}, [1]] do
+      assert {:error, [%{rule: :ref, context: %{input: "#/missing"}}]} =
+               SampleValidators.validate_array_annotations(data)
+    end
   end
 
   test "numeric enum preserves JSON numeric equality (1 == 1.0)" do

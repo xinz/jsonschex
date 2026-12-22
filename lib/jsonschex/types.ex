@@ -20,11 +20,21 @@ defmodule JSONSchex.Types do
     the selected node's own `$dynamicAnchor` name, independently of its owning
     resource.
 
-    The `needs_*` boolean fields (`needs_evaluated_annotations` and
-    `needs_scope_update`) are compiler-computed runtime dispatch flags rather
-    than JSON Schema metadata: they indicate whether entering this node at
-    validation time must track evaluated annotations or update the active
-    validation scope (for example, when crossing a `$id` boundary).
+    The compiler sets `needs_evaluated_annotations` when this node has an
+    `unevaluated*` rule. `annotation_target` identifies which instance types
+    require annotation tracking for this node's own rules:
+
+    - `:object` — Only `unevaluatedProperties` is compiled, applying to objects.
+    - `:array` — Only `unevaluatedItems` is compiled, applying to arrays.
+    - `:both` — Both `unevaluatedProperties` and `unevaluatedItems` are compiled.
+      The former applies only to objects and the latter only to arrays.
+    - `nil` — Neither keyword is compiled.
+
+    A parent can still request annotations from a child at the same instance
+    location, regardless of the child's `annotation_target`.
+
+    `needs_scope_update` indicates a change of validation scope, for example
+    when crossing a `$id` boundary.
     """
     @type t :: %__MODULE__{
             rules: list(JSONSchex.Types.Rule.t()),
@@ -48,6 +58,7 @@ defmodule JSONSchex.Types do
             draft: String.t(),
             # Compiler-computed runtime dispatch flags (not JSON Schema metadata)
             needs_evaluated_annotations: boolean(),
+            annotation_target: :object | :array | :both | nil,
             needs_scope_update: boolean()
           }
     defstruct [
@@ -65,8 +76,18 @@ defmodule JSONSchex.Types do
       content_assertion: false,
       draft: "draft2020_12",
       needs_evaluated_annotations: false,
+      annotation_target: nil,
       needs_scope_update: false
     ]
+
+    # Called only for nodes with finalizers. Older embedded schemas without a
+    # target retain the conservative behavior for both container types.
+    @doc false
+    defguard matches_annotation_target(schema, data)
+             when (is_map(data) and
+                     (not is_map_key(schema, :annotation_target) or schema.annotation_target != :array)) or
+                    (is_list(data) and
+                       (not is_map_key(schema, :annotation_target) or schema.annotation_target != :object))
   end
 
   defmodule ValidationContext do
