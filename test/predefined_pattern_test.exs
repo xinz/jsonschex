@@ -108,6 +108,77 @@ defmodule JSONSchex.PredefinedPatternTest do
     end
   end
 
+  # These expectations are independent of the compiled regex: both paths used
+  # to accept a final LF that the pattern did not consume.
+  for draft <- ["draft7", "draft2020_12"] do
+    test "#{draft} requires a strict end for optimized and fallback patterns" do
+      for {source, value} <- [
+            {"^$", ""}, {"^ok$", "ok"}, {"^(ok|no)$", "no"}, {"ok$", "xok"},
+            {"^[0-9]{4}$", "1234"}, {"^[0-9]+$", "12"}, {"^x[0-9]{2}$", "x42"},
+            {"^o+k$", "ook"}, {~S"^ok\$$", "ok$"}, {"^ok[$]$", "ok$"}
+          ] do
+        assert {:ok, schema} = JSONSchex.compile(%{"pattern" => source}, draft: unquote(draft))
+        assert :ok = JSONSchex.validate(schema, value)
+        assert JSONSchex.valid?(schema, value)
+
+        for ending <- ["\n", "\r\n", "\r", "\u2028", "\u2029", "\n\n"] do
+          input = value <> ending
+          assert {:error, [%{rule: :pattern, path: [], value: ^input}]} = JSONSchex.validate(schema, input)
+          refute JSONSchex.valid?(schema, input)
+        end
+      end
+    end
+
+    test "#{draft} classifies the entire property name for both allow and deny rules" do
+      for source <- ["^ok$", "^o+k$"] do
+        opts = [draft: unquote(draft)]
+        {:ok, names} = JSONSchex.compile(%{"propertyNames" => %{"pattern" => source}}, opts)
+        {:ok, allow} = JSONSchex.compile(%{"patternProperties" => %{source => true}, "additionalProperties" => false}, opts)
+        {:ok, deny} = JSONSchex.compile(%{"patternProperties" => %{source => false}}, opts)
+        assert JSONSchex.valid?(names, %{"ok" => 1})
+        assert JSONSchex.valid?(allow, %{"ok" => 1})
+        refute JSONSchex.valid?(deny, %{"ok" => 1})
+
+        for key <- ["ok\n", "ok\r\n"] do
+          data = %{key => 1}
+          assert {:error, [%{rule: :pattern, path: [^key]}]} = JSONSchex.validate(names, data)
+          assert {:error, [%{rule: :boolean_schema, path: [^key]}]} = JSONSchex.validate(allow, data)
+          assert :ok = JSONSchex.validate(deny, data)
+          refute JSONSchex.valid?(names, data)
+          refute JSONSchex.valid?(allow, data)
+          assert JSONSchex.valid?(deny, data)
+        end
+      end
+    end
+  end
+
+  test "a nonmatching key with a final LF remains unevaluated" do
+    for source <- ["^ok$", "^o+k$"] do
+      doc = %{"patternProperties" => %{source => true}, "unevaluatedProperties" => false}
+      {:ok, schema} = JSONSchex.compile(doc)
+      data = %{"ok" => 1, "ok\n" => 2}
+      assert {:error, [%{rule: :unevaluatedProperties, path: ["ok\n"]}]} = JSONSchex.validate(schema, data)
+      refute JSONSchex.valid?(schema, data)
+    end
+  end
+
+  @key_rules %{"patternProperties" => %{"^ok$" => true, "^a+b$" => true}, "additionalProperties" => false}
+  JSONSchex.Schema.defvalidator :strict7, Map.put(@key_rules, "pattern", "^[0-9]{4}$"), draft: "draft7"
+  JSONSchex.Schema.defvalidator :strict2020, Map.put(@key_rules, "pattern", "^o+k$")
+
+  test "generated predicates and diagnostics use strict string and property anchors" do
+    for {predicate, validate, value} <- [{&strict7?/1, &strict7/1, "1234"}, {&strict2020?/1, &strict2020/1, "ook"}] do
+      for input <- [value, %{"ok" => 1}, %{"aab" => 1}] do
+        assert predicate.(input)
+        assert :ok = validate.(input)
+      end
+      for ending <- ["\n", "\r\n"], input <- [value <> ending, %{"ok" <> ending => 1}, %{"aab" <> ending => 1}] do
+        refute predicate.(input)
+        assert {:error, [_]} = validate.(input)
+      end
+    end
+  end
+
   test "predefined matchers agree with the compiled regex" do
     patterns =
       Enum.map(@predefined_patterns, &elem(&1, 1)) ++

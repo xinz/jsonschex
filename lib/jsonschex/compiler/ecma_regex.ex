@@ -104,9 +104,11 @@ defmodule JSONSchex.Compiler.ECMARegex do
                                     ~S"\x{FF00}-\x{10FFFF}\d"
 
   def compile(pattern) do
+    # ECMA-262 permits non-multiline `$` only at the actual end of the input,
+    # not before a final LF as PCRE does by default.
     pattern
     |> translate_ecma_pattern(false, <<>>)
-    |> Regex.compile([:unicode])
+    |> Regex.compile([:unicode, :dollar_endonly])
   end
 
   defp translate_ecma_pattern(<<>>, _in_class, acc), do: acc

@@ -63,22 +63,8 @@ defmodule JSONSchex.PredefinedPattern do
 
   @doc "Matches a binary against a descriptor returned by `compile/1`."
   @spec match?(matcher(), binary()) :: boolean()
-  def match?({:exact, literal}, literal) when is_binary(literal), do: true
-  def match?({:exact, literal}, subject) when is_binary(subject) do
-    byte_size(subject) == byte_size(literal) + 1 and
-      :binary.last(subject) == ?\n and
-      binary_part(subject, 0, byte_size(literal)) == literal
-  end
-
-  def match?({:exact_any, set}, subject) when is_binary(subject) and is_map_key(set, subject),
-    do: true
-
-  def match?({:exact_any, set}, subject) when is_binary(subject) do
-    len = byte_size(subject)
-
-    len > 0 and :binary.last(subject) == ?\n and
-      is_map_key(set, binary_part(subject, 0, len - 1))
-  end
+  def match?({:exact, literal}, subject) when is_binary(subject), do: subject == literal
+  def match?({:exact_any, set}, subject) when is_binary(subject), do: is_map_key(set, subject)
 
   def match?({:prefix, <<b>>}, <<b, _::binary>>), do: true
   def match?({:prefix, <<_>>}, subject) when is_binary(subject), do: false
@@ -94,10 +80,7 @@ defmodule JSONSchex.PredefinedPattern do
     len = byte_size(subject)
     slen = byte_size(suffix)
 
-    (len >= slen and binary_part(subject, len - slen, slen) == suffix) or
-      (len > slen and
-         :binary.last(subject) == ?\n and
-         binary_part(subject, len - slen - 1, slen) == suffix)
+    len >= slen and binary_part(subject, len - slen, slen) == suffix
   end
 
   def match?({:contains, ""}, subject) when is_binary(subject), do: true
@@ -106,31 +89,17 @@ defmodule JSONSchex.PredefinedPattern do
     do: :binary.match(subject, literal) != :nomatch
 
   def match?({:ascii_class, class, min, :infinity}, subject) when is_binary(subject) do
-    {len, body} = strip_trailing_newline(subject)
-    len >= min and match_class_all?(body, class)
+    byte_size(subject) >= min and match_class_all?(subject, class)
   end
 
   def match?({:ascii_class, class, min, max}, subject) when is_binary(subject) do
-    {len, body} = strip_trailing_newline(subject)
-    len >= min and len <= max and match_class_all?(body, class)
+    len = byte_size(subject)
+    len >= min and len <= max and match_class_all?(subject, class)
   end
 
   def match?({:anchored_seq, min_len, max_len, steps}, subject) when is_binary(subject) do
-    {len, body} = strip_trailing_newline(subject)
-    len >= min_len and len <= max_len and match_seq_cont(steps, body, [])
-  end
-
-  @compile {:inline, strip_trailing_newline: 1}
-  defp strip_trailing_newline(<<>>), do: {0, <<>>}
-
-  defp strip_trailing_newline(subject) do
     len = byte_size(subject)
-
-    if :binary.last(subject) == ?\n do
-      {len - 1, binary_part(subject, 0, len - 1)}
-    else
-      {len, subject}
-    end
+    len >= min_len and len <= max_len and match_seq_cont(steps, subject, [])
   end
 
   # --- ASCII character-class matching ---

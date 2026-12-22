@@ -4,6 +4,8 @@
 
 ### Breaking Changes
 
+- In Draft 7 and Draft 2020-12, non-multiline `$` now matches only at the end of the input, not before a final LF. This affects `pattern`, `propertyNames`, and `patternProperties`, including rules that deny matching keys. Match optional line endings explicitly, rebuild cached schemas, and recompile modules that embed schemas or use `defvalidator`. See the [migration examples](guide/regex_validation.md#end-anchors-and-line-endings).
+
 - Unresolved `$ref` and `$dynamicRef` targets now stop validation instead of counting as mismatches. `JSONSchex.validate/2` returns only the first resolution failure (`:ref` or `:dynamicRef`), even under `not`, `anyOf`, `oneOf`, or `if`. `JSONSchex.valid?/2` returns `false` on failures it encounters and still skips branches after short-circuiting. Fix missing targets or configure a loader instead of relying on resolution failures for branch selection. Recompile modules that use `defvalidator` when upgrading. ([#63](https://github.com/xinz/jsonschex/pull/63))
 - Removed `"JSONSchex.URIUtil.local_ref/1"`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead.
 
@@ -95,7 +97,7 @@ Flatten local `$ref`/`$dynamicRef` resolution hot paths, add O(1) resource owner
 
 Extend `JSONSchex.PredefinedPattern` binary matchers and wire them into `patternProperties` and `additionalProperties` across both `JSONSchex.valid?/2` and `JSONSchex.validate/2`. ([#24](https://github.com/xinz/jsonschex/pull/24))
 
-  * Extend `JSONSchex.PredefinedPattern` with head-matched exact literals, 1-byte/2-byte binary prefix fast paths, anchored literal alternations (`^(a|b)$` / `^(?:a|b)$`), and bounded anchored ASCII sequences (such as `^[1-5](?:[0-9]{2}|XX)$` and fixed-width date/UUID shapes), transparently falling back to PCRE `%Regex{}` outside supported shapes or bounds while preserving trailing-newline and non-binary guard semantics.
+  * Extend `JSONSchex.PredefinedPattern` with head-matched exact literals, 1-byte/2-byte binary prefix fast paths, anchored literal alternations (`^(a|b)$` / `^(?:a|b)$`), and bounded anchored ASCII sequences (such as `^[1-5](?:[0-9]{2}|XX)$` and fixed-width date/UUID shapes), transparently falling back to PCRE `%Regex{}` outside supported shapes or bounds while preserving non-binary guard semantics.
   * Attach optional predefined matchers when compiling `patternProperties` and `additionalProperties` in `JSONSchex.Compiler` (sharing compiled regexes and matchers across siblings while keeping `%Regex{}` identity), dispatch them across `JSONSchex.valid?/2` and `JSONSchex.Validator.Keywords`, and safely skip predefined `true`- subschema `patternProperties` entries when annotations are unused while preserving `:indeterminate_pattern` aborts for PCRE regexes.
 
 Add an evaluated-keys short-circuit path for `JSONSchex.valid?/2`, fix Draft 2020-12 bottom-up annotation scoping, and fix `$id`-rooted `#/$defs/...` reference cache misses. ([#23](https://github.com/xinz/jsonschex/pull/23))
