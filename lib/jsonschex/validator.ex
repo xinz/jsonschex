@@ -497,32 +497,30 @@ defmodule JSONSchex.Validator do
     end
   end
 
-  defp sibling_pattern_rules(rules) do
-    Enum.reduce_while(rules, {nil, nil}, fn
-      %Rule{name: :patternProperties} = rule, {nil, additional_rule} ->
-        {:cont, {rule, additional_rule}}
+  # Even an adjacent pair must be unique in the remaining rules.
+  defp sibling_pattern_rules([%Rule{name: :patternProperties} = p, %Rule{name: :additionalProperties} = a | tail]),
+    do: sibling_pattern_rules(tail, p, a)
 
-      %Rule{name: :patternProperties}, _ ->
-        # Duplicated
-        {:halt, nil}
+  defp sibling_pattern_rules([%Rule{name: :additionalProperties} = a, %Rule{name: :patternProperties} = p | tail]),
+    do: sibling_pattern_rules(tail, p, a)
 
-      %Rule{name: :additionalProperties} = rule, {pattern_rule, nil} ->
-        {:cont, {pattern_rule, rule}}
+  defp sibling_pattern_rules(rules), do: sibling_pattern_rules(rules, nil, nil)
 
-      %Rule{name: :additionalProperties}, _ ->
-        # Duplicated
-        {:halt, nil}
+  defp sibling_pattern_rules([%Rule{name: :patternProperties} = rule | rest], nil, additional),
+    do: sibling_pattern_rules(rest, rule, additional)
 
-      _rule, acc ->
-        {:cont, acc}
-    end)
-    |> case do
-      {%Rule{} = pattern_rule, %Rule{} = additional_rule} ->
-        {pattern_rule, additional_rule}
-      _ ->
-        nil
-    end
-  end
+  defp sibling_pattern_rules([%Rule{name: :additionalProperties} = rule | rest], pattern, nil),
+    do: sibling_pattern_rules(rest, pattern, rule)
+
+  defp sibling_pattern_rules([%Rule{name: name} | _], _, _)
+       when name in [:patternProperties, :additionalProperties], do: nil
+
+  defp sibling_pattern_rules([_ | rest], pattern, additional),
+    do: sibling_pattern_rules(rest, pattern, additional)
+
+  defp sibling_pattern_rules([], nil, _), do: nil
+  defp sibling_pattern_rules([], _, nil), do: nil
+  defp sibling_pattern_rules([], pattern, additional), do: {pattern, additional}
 
   defp same_pattern_sequence?([], []), do: true
 

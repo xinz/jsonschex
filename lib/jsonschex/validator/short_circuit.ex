@@ -1313,11 +1313,9 @@ defmodule JSONSchex.Validator.ShortCircuit do
     with {patterns, %{always_valid?: false} = additional} <- JSONSchex.Validator.matching_pattern_rules(rules),
          false <- is_nil(acc) and Enum.all?(patterns, &match?({_, %Schema{rules: []}, _}, &1)) do
       iter = :maps.next(:maps.iterator(data))
-      {between, [_sibling | tail]} =
-        Enum.split_while(rest, &(&1.name not in [:patternProperties, :additionalProperties]))
 
       with {:ok, pending, acc} <- classify_keys(iter, name, patterns, additional, ctx, acc, []),
-           {:ok, acc} <- run_between(between, data, ctx, acc),
+           {:ok, tail, acc} <- run_between(rest, data, ctx, acc),
            {:ok, acc} <- validate_pending(:lists.reverse(pending), patterns, additional.schema, ctx, acc) do
         {:ok, tail, acc}
       end
@@ -1330,13 +1328,20 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
-  defp run_between([], _data, _ctx, acc), do: {:ok, acc}
+  defp run_between([%Rule{name: name} | tail], _data, _ctx, acc)
+       when name in [:patternProperties, :additionalProperties], do: {:ok, tail, acc}
 
-  defp run_between(rules, data, ctx, nil) do
-    if run_saturated_rules(rules, data, ctx), do: {:ok, nil}, else: :error
+  defp run_between(rules, data, ctx, acc) do
+    {between, [_sibling | tail]} =
+      Enum.split_while(rules, &(&1.name not in [:patternProperties, :additionalProperties]))
+
+    # Only local rules can intervene, so even saturated objects have no finalizer to skip here.
+    if is_nil(acc) do
+      if run_rules(between, data, ctx), do: {:ok, tail, nil}, else: :error
+    else
+      with {:ok, acc} <- run_eval_rules(between, data, ctx, acc), do: {:ok, tail, acc}
+    end
   end
-
-  defp run_between(rules, data, ctx, acc), do: run_eval_rules(rules, data, ctx, acc)
 
   defp classify_keys(:none, _, _, _, _, acc, pending), do: {:ok, pending, acc}
 

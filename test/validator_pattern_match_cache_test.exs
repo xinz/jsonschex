@@ -277,6 +277,37 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
            "#{inspect(Enum.map(schema.rules, & &1.name))} used #{actual} vs #{baseline} reductions"
   end
 
+  test "adjacent siblings require a unique pair and the same ordered matchers" do
+    {:ok, compiled} = JSONSchex.compile(Map.put(runtime_schema(2, false), "allOf", [true]))
+
+    for order <- @sibling_orders do
+      schema = reorder_rules(compiled, order)
+      [first, second, _other] = schema.rules
+      assert {_, _} = JSONSchex.Validator.matching_pattern_rules(schema.rules)
+      refute JSONSchex.Validator.matching_pattern_rules(uncached_additional_patterns(schema).rules)
+
+      # A duplicate can occur beyond an unrelated rule in a manually built schema.
+      for duplicate <- [first, second] do
+        refute JSONSchex.Validator.matching_pattern_rules(schema.rules ++ [duplicate])
+      end
+    end
+  end
+
+  test "adjacent siblings resume at the next assertion even after saturation" do
+    raw = %{
+      "patternProperties" => %{"^x[0-9]" => %{"type" => "integer"}},
+      "additionalProperties" => %{"type" => "boolean"},
+      "allOf" => [%{"required" => ["ok"]}]
+    }
+
+    for doc <- [raw, Map.put(raw, "unevaluatedProperties", false)], order <- @sibling_orders do
+      {:ok, compiled} = JSONSchex.compile(doc)
+      schema = reorder_rules(compiled, order)
+      assert JSONSchex.valid?(schema, %{"x1" => 1, "ok" => true})
+      refute JSONSchex.valid?(schema, %{"x1" => 1, "other" => true})
+    end
+  end
+
   test "valid? applies every pattern to declared keys and keeps prior annotations separate" do
     raw = %{
       "properties" => %{"x1" => true, "known" => true},
@@ -308,10 +339,14 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
       send(self(), {:loaded, uri})
       {:ok, true}
     end
-    {:ok, compiled} = JSONSchex.compile(raw, loader: loader)
 
-    for [first, second] <- @sibling_orders do
-      schema = reorder_rules(compiled, [first, :properties, second])
+    # The intermediate assertion must still run after all keys are covered.
+    saturated = %{"allOf" => [%{"additionalProperties" => true}], "unevaluatedProperties" => false}
+
+    for {extra, prefix} <- [{%{}, []}, {%{"unevaluatedProperties" => false}, []}, {saturated, [:allOf]}],
+        [first, second] <- @sibling_orders do
+      {:ok, compiled} = JSONSchex.compile(Map.merge(raw, extra), loader: loader)
+      schema = reorder_rules(compiled, prefix ++ [first, :properties, second])
       key = if first == :patternProperties, do: "other", else: "x1"
       refute JSONSchex.valid?(schema, %{"stop" => 0, key => 1})
       refute_received {:loaded, _}
