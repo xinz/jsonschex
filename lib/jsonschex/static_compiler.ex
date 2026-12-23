@@ -13,6 +13,7 @@ defmodule JSONSchex.StaticCompiler do
   alias JSONSchex.Guards
   alias JSONSchex.Types.{Rule, Schema, ValidationContext}
   alias JSONSchex.Validator.{Reference, ShortCircuit}
+  require JSONSchex.Compiler
 
   @doc false
   @spec compile(atom(), Schema.t()) :: {Macro.t(), [Macro.t()], boolean()}
@@ -55,17 +56,26 @@ defmodule JSONSchex.StaticCompiler do
     do: {false, state}
 
   defp compile_rules_node(%Schema{rules: rules} = schema, var, state) do
-    # If there is a :ref or :dynamicRef rule, fall back for the whole node so
-    # root defs and ValidationContext remain intact.
-    if has_ref_rule?(rules) do
+    # Fall back for the whole node when references need full scope tracking or
+    # when a manually reordered schema places a non-guard rule before `:type`
+    # (whose narrowed-type specialization would otherwise hoist `:type`).
+    if has_ref_rule?(rules) or has_non_guard_before_type?(rules) do
       fallback_schema(schema, var, state)
     else
       narrowed_type = extract_single_type(rules)
 
       # Optimize the common object pattern: type == "object" + required + properties
       case extract_object_bundle(rules, narrowed_type) do
-        {:ok, required_keys, props_list, remaining_rules} ->
-          compile_object_bundle(required_keys, props_list, remaining_rules, schema, var, state)
+        {:ok, required_keys, props_list, before_props, after_props} ->
+          compile_object_bundle(
+            required_keys,
+            props_list,
+            before_props,
+            after_props,
+            schema,
+            var,
+            state
+          )
 
         :none ->
           compile_rule_list(rules, narrowed_type, schema, var, state)
@@ -84,66 +94,116 @@ defmodule JSONSchex.StaticCompiler do
     Enum.any?(rules, &(&1.name in [:ref, :dynamicRef]))
   end
 
+  defp has_non_guard_before_type?(rules), do: has_non_guard_before_type?(rules, false)
+  defp has_non_guard_before_type?([], _seen_non_guard?), do: false
+  defp has_non_guard_before_type?([%Rule{name: :type} | _], true), do: true
+
+  defp has_non_guard_before_type?([%Rule{name: :type} | rest], false),
+    do: has_non_guard_before_type?(rest, false)
+
+  defp has_non_guard_before_type?([%Rule{name: name} | rest], seen_non_guard?) do
+    has_non_guard_before_type?(rest, seen_non_guard? or not JSONSchex.Compiler.is_guard_rule(name))
+  end
+
   defp extract_object_bundle(rules, "object") do
-    req_rule = Enum.find(rules, &(&1.name == :required))
-    props_rule = Enum.find(rules, &(&1.name == :properties))
-
-    case {req_rule, props_rule} do
-      {%Rule{params: req_keys}, %Rule{params: props_list}} when req_keys != [] ->
-        remaining =
-          Enum.reject(rules, &(&1.name in [:type, :required, :properties]))
-
-        {:ok, Enum.uniq(req_keys), props_list, remaining}
-
-      _ ->
-        :none
+    with {:ok, before_props, props_list, after_props} <- split_at_properties(rules),
+         {:ok, req_keys, before_props} <- extract_bundle_guards(before_props, false, nil, []) do
+      {:ok, req_keys, props_list, before_props, after_props}
+    else
+      _ -> :none
     end
   end
 
   defp extract_object_bundle(_rules, _narrowed_type), do: :none
 
-  defp compile_object_bundle(required_keys, props_list, remaining_rules, schema, var, state) do
-    props_map = Map.new(props_list)
-    required_set = MapSet.new(required_keys)
+  defp split_at_properties(rules), do: split_at_properties(rules, [])
 
-    # Build a single BEAM map pattern `%{"k1" => v1, "k2" => v2, ...}` that checks
-    # all required keys AND binds values for those that also appear in `properties`.
-    {map_pairs, req_checks, state} =
-      Enum.reduce(required_keys, {[], [], state}, fn key, {pairs, checks, acc_state} ->
-        case Map.fetch(props_map, key) do
-          {:ok, sub_schema} ->
-            {prop_var, acc_state} = next_var("v", acc_state)
-            {sub_ast, acc_state} = compile_schema(sub_schema, prop_var, acc_state)
+  defp split_at_properties([], _before_rev), do: :none
 
-            case split_const_bool(sub_ast) do
-              {:ok, [], true} ->
-                {[{key, quote(do: _)} | pairs], checks, acc_state}
+  defp split_at_properties([%Rule{name: :properties, params: props_list} | after_props], before_rev) do
+    {:ok, Enum.reverse(before_rev), props_list, after_props}
+  end
 
-              _ ->
-                {[{key, prop_var} | pairs], [sub_ast | checks], acc_state}
-            end
+  defp split_at_properties([rule | rest], before_rev) do
+    split_at_properties(rest, [rule | before_rev])
+  end
 
-          :error ->
-            {[{key, quote(do: _)} | pairs], checks, acc_state}
-        end
-      end)
+  # Only hoist `:type` and `:required` into the outer map pattern when no
+  # potentially aborting rule precedes them.
+  defp extract_bundle_guards([], true, req_keys, kept_rev)
+       when is_list(req_keys) and req_keys != [] do
+    {:ok, Enum.uniq(req_keys), Enum.reverse(kept_rev)}
+  end
 
-    # Optional properties (in `properties` but not in `required`)
-    optional_props = Enum.reject(props_list, fn {k, _} -> MapSet.member?(required_set, k) end)
+  defp extract_bundle_guards([], _seen_type?, _req_keys, _kept_rev), do: :none
 
-    {opt_checks, state} =
-      compile_optional_properties(optional_props, "opt", var, state)
+  defp extract_bundle_guards([%Rule{name: :type, params: "object"} | rest], false, req_keys, kept_rev) do
+    extract_bundle_guards(rest, true, req_keys, kept_rev)
+  end
 
-    # Remaining rules on the object (e.g. additionalProperties, minProperties, maxProperties)
-    {rem_ast, state} =
-      case remaining_rules do
+  defp extract_bundle_guards([%Rule{name: :required, params: req_keys} | rest], seen_type?, nil, kept_rev)
+       when req_keys != [] do
+    extract_bundle_guards(rest, seen_type?, req_keys, kept_rev)
+  end
+
+  defp extract_bundle_guards([%Rule{name: name} = rule | rest], seen_type?, req_keys, kept_rev) do
+    if (seen_type? and req_keys != nil) or JSONSchex.Compiler.is_guard_rule(name) do
+      extract_bundle_guards(rest, seen_type?, req_keys, [rule | kept_rev])
+    else
+      :none
+    end
+  end
+
+  defp compile_object_bundle(
+         required_keys,
+         props_list,
+         before_props,
+         after_props,
+         schema,
+         var,
+         state
+       ) do
+    {before_ast, state} =
+      case before_props do
         [] -> {true, state}
-        _ -> compile_rule_list(remaining_rules, "object", schema, var, state)
+        _ -> compile_rule_list(before_props, "object", schema, var, state)
       end
 
-    all_checks =
-      (Enum.reverse(req_checks) ++ opt_checks ++ [rem_ast])
-      |> combine_and()
+    required_set = MapSet.new(required_keys)
+
+    {compiled_props, props_may_abort?, state} =
+      compile_bundle_properties(props_list, required_set, state)
+
+    # Pure properties can check required keys before optional keys for faster
+    # rejection; if any property may abort (e.g. PCRE regex or fallback/$ref),
+    # keep the runtime's exact `properties` order so short-circuiting matches.
+    ordered_props =
+      if props_may_abort? do
+        compiled_props
+      else
+        order_pure_bundle_properties(compiled_props, required_keys)
+      end
+
+    {bound_vars, prop_checks} =
+      case split_const_bool(before_ast) do
+        {:ok, _, false} -> {%{}, []}
+        _ -> emit_bundle_property_checks(ordered_props, var)
+      end
+
+    {after_ast, state} =
+      case after_props do
+        [] -> {true, state}
+        _ -> compile_rule_list(after_props, "object", schema, var, state)
+      end
+
+    all_checks = combine_and([before_ast | prop_checks] ++ [after_ast])
+
+    # Build a single BEAM map pattern `%{"k1" => v1, "k2" => v2, ...}` that checks
+    # all required keys AND binds values only for required checks that remain live.
+    map_pairs =
+      Enum.map(required_keys, fn key ->
+        {key, Map.get(bound_vars, key, quote(do: _))}
+      end)
 
     ast =
       case split_const_bool(all_checks) do
@@ -151,7 +211,7 @@ defmodule JSONSchex.StaticCompiler do
           false
 
         {:ok, stmts, false} ->
-          map_pattern = {:%{}, [], Enum.reverse(map_pairs)}
+          map_pattern = {:%{}, [], map_pairs}
 
           quote do
             case unquote(var) do
@@ -163,7 +223,7 @@ defmodule JSONSchex.StaticCompiler do
           end
 
         _ ->
-          map_pattern = {:%{}, [], Enum.reverse(map_pairs)}
+          map_pattern = {:%{}, [], map_pairs}
 
           quote do
             case unquote(var) do
@@ -174,6 +234,68 @@ defmodule JSONSchex.StaticCompiler do
       end
 
     {ast, state}
+  end
+
+  defp compile_bundle_properties(props_list, required_set, %{may_abort?: prev_abort?} = state) do
+    {entries_rev, props_may_abort?, state} =
+      Enum.reduce(props_list, {[], false, state}, fn {key, sub_schema}, {acc, any_abort?, acc_state} ->
+        required? = MapSet.member?(required_set, key)
+        prefix = if required?, do: "v", else: "opt"
+        {prop_var, acc_state} = next_var(prefix, acc_state)
+
+        {sub_ast, next_state} =
+          compile_schema(sub_schema, prop_var, %{acc_state | may_abort?: false})
+
+        entry = {key, required?, prop_var, sub_ast}
+        {[entry | acc], any_abort? or next_state.may_abort?, next_state}
+      end)
+
+    {Enum.reverse(entries_rev), props_may_abort?, %{state | may_abort?: prev_abort? or props_may_abort?}}
+  end
+
+  defp order_pure_bundle_properties(compiled_props, required_keys) do
+    {req_entries, opt_entries} = Enum.split_with(compiled_props, &elem(&1, 1))
+    req_by_key = Map.new(req_entries, fn {key, _, _, _} = entry -> {key, entry} end)
+
+    ordered_req =
+      Enum.flat_map(required_keys, fn key ->
+        case Map.fetch(req_by_key, key) do
+          {:ok, entry} -> [entry]
+          :error -> []
+        end
+      end)
+
+    ordered_req ++ opt_entries
+  end
+
+  defp emit_bundle_property_checks(ordered_props, var) do
+    {bound_vars, checks_rev} =
+      Enum.reduce_while(ordered_props, {%{}, []}, fn entry, {bound, checks} ->
+        case entry do
+          {key, true, prop_var, sub_ast} ->
+            case split_const_bool(sub_ast) do
+              {:ok, [], true} ->
+                {:cont, {bound, checks}}
+
+              {:ok, [], false} ->
+                {:halt, {bound, [false | checks]}}
+
+              {:ok, _stmts, false} ->
+                {:halt, {Map.put(bound, key, prop_var), [sub_ast | checks]}}
+
+              _ ->
+                {:cont, {Map.put(bound, key, prop_var), [sub_ast | checks]}}
+            end
+
+          {key, false, prop_var, sub_ast} ->
+            case compile_optional_property_check(key, prop_var, sub_ast, var) do
+              nil -> {:cont, {bound, checks}}
+              check -> {:cont, {bound, [check | checks]}}
+            end
+        end
+      end)
+
+    {bound_vars, Enum.reverse(checks_rev)}
   end
 
   defp compile_rule_list(rules, narrowed_type, schema, var, state) do
@@ -761,37 +883,41 @@ defmodule JSONSchex.StaticCompiler do
         {prop_var, acc_state} = next_var(var_prefix, acc_state)
         {sub_ast, acc_state} = compile_schema(sub_schema, prop_var, acc_state)
 
-        case split_const_bool(sub_ast) do
-          {:ok, [], true} ->
-            {acc, acc_state}
-
-          {:ok, stmts, true} ->
-            check =
-              quote do
-                case unquote(var) do
-                  %{unquote(key) => unquote(prop_var)} -> unquote(prepend_stmts(stmts, :ok))
-                  _ -> :ok
-                end
-
-                true
-              end
-
-            {[check | acc], acc_state}
-
-          _ ->
-            check =
-              quote do
-                case unquote(var) do
-                  %{unquote(key) => unquote(prop_var)} -> unquote(sub_ast)
-                  _ -> true
-                end
-              end
-
-            {[check | acc], acc_state}
+        case compile_optional_property_check(key, prop_var, sub_ast, var) do
+          nil -> {acc, acc_state}
+          check -> {[check | acc], acc_state}
         end
       end)
 
     {Enum.reverse(checks), state}
+  end
+
+  defp compile_optional_property_check(key, prop_var, sub_ast, var) do
+    case split_const_bool(sub_ast) do
+      {:ok, [], true} ->
+        nil
+
+      {:ok, [], false} ->
+        quote do: not :maps.is_key(unquote(key), unquote(var))
+
+      {:ok, stmts, true} ->
+        quote do
+          case unquote(var) do
+            %{unquote(key) => unquote(prop_var)} -> unquote(prepend_stmts(stmts, :ok))
+            _ -> :ok
+          end
+
+          true
+        end
+
+      _ ->
+        quote do
+          case unquote(var) do
+            %{unquote(key) => unquote(prop_var)} -> unquote(sub_ast)
+            _ -> true
+          end
+        end
+    end
   end
 
   defp fallback_schema(%Schema{} = schema, var, state) do
