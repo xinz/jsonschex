@@ -10,6 +10,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix static compilation of object schemas with `required` and `properties` so rule and property checks keep their compiled execution order when a rule or property check can abort (such as regex match limits or unresolved `$ref` targets). Previously, reordering required checks ahead of earlier rules or optional properties could skip aborts and invert results under `not` compared to `JSONSchex.valid?/2`. Pure objects without abortable checks retain the required-first fast path. Recompile modules using `defvalidator` when upgrading. ([#73](https://github.com/xinz/jsonschex/pull/73))
+
 Reject oversized `idn-hostname` inputs before splitting or encoding the entire hostname when they cannot fit DNS limits. Long UTF-8 inputs that fit after UTS #46 mapping and normalization remain valid. ([#72](https://github.com/xinz/jsonschex/pull/72))
 
 Avoid repeating regex matches in `valid?/2` when `patternProperties` and `additionalProperties` share the same patterns. Object validation still checks every applicable subschema in rule order, including when collecting annotations for `unevaluatedProperties`. ([#71](github.com/xinz/jsonschex/pull/71))

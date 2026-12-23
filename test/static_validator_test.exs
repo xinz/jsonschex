@@ -584,6 +584,382 @@ defmodule JSONSchex.Test.StaticValidatorTest do
     :code.delete(mod)
   end
 
+  @abort_pattern "^(?:(a+)+b|a+!)$"
+  @abort_long String.duplicate("a", 25) <> "!"
+
+  setup_all do
+    mod = :"JSONSchex.Test.AbortOrder#{System.unique_integer([:positive])}"
+    pattern = @abort_pattern
+    long = @abort_long
+
+    schemas = %{
+      opt_abort_before_req_false: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a"],
+          "properties" => %{"a" => false, "z" => %{"pattern" => pattern}}
+        }
+      },
+      req_abort_before_opt_false: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["z"],
+          "properties" => %{"a" => false, "z" => %{"pattern" => pattern}}
+        }
+      },
+      opt_false_before_req_abort: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a"],
+          "properties" => %{"a" => %{"pattern" => pattern}, "z" => false}
+        }
+      },
+      both_required_order: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a", "z"],
+          "properties" => %{"a" => false, "z" => %{"pattern" => pattern}}
+        }
+      },
+      opt_missing_ref_before_req_false: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a"],
+          "properties" => %{"a" => false, "z" => %{"$ref" => "#/missing"}}
+        }
+      },
+      guard_before_abort_prop: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a"],
+          "maxProperties" => 1,
+          "properties" => %{"a" => %{"pattern" => pattern}}
+        }
+      },
+      property_names_before_abort_prop: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a"],
+          "propertyNames" => %{"maxLength" => 1},
+          "properties" => %{"a" => %{"pattern" => pattern}}
+        }
+      },
+      property_names_abort_before_req_false: %{
+        "not" => %{
+          "type" => "object",
+          "required" => [long],
+          "propertyNames" => %{"pattern" => pattern},
+          "properties" => %{long => false}
+        }
+      },
+      opt_false_before_req_if_abort: %{
+        "not" => %{
+          "type" => "object",
+          "required" => ["a"],
+          "properties" => %{"a" => %{"if" => %{"pattern" => pattern}}, "z" => false}
+        }
+      },
+      opt_false_unbundled: %{
+        "properties" => %{"a" => false, "z" => %{"pattern" => pattern}}
+      },
+      double_not_opt_abort_req_int: %{
+        "not" => %{
+          "not" => %{
+            "type" => "object",
+            "required" => ["a"],
+            "properties" => %{"a" => %{"type" => "integer"}, "z" => %{"pattern" => pattern}}
+          }
+        }
+      },
+      double_not_opt_ref_abort: %{
+        "not" => %{
+          "not" => %{
+            "type" => "object",
+            "required" => ["a"],
+            "properties" => %{"a" => %{"type" => "integer"}, "z" => %{"$ref" => "#/missing"}}
+          }
+        }
+      },
+      double_not_opt_false_req_if_abort: %{
+        "not" => %{
+          "not" => %{
+            "type" => "object",
+            "required" => ["a"],
+            "properties" => %{"a" => %{"if" => %{"pattern" => pattern}}, "z" => false}
+          }
+        }
+      }
+    }
+
+    defs_code =
+      Enum.map_join(schemas, "\n", fn {name, raw} ->
+        "  defvalidator :#{name}, #{inspect(raw)}"
+      end)
+
+    warnings =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        Code.compile_string("""
+        defmodule #{inspect(mod)} do
+          use JSONSchex
+        #{defs_code}
+        end
+        """)
+      end)
+
+    on_exit(fn ->
+      :code.purge(mod)
+      :code.delete(mod)
+    end)
+
+    %{abort_mod: mod, abort_schemas: schemas, abort_warnings: warnings}
+  end
+
+  describe "abort-preserving object compilation" do
+    test "preserves compiled property order when checks may abort", %{
+      abort_mod: mod,
+      abort_schemas: schemas
+    } do
+      long = @abort_long
+
+      for {name, inputs} <- [
+            {:opt_abort_before_req_false,
+             [%{"a" => 1, "z" => long}, %{"z" => long}, %{"a" => 1, "z" => "ok"}, 123]},
+            {:req_abort_before_opt_false,
+             [%{"a" => 1, "z" => long}, %{"z" => long}, %{"a" => 1, "z" => "ok"}, %{"a" => 1}]},
+            {:opt_false_before_req_abort,
+             [%{"a" => long, "z" => 1}, %{"a" => long}, %{"a" => "ok", "z" => 1}]},
+            {:both_required_order,
+             [%{"a" => 1, "z" => long}, %{"a" => 1}, %{"z" => long}, %{"a" => 1, "z" => "ok"}]},
+            {:opt_missing_ref_before_req_false,
+             [%{"a" => 1, "z" => 1}, %{"a" => 1}, %{"z" => 1}]}
+          ] do
+        assert_validator_parity(mod, name, Map.fetch!(schemas, name), inputs)
+      end
+    end
+
+    test "preserves rules preceding properties", %{abort_mod: mod, abort_schemas: schemas} do
+      long = @abort_long
+
+      for {name, inputs} <- [
+            {:guard_before_abort_prop,
+             [%{"a" => long, "b" => 2}, %{"a" => long}, %{"a" => "a!"}]},
+            {:property_names_before_abort_prop,
+             [%{"a" => long, "bb" => 1}, %{"a" => long}, %{"a" => "a!"}]},
+            {:property_names_abort_before_req_false,
+             [%{long => 1}, %{"other" => 1}]}
+          ] do
+        assert_validator_parity(mod, name, Map.fetch!(schemas, name), inputs)
+      end
+    end
+
+    test "preserves aborts across constant-folded property checks without warnings", %{
+      abort_mod: mod,
+      abort_schemas: schemas,
+      abort_warnings: warnings
+    } do
+      assert warnings == ""
+      long = @abort_long
+
+      for {name, inputs} <- [
+            {:opt_false_before_req_if_abort,
+             [%{"a" => long, "z" => 1}, %{"a" => long}, %{"a" => "ok"}]},
+            {:opt_false_unbundled,
+             [%{"a" => 1, "z" => long}, %{"a" => 1}, %{"z" => "a!"}]}
+          ] do
+        assert_validator_parity(mod, name, Map.fetch!(schemas, name), inputs)
+      end
+    end
+
+    test "propagates aborts through double not without inverting to true", %{
+      abort_mod: mod,
+      abort_schemas: schemas
+    } do
+      long = @abort_long
+
+      for {name, inputs} <- [
+            {:double_not_opt_abort_req_int,
+             [
+               %{"a" => 1, "z" => long},
+               %{"a" => "bad", "z" => long},
+               %{"a" => 1, "z" => "a!"},
+               %{"a" => "bad", "z" => "a!"},
+               %{"z" => long},
+               123
+             ]},
+            {:double_not_opt_ref_abort,
+             [%{"a" => 1, "z" => 1}, %{"a" => "bad", "z" => 1}, %{"a" => 1}, %{"a" => "bad"}]},
+            {:double_not_opt_false_req_if_abort,
+             [%{"a" => long}, %{"a" => long, "z" => 1}, %{"a" => "ok"}]}
+          ] do
+        assert_validator_parity(mod, name, Map.fetch!(schemas, name), inputs)
+      end
+
+      # Aborts must escape both `not` layers (false / original abort error), never invert to true.
+      refute mod.double_not_opt_abort_req_int?(%{"a" => 1, "z" => long})
+      refute mod.double_not_opt_abort_req_int?(%{"a" => "bad", "z" => long})
+
+      assert {:error, [%{rule: :indeterminate_pattern, path: ["z"]}]} =
+               mod.double_not_opt_abort_req_int(%{"a" => "bad", "z" => long})
+
+      assert mod.double_not_opt_abort_req_int?(%{"a" => 1, "z" => "a!"})
+
+      refute mod.double_not_opt_ref_abort?(%{"a" => 1, "z" => 1})
+      assert {:error, [%{rule: :ref, path: ["z"]}]} = mod.double_not_opt_ref_abort(%{"a" => 1, "z" => 1})
+
+      refute mod.double_not_opt_false_req_if_abort?(%{"a" => long})
+
+      assert {:error, [%{rule: :indeterminate_pattern, path: ["a"]}]} =
+               mod.double_not_opt_false_req_if_abort(%{"a" => long})
+
+      assert mod.double_not_opt_false_req_if_abort?(%{"a" => "ok"})
+    end
+
+    test "retains required-first specialization for pure objects" do
+      pure_raw = %{
+        "type" => "object",
+        "required" => ["a"],
+        "properties" => %{
+          "a" => %{"type" => "integer"},
+          "z" => %{"type" => "string", "pattern" => "^[a-z]+$"}
+        }
+      }
+
+      {:ok, pure_compiled} = JSONSchex.compile(pure_raw)
+      {pure_ast, [], false} = JSONSchex.StaticCompiler.compile(:pure, pure_compiled)
+      ast_str = Macro.to_string(pure_ast)
+      {int_pos, _} = :binary.match(ast_str, "is_integer")
+      {opt_pos, _} = :binary.match(ast_str, "\"z\"")
+      assert int_pos < opt_pos
+    end
+
+    test "preserves execution order for reordered compiled schemas" do
+      mod = :"JSONSchex.Test.ReorderedAbort#{System.unique_integer([:positive])}"
+      pattern = @abort_pattern
+      long = @abort_long
+
+      # 1. Non-guard `:pattern` reordered before `:type` under `not`:
+      # must execute `:pattern` before `is_map(data)` and abort on `long`.
+      {:ok, pat_base} =
+        JSONSchex.compile(%{
+          "not" => %{
+            "type" => "object",
+            "required" => ["a"],
+            "properties" => %{"a" => false},
+            "pattern" => pattern
+          }
+        })
+
+      pat_reordered = reorder_not_child(pat_base, [:pattern, :type, :required, :properties])
+
+      # 2. Non-guard `:propertyNames` reordered before `:type` and `:required` under `not`:
+      # must abort on `%{long => 1}` even though required `"a"` is absent.
+      {:ok, pn_base} =
+        JSONSchex.compile(%{
+          "not" => %{
+            "type" => "object",
+            "required" => ["a"],
+            "propertyNames" => %{"pattern" => pattern},
+            "properties" => %{"a" => false}
+          }
+        })
+
+      pn_before_type = reorder_not_child(pn_base, [:propertyNames, :type, :required, :properties])
+      pn_before_req = reorder_not_child(pn_base, [:type, :propertyNames, :required, :properties])
+
+      reordered_cases = [
+        {:pat_before_type, pat_reordered, [long, "short", %{"a" => 1}, 123]},
+        {:pn_before_type, pn_before_type, [%{long => 1}, %{"a" => 1, long => 1}, %{"other" => 1}, 123]},
+        {:pn_before_req, pn_before_req, [%{long => 1}, %{"a" => 1, long => 1}, %{"other" => 1}, 123]}
+      ]
+
+      on_exit(fn ->
+        :code.purge(mod)
+        :code.delete(mod)
+      end)
+
+      defs_ast =
+        Enum.map(reordered_cases, fn {name, schema, _inputs} ->
+          attr = :"s_#{name}"
+          attr_ref = {:@, [], [{attr, [], nil}]}
+
+          quote do
+            Module.put_attribute(__MODULE__, unquote(attr), unquote(Macro.escape(schema)))
+            defvalidator unquote(name), unquote(attr_ref)
+          end
+        end)
+
+      module_ast =
+        quote do
+          defmodule unquote(mod) do
+            require Regex
+            use JSONSchex
+            unquote_splicing(defs_ast)
+          end
+        end
+
+      warnings =
+        ExUnit.CaptureIO.capture_io(:stderr, fn ->
+          Code.compile_quoted(module_ast)
+        end)
+
+      assert warnings == ""
+
+      for {name, compiled, inputs} <- reordered_cases do
+        assert_compiled_parity(mod, name, compiled, inputs)
+      end
+
+      # Explicitly confirm the reported `:pattern` before `:type` case aborts on `long`.
+      refute JSONSchex.valid?(pat_reordered, long)
+      refute mod.pat_before_type?(long)
+      assert {:error, [%{rule: :indeterminate_pattern}]} = mod.pat_before_type(long)
+
+      # Confirm `:propertyNames` before `:required` aborts even when `"a"` is missing.
+      refute JSONSchex.valid?(pn_before_req, %{long => 1})
+      refute mod.pn_before_req?(%{long => 1})
+    end
+  end
+
+  defp assert_validator_parity(mod, name, raw, inputs) do
+    {:ok, compiled} = JSONSchex.compile(raw)
+    assert_compiled_parity(mod, name, compiled, inputs)
+  end
+
+  defp assert_compiled_parity(mod, name, compiled, inputs) do
+    pred_name = String.to_atom("#{name}?")
+
+    for input <- inputs do
+      assert apply(mod, pred_name, [input]) == JSONSchex.valid?(compiled, input),
+             "predicate mismatch for #{name} on #{inspect(input)}"
+
+      assert diagnostic_signature(apply(mod, name, [input])) ===
+               diagnostic_signature(JSONSchex.validate(compiled, input)),
+             "diagnostic mismatch for #{name} on #{inspect(input)}"
+    end
+  end
+
+  # Compare full error lists without depending on opaque embedded regex handles.
+  defp diagnostic_signature(:ok), do: :ok
+
+  defp diagnostic_signature({:error, errors}) do
+    {:error,
+     Enum.map(errors, fn error ->
+       {error.rule, error.path, error.value, normalize_error_context(error.context)}
+     end)}
+  end
+
+  defp normalize_error_context(%{contrast: %Regex{source: source, opts: opts}} = context) do
+    %{context | contrast: {source, opts}}
+  end
+
+  defp normalize_error_context(context), do: context
+
+  defp reorder_not_child(schema, names) do
+    [%JSONSchex.Types.Rule{name: :not, params: child} = negation] = schema.rules
+    by_name = Map.new(child.rules, &{&1.name, &1})
+    ordered = Enum.map(names, &Map.fetch!(by_name, &1))
+    %{schema | rules: [%{negation | params: %{child | rules: ordered}}]}
+  end
+
   @doc false
   def record_doc(env, :def, name, args, _guards, _body) do
     doc =
