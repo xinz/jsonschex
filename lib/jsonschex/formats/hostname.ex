@@ -13,42 +13,74 @@ defmodule JSONSchex.Formats.Hostname do
 
   def valid?(_), do: true
 
-  if Code.ensure_loaded?(:idna) do
-    def valid_idn?(data) when is_binary(data) do
-      # 4 IDNA valid separators: `.`(<<0x002E::utf8>>), `。`(<<0x3002::utf8>>), `．`(<<0xFF0E::utf8>>), `｡`(<<0xFF61::utf8>>)
-      normalized = String.replace(data, ["\u3002", "\uFF0E", "\uFF61"], ".")
-      case check_and_split_hostname(normalized) do
-        {:ok, labels} ->
-          validate_idn_hostname(labels)
-        _ ->
-          false
-      end
-    end
-  else
-    defp is_ascii_and_size_le_253?(<<>>), do: true
-    defp is_ascii_and_size_le_253?(data) do
-      is_ascii_and_size_le_253?(data, 0)
-    end
-
-    defp is_ascii_and_size_le_253?(_data, count) when count > 253, do: false
-    defp is_ascii_and_size_le_253?(<<c, rest::binary>>, count) when c <= 127, do: is_ascii_and_size_le_253?(rest, count + 1)
-    defp is_ascii_and_size_le_253?(<<c, _rest::binary>>, _count) when c > 127, do: false
-    defp is_ascii_and_size_le_253?(<<>>, count) when count >= 0 and count <= 253, do: true
-    defp is_ascii_and_size_le_253?(_, _), do: false
-
-    def valid_idn?(data) when is_binary(data) do
-      # Normalize IDNA separators to dots
-      normalized = String.replace(data, ["\u3002", "\uFF0E", "\uFF61"], ".")
-
-      if is_ascii_and_size_le_253?(normalized) do
-        validate_ascii_hostname(normalized)
-      else
-        raise "The optional dependency :idna is required to validate idn-hostname with non-ASCII characters. Please add it to your mix.exs deps."
-      end
+  def valid_idn?(data) when is_binary(data) do
+    case normalize_idn(data) do
+      :error -> false
+      normalized -> validate_normalized_idn(normalized)
     end
   end
 
   def valid_idn?(_), do: true
+
+  defp normalize_idn(data) when byte_size(data) <= 63 do
+    String.replace(data, ["\u3002", "\uFF0E", "\uFF61"], ".")
+  end
+
+  defp normalize_idn(data), do: compact_idn(data, 0, 0, <<>>)
+
+  # UTS #46 can discard arbitrarily many characters before NFC. Each remaining
+  # code point contributes at least one decomposed character; at most four can
+  # compose into one NFC code point, which takes at least one A-label octet.
+  # These are conservative scan limits, not limits on the original UTF-8 bytes.
+  # An all-ASCII prefix (after separator folding) cannot shrink. Match the
+  # binary in the first clause so BEAM can reuse its match context on long runs.
+  defp compact_idn(<<_::binary>>, total, label, acc)
+       when byte_size(acc) == total and (total > 253 or label > 63), do: :error
+
+  defp compact_idn(<<_::binary>>, total, label, _) when total > 4 * 253 or label > 4 * 63, do: :error
+  defp compact_idn(<<>>, _total, _label, acc), do: acc
+
+  defp compact_idn(<<c::utf8, rest::binary>>, total, _label, acc)
+       when c in [?., 0x3002, 0xFF0E, 0xFF61] do
+    compact_idn(rest, total + 1, 0, <<acc::binary, ?.>>)
+  end
+
+  if Code.ensure_loaded?(:idna) do
+    # Use the same Unicode tables as :idna.encode/2. Deviation characters
+    # (including joiners) must remain for non-transitional validation.
+    defp compact_idn(<<c::utf8, rest::binary>>, total, label, acc) when c >= 128 do
+      if :idna_mapping.uts46_map(c) == :I do
+        compact_idn(rest, total, label, acc)
+      else
+        compact_idn(rest, total + 1, label + 1, <<acc::binary, c::utf8>>)
+      end
+    end
+  else
+    defp compact_idn(<<c::utf8, _::binary>>, _total, _label, _acc) when c >= 128, do: missing_idna!()
+  end
+
+  defp compact_idn(<<c, rest::binary>>, total, label, acc) when c < 128 do
+    compact_idn(rest, total + 1, label + 1, <<acc::binary, c>>)
+  end
+
+  defp compact_idn(_, _, _, _), do: :error
+
+  if Code.ensure_loaded?(:idna) do
+    defp validate_normalized_idn(data) do
+      case check_and_split_hostname(data) do
+        {:ok, labels} -> validate_idn_hostname(labels)
+        :error -> false
+      end
+    end
+  else
+    defp validate_normalized_idn(data) do
+      if is_ascii?(data), do: byte_size(data) <= 253 and validate_ascii_hostname(data), else: missing_idna!()
+    end
+
+    defp missing_idna! do
+      raise "The optional dependency :idna is required to validate idn-hostname with non-ASCII characters. Please add it to your mix.exs deps."
+    end
+  end
 
   defp is_ascii?(<<>>), do: true
   defp is_ascii?(<<c, rest::binary>>) when c <= 127, do: is_ascii?(rest)

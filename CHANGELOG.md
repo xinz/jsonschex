@@ -10,6 +10,8 @@
 
 ### Bug Fixes and Improvements
 
+Reject oversized `idn-hostname` inputs before splitting or encoding the entire hostname when they cannot fit DNS limits. Long UTF-8 inputs that fit after UTS #46 mapping and normalization remain valid.
+
 Avoid repeating regex matches in `valid?/2` when `patternProperties` and `additionalProperties` share the same patterns. Object validation still checks every applicable subschema in rule order, including when collecting annotations for `unevaluatedProperties`. ([#71](github.com/xinz/jsonschex/pull/71))
 
 Reject malformed UTF-8 binaries instead of raising exceptions when validating `ipv6`, `uri`, `uri-reference`, `iri`, `iri-reference`, `uri-template`, and `regex` formats. With format assertions enabled, `valid?/2` returns `false` and `validate/2` reports a `:format` error for these inputs. ([#70](https://github.com/xinz/jsonschex/pull/70))

@@ -41,6 +41,28 @@ defmodule JSONSchex.Formats.RegressionTest do
     end
   end
 
+  @tag :performance
+  test "oversized hostnames and IPv6 addresses stop before whole-input conversion" do
+    for {format, unit} <- [{"idn-hostname", "a"}, {"idn-hostname", "界"}, {"idn-hostname", "a。"}, {"ipv6", "a:"}] do
+      small = String.duplicate(unit, 2_048)
+      large = String.duplicate(unit, 32_768)
+      baseline = rejection_reductions(format, small)
+      actual = rejection_reductions(format, large)
+
+      assert actual < baseline * 3,
+             "#{format} (#{unit}) grew from #{baseline} to #{actual} reductions for 16x the input"
+    end
+  end
+
+  defp rejection_reductions(format, value) do
+    refute Formats.valid?(format, value)
+    :erlang.garbage_collect()
+    {:reductions, before} = Process.info(self(), :reductions)
+    for _ <- 1..5, do: refute(Formats.valid?(format, value))
+    {:reductions, after_validation} = Process.info(self(), :reductions)
+    after_validation - before
+  end
+
   test "invalid UTF-8 inside regex classes and URI template expressions is rejected" do
     refute Formats.valid?("regex", "[" <> <<0xFF>> <> "]")
     refute Formats.valid?("uri-template", "{?" <> <<0xFF>> <> "}")

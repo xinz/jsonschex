@@ -179,6 +179,8 @@ A quoted local part must end with an unescaped double quote. The empty quoted fo
 - `hostname` — DNS hostname (e.g., `"example.com"`)
 - `idn-hostname` — Internationalized hostname (requires `idna` dependency)
 
+For `idn-hostname`, the 63-byte label and 253-byte hostname limits apply to the ASCII representation after non-transitional UTS #46 mapping, NFC normalization, and IDNA encoding. They are not limits on the original UTF-8 input. For example, `example。com` and `example.com` use the same separator after mapping.
+
 #### IP Address Formats
 - `ipv4` — IPv4 address (e.g., `"192.168.1.1"`)
 - `ipv6` — IPv6 address (e.g., `"2001:0db8:85a3::8a2e:0370:7334"`)
