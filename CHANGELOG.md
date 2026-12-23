@@ -10,7 +10,7 @@
 
 ### Bug Fixes and Improvements
 
-Reject oversized `idn-hostname` inputs before splitting or encoding the entire hostname when they cannot fit DNS limits. Long UTF-8 inputs that fit after UTS #46 mapping and normalization remain valid.
+Reject oversized `idn-hostname` inputs before splitting or encoding the entire hostname when they cannot fit DNS limits. Long UTF-8 inputs that fit after UTS #46 mapping and normalization remain valid. ([#72](https://github.com/xinz/jsonschex/pull/72))
 
 Avoid repeating regex matches in `valid?/2` when `patternProperties` and `additionalProperties` share the same patterns. Object validation still checks every applicable subschema in rule order, including when collecting annotations for `unevaluatedProperties`. ([#71](github.com/xinz/jsonschex/pull/71))
 
