@@ -87,6 +87,9 @@ defmodule JSONSchex.Compiler do
     :contentSchema
   ]
 
+  @doc false
+  defguard is_local_rule(name) when name in @local_rules
+
   defp vocab_supported?(supported, uri) when is_list(supported), do: uri in supported
 
   @doc """
@@ -856,7 +859,7 @@ defmodule JSONSchex.Compiler do
   end
 
   defp partition_rules([%Rule{name: name} = rule | rest], guards_rev, locals_rev, deferred_rev)
-       when name in @local_rules do
+       when is_local_rule(name) do
     partition_rules(rest, guards_rev, [rule | locals_rev], deferred_rev)
   end
 

@@ -3,6 +3,11 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
 
   alias JSONSchex.Types.{Rule, Schema}
 
+  @sibling_orders [
+    [:patternProperties, :additionalProperties],
+    [:additionalProperties, :patternProperties]
+  ]
+
   test "cached classification preserves overlapping pattern diagnostics in both sibling orders" do
     assert {:ok, compiled} =
              JSONSchex.compile(%{
@@ -189,11 +194,163 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
     assert :ok == JSONSchex.validate(cached, data)
     assert :ok == JSONSchex.validate(uncached, data)
 
-    cached_work = validation_reductions(cached, data, 10)
-    uncached_work = validation_reductions(uncached, data, 10)
+    cached_work = validation_reductions(10, fn -> :ok = JSONSchex.validate(cached, data) end)
+    uncached_work = validation_reductions(10, fn -> :ok = JSONSchex.validate(uncached, data) end)
 
     assert cached_work * 100 < uncached_work * 85,
            "cached used #{cached_work} vs uncached #{uncached_work} reductions"
+  end
+
+  for [first, _] = pair <- @sibling_orders do
+    @tag :performance
+    test "valid? avoids a second regex pass with #{first} first, including after saturation" do
+      # Use non-predefined shapes so the workload includes actual regex execution.
+      patterns = Map.new(1..48, fn i -> {"^pattern-#{i}-[ab]", true} end)
+      raw = %{"patternProperties" => patterns, "additionalProperties" => %{"type" => "integer"}}
+      data = Map.new(1..48, fn i -> {"field-#{i}", i} end)
+      pair = unquote(pair)
+
+      for {extra, order} <- [
+            {%{}, pair},
+            {%{"propertyNames" => true}, List.insert_at(pair, 1, :propertyNames)},
+            {%{"unevaluatedProperties" => false}, pair},
+            {%{"allOf" => [%{"additionalProperties" => true}], "unevaluatedProperties" => false}, [:allOf | pair]}
+          ] do
+        {:ok, schema} = JSONSchex.compile(Map.merge(raw, extra))
+        cached = reorder_rules(schema, order)
+        uncached = uncached_additional_patterns(cached)
+        cached_work = validation_reductions(5, fn -> true = JSONSchex.valid?(cached, data) end)
+        uncached_work = validation_reductions(5, fn -> true = JSONSchex.valid?(uncached, data) end)
+        assert cached_work * 100 < uncached_work * 80
+      end
+    end
+  end
+
+  @tag :performance
+  test "unpaired object rules stay on the fast path when other rules follow" do
+    data = %{"x" => 1}
+    integer = %{"type" => "integer"}
+
+    for {raw, name} <- [
+          {%{"properties" => %{"x" => integer}, "additionalProperties" => false}, :additionalProperties},
+          {%{"patternProperties" => %{"^x" => integer}}, :patternProperties}
+        ],
+        tail <- [
+          %{"allOf" => [true]},
+          %{"dependentSchemas" => %{"y" => true}, "anyOf" => [true], "allOf" => [true]}
+        ] do
+      {:ok, schema} = JSONSchex.compile(Map.merge(raw, tail))
+      # Move the candidate last so both versions execute the same successful
+      # rules, but only the original has a tail that could trigger a scan.
+      {candidate, others} = Enum.split_with(schema.rules, &(&1.name == name))
+      assert [%Rule{}] = candidate
+      refute List.last(schema.rules).name == name
+      assert_fast_path(schema, %{schema | rules: others ++ candidate}, data)
+    end
+
+    # An always-valid sibling doesn't need classification, even with patterns.
+    raw = %{"patternProperties" => %{"^x" => integer}, "allOf" => [true]}
+    {:ok, control} = JSONSchex.compile(raw)
+    {:ok, schema} = JSONSchex.compile(Map.put(raw, "additionalProperties", true))
+    assert_fast_path(schema, control, data)
+  end
+
+  @tag :performance
+  test "unpaired rules do not scan trailing finalizers before or after saturation" do
+    for raw <- [
+          %{"additionalProperties" => true},
+          %{"patternProperties" => %{"^x" => true}},
+          %{"properties" => %{"x" => true}, "additionalProperties" => false}
+        ] do
+      {:ok, schema} = JSONSchex.compile(Map.put(raw, "unevaluatedProperties", false))
+      # Keep annotation dispatch enabled. The finalizer is redundant because
+      # the preceding rules already cover the only key in the instance.
+      control = %{schema | rules: List.delete_at(schema.rules, -1)}
+      assert_fast_path(schema, control, %{"x" => 1})
+    end
+  end
+
+  defp assert_fast_path(schema, control, data) do
+    actual = validation_reductions(5_000, fn -> true = JSONSchex.valid?(schema, data) end)
+    baseline = validation_reductions(5_000, fn -> true = JSONSchex.valid?(control, data) end)
+    assert actual * 100 < baseline * 120,
+           "#{inspect(Enum.map(schema.rules, & &1.name))} used #{actual} vs #{baseline} reductions"
+  end
+
+  test "adjacent siblings require a unique pair and the same ordered matchers" do
+    {:ok, compiled} = JSONSchex.compile(Map.put(runtime_schema(2, false), "allOf", [true]))
+
+    for order <- @sibling_orders do
+      schema = reorder_rules(compiled, order)
+      [first, second, _other] = schema.rules
+      assert {_, _} = JSONSchex.Validator.matching_pattern_rules(schema.rules)
+      refute JSONSchex.Validator.matching_pattern_rules(uncached_additional_patterns(schema).rules)
+
+      # A duplicate can occur beyond an unrelated rule in a manually built schema.
+      for duplicate <- [first, second] do
+        refute JSONSchex.Validator.matching_pattern_rules(schema.rules ++ [duplicate])
+      end
+    end
+  end
+
+  test "adjacent siblings resume at the next assertion even after saturation" do
+    raw = %{
+      "patternProperties" => %{"^x[0-9]" => %{"type" => "integer"}},
+      "additionalProperties" => %{"type" => "boolean"},
+      "allOf" => [%{"required" => ["ok"]}]
+    }
+
+    for doc <- [raw, Map.put(raw, "unevaluatedProperties", false)], order <- @sibling_orders do
+      {:ok, compiled} = JSONSchex.compile(doc)
+      schema = reorder_rules(compiled, order)
+      assert JSONSchex.valid?(schema, %{"x1" => 1, "ok" => true})
+      refute JSONSchex.valid?(schema, %{"x1" => 1, "other" => true})
+    end
+  end
+
+  test "valid? applies every pattern to declared keys and keeps prior annotations separate" do
+    raw = %{
+      "properties" => %{"x1" => true, "known" => true},
+      "patternProperties" => %{"^x" => true, "[0-9]$" => %{"type" => "integer"}, "^x[0-9]" => %{"minimum" => 1}},
+      "additionalProperties" => %{"type" => "boolean"},
+      "allOf" => [%{"properties" => %{"extra" => true}}],
+      "unevaluatedProperties" => false
+    }
+    {:ok, compiled} = JSONSchex.compile(raw)
+
+    for [first, second] <- @sibling_orders do
+      schema = reorder_rules(compiled, [:allOf, first, :properties, second])
+      data = %{"x1" => 1, "known" => nil, "x2" => 2, "extra" => false, "x" => nil}
+      assert JSONSchex.valid?(schema, data)
+      for {key, value} <- [{"x1", "bad"}, {"x1", 0}, {"x2", "bad"}, {"x2", 0}, {"extra", 3}] do
+        refute JSONSchex.valid?(schema, Map.put(data, key, value))
+      end
+    end
+  end
+
+  test "valid? does not run the second sibling before an intervening failure" do
+    ref = %{"$ref" => "https://example.test/late"}
+    raw = %{
+      "properties" => %{"stop" => false},
+      "patternProperties" => %{"^x[0-9]" => ref},
+      "additionalProperties" => ref
+    }
+    loader = fn uri ->
+      send(self(), {:loaded, uri})
+      {:ok, true}
+    end
+
+    # The intermediate assertion must still run after all keys are covered.
+    saturated = %{"allOf" => [%{"additionalProperties" => true}], "unevaluatedProperties" => false}
+
+    for {extra, prefix} <- [{%{}, []}, {%{"unevaluatedProperties" => false}, []}, {saturated, [:allOf]}],
+        [first, second] <- @sibling_orders do
+      {:ok, compiled} = JSONSchex.compile(Map.merge(raw, extra), loader: loader)
+      schema = reorder_rules(compiled, prefix ++ [first, :properties, second])
+      key = if first == :patternProperties, do: "other", else: "x1"
+      refute JSONSchex.valid?(schema, %{"stop" => 0, key => 1})
+      refute_received {:loaded, _}
+    end
   end
 
   defp runtime_schema(width, additional_properties) do
@@ -240,13 +397,12 @@ defmodule JSONSchex.Test.ValidatorPatternMatchCacheTest do
     %{schema | rules: updated_rules}
   end
 
-  defp validation_reductions(schema, data, iterations) do
+  defp validation_reductions(iterations, validate) do
+    validate.()
     :erlang.garbage_collect()
     {:reductions, before} = Process.info(self(), :reductions)
 
-    Enum.each(1..iterations, fn _ ->
-      :ok = JSONSchex.validate(schema, data)
-    end)
+    Enum.each(1..iterations, fn _ -> validate.() end)
 
     {:reductions, after_validation} = Process.info(self(), :reductions)
     after_validation - before
