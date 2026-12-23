@@ -36,9 +36,17 @@ defmodule JSONSchex.Test.DepsIdnaLoadedTest do
       assert JSONSchex.Formats.Hostname.valid_idn?("example．com") == true
       assert JSONSchex.Formats.Hostname.valid_idn?("example｡com") == true
 
-      # 3. Non-ASCII characters should raise
-      assert_raise RuntimeError, ~r/The optional dependency :idna is required/, fn ->
-        JSONSchex.Formats.Hostname.valid_idn?("exämple.com")
+      # Equivalent dots can make a valid ASCII hostname longer than 253 bytes on input.
+      longest = String.duplicate("a。", 126) <> "a"
+      assert JSONSchex.Formats.Hostname.valid_idn?(longest)
+      refute JSONSchex.Formats.Hostname.valid_idn?(longest <> "a")
+      refute JSONSchex.Formats.Hostname.valid_idn?(String.duplicate("a", 100_000))
+
+      # Exercise both the short-input path and the long-input scanner.
+      for hostname <- ["exämple.com", String.duplicate("a.", 32) <> "exämple.com"] do
+        assert_raise RuntimeError, ~r/The optional dependency :idna is required/, fn ->
+          JSONSchex.Formats.Hostname.valid_idn?(hostname)
+        end
       end
     end)
   end
@@ -75,9 +83,15 @@ defmodule JSONSchex.Test.DepsIdnaLoadedTest do
   end
 
   defp recompile_hostname do
-    # Suppress "redefining module JSONSchex.Formats.Hostname" warnings
-    ExUnit.CaptureIO.capture_io(:stderr, fn ->
-      Code.compile_file(@hostname_source)
-    end)
+    # Ignore only the expected module redefinition, not warnings in either dependency mode.
+    previous = Code.get_compiler_option(:ignore_module_conflict)
+    Code.put_compiler_option(:ignore_module_conflict, true)
+
+    try do
+      warnings = ExUnit.CaptureIO.capture_io(:stderr, fn -> Code.compile_file(@hostname_source) end)
+      assert warnings == ""
+    after
+      Code.put_compiler_option(:ignore_module_conflict, previous)
+    end
   end
 end
