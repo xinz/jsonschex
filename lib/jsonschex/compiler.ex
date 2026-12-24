@@ -753,9 +753,26 @@ defmodule JSONSchex.Compiler do
     %{error | path: [keyword, entry | (path || [])]}
   end
 
-  defp string_list?([]), do: true
-  defp string_list?([head | tail]) when is_binary(head), do: string_list?(tail)
-  defp string_list?(_), do: false
+  defp validate_string_array([]), do: :ok
+  defp validate_string_array([str]) when is_binary(str), do: :ok
+
+  defp validate_string_array([str, str]) when is_binary(str), do: :duplicate
+  defp validate_string_array([str1, str2]) when is_binary(str1) and is_binary(str2), do: :ok
+
+  defp validate_string_array(list) when is_list(list), do: do_validate_string_array(list, %{})
+  defp validate_string_array(_), do: :invalid_type
+
+  defp do_validate_string_array([], _seen), do: :ok
+
+  defp do_validate_string_array([head | tail], seen) when is_binary(head) do
+    if is_map_key(seen, head) do
+      :duplicate
+    else
+      do_validate_string_array(tail, Map.put(seen, head, true))
+    end
+  end
+
+  defp do_validate_string_array(_, _seen), do: :invalid_type
 
   defp resolve_uri(parent, id, "draft2020_12"),
     do: parent |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
@@ -1326,14 +1343,19 @@ defmodule JSONSchex.Compiler do
   defp compile_keyword({"required", []}, _, _base, _vocabs, _ctx), do: {:ok, nil}
 
   defp compile_keyword({"required", req}, _, _base, _vocabs, _ctx) when is_list(req) do
-    if string_list?(req) do
-      {:ok,
-       %Rule{
-         name: :required,
-         params: req
-       }}
-    else
-      invalid_keyword_value("required", req, "array_of_strings")
+    case validate_string_array(req) do
+      :ok ->
+        {:ok,
+         %Rule{
+           name: :required,
+           params: req
+         }}
+
+      :duplicate ->
+        invalid_keyword_value("required", req, "unique_array_of_strings")
+
+      :invalid_type ->
+        invalid_keyword_value("required", req, "array_of_strings")
     end
   end
 
@@ -1438,10 +1460,15 @@ defmodule JSONSchex.Compiler do
           {:halt, invalid_keyword_value("dependencies", key, "string_keys")}
 
         {key, dep_list}, {:ok, {req_acc, schema_acc}} when is_list(dep_list) ->
-          if string_list?(dep_list) do
-            {:cont, {:ok, {Map.put(req_acc, key, dep_list), schema_acc}}}
-          else
-            {:halt, invalid_entry_value("dependencies", key, dep_list, "array_of_strings")}
+          case validate_string_array(dep_list) do
+            :ok ->
+              {:cont, {:ok, {Map.put(req_acc, key, dep_list), schema_acc}}}
+
+            :duplicate ->
+              {:halt, invalid_entry_value("dependencies", key, dep_list, "unique_array_of_strings")}
+
+            :invalid_type ->
+              {:halt, invalid_entry_value("dependencies", key, dep_list, "array_of_strings")}
           end
 
         {key, dep_schema}, {:ok, {req_acc, schema_acc}}
@@ -1481,10 +1508,15 @@ defmodule JSONSchex.Compiler do
         {:halt, invalid_keyword_value("dependentRequired", key, "string_keys")}
 
       {key, req_keys}, :ok ->
-        if is_list(req_keys) and string_list?(req_keys) do
-          {:cont, :ok}
-        else
-          {:halt, invalid_entry_value("dependentRequired", key, req_keys, "array_of_strings")}
+        case validate_string_array(req_keys) do
+          :ok ->
+            {:cont, :ok}
+
+          :duplicate ->
+            {:halt, invalid_entry_value("dependentRequired", key, req_keys, "unique_array_of_strings")}
+
+          :invalid_type ->
+            {:halt, invalid_entry_value("dependentRequired", key, req_keys, "array_of_strings")}
         end
     end)
     |> case do
@@ -1890,6 +1922,10 @@ defmodule JSONSchex.Compiler do
       true ->
         :ok
     end
+  end
+
+  defp compile_applicator(name, [], _base, _vocabs, _ctx) do
+    invalid_keyword_value(Atom.to_string(name), [], "non_empty_array")
   end
 
   defp compile_applicator(name, schemas, base, vocabs, ctx) when is_list(schemas) do

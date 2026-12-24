@@ -381,6 +381,10 @@ defmodule JSONSchex.Validator.Keywords do
     {:ok, MapSet.new(List.flatten(merged_keys))}
   end
 
+  defp reduce_anyOf([], data, path, _root, _sub_eval, 0, _merged_keys, []) do
+    {:error, [%Error{path: path, rule: :anyOf, value: data, context: %ErrorContext{input: data}}]}
+  end
+
   defp reduce_anyOf([], _data, _path, _root, _sub_eval, 0, _merged_keys, error_lists) do
     {:error, List.flatten(Enum.reverse(error_lists))}
   end
@@ -417,6 +421,10 @@ defmodule JSONSchex.Validator.Keywords do
 
   defp reduce_oneOf([], _data, _path, _root, _sub_eval, 1, first_keys, _acc_errs) do
     {:ok, first_keys}
+  end
+
+  defp reduce_oneOf([], data, path, _root, _sub_eval, 0, _first_keys, []) do
+    {:error, [%Error{path: path, rule: :oneOf, value: data, context: %ErrorContext{contrast: 0, input: data}}]}
   end
 
   defp reduce_oneOf([], _data, _path, _root, _sub_eval, 0, _first_keys, acc_errs) do
