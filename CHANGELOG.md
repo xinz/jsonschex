@@ -11,7 +11,7 @@
 
 ### Bug Fixes and Improvements
 
-Ignore Draft 2020-12 `contentSchema` when no sibling `contentMediaType` is present on the same schema object, even with `content_assertion: true`, matching Draft 2020-12 Validation §8.5. Sibling `contentEncoding` assertions still run, media types are not inherited from parent or sibling branches, and valid `contentMediaType` + `contentSchema` decoding and diagnostics are preserved.
+Ignore Draft 2020-12 `contentSchema` when no sibling `contentMediaType` is present on the same schema object, even with `content_assertion: true`, matching Draft 2020-12 Validation §8.5. Sibling `contentEncoding` assertions still run, media types are not inherited from parent or sibling branches, and valid `contentMediaType` + `contentSchema` decoding and diagnostics are preserved. ([#77](https://github.com/xinz/jsonschex/pull/77))
 
 Fix `JSONSchex.compile_fragment/2` and `JSONSchex.compile/2` when an anonymous containing document is identified only by `:base_uri` (or a URI `:entry`) and an entry or embedded `$id` subschema references back to that document. Back-references now resolve against the containing document without calling `:loader` or eagerly compiling non-schema containing documents (such as OpenAPI documents), while preserving explicit root `$id` semantics and genuine external loader requests. ([#76](https://github.com/xinz/jsonschex/pull/76))
 
