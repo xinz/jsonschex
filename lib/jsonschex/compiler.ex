@@ -731,26 +731,26 @@ defmodule JSONSchex.Compiler do
      }}
   end
 
-  defp invalid_entry_value(keyword, key, value, contrast) do
+  defp invalid_entry_value(keyword, entry_key, value, contrast) do
     {:error,
      %Error{
        rule: :invalid_keyword_value,
-       path: [keyword, key],
+       path: [keyword, entry_key],
        value: value,
        context: %ErrorContext{contrast: contrast, input: value, error_detail: keyword}
      }}
   end
 
-  defp wrap_entry_schema_error(%Error{path: [], context: %ErrorContext{} = context} = error, keyword, key) do
-    %{error | path: [keyword, key], context: %{context | error_detail: keyword}}
+  defp wrap_entry_schema_error(%Error{path: [], context: %ErrorContext{} = context} = error, keyword, entry) do
+    %{error | path: [keyword, entry], context: %{context | error_detail: keyword}}
   end
 
-  defp wrap_entry_schema_error(%Error{path: []} = error, keyword, key) do
-    %{error | path: [keyword, key]}
+  defp wrap_entry_schema_error(%Error{path: []} = error, keyword, entry) do
+    %{error | path: [keyword, entry]}
   end
 
-  defp wrap_entry_schema_error(%Error{path: path} = error, keyword, key) do
-    %{error | path: [keyword, key | (path || [])]}
+  defp wrap_entry_schema_error(%Error{path: path} = error, keyword, entry) do
+    %{error | path: [keyword, entry | (path || [])]}
   end
 
   defp string_list?([]), do: true
