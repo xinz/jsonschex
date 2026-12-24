@@ -1002,4 +1002,132 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert %Error{rule: :invalid_keyword_value, path: ["pattern"], value: 123} = detail
     end
   end
+
+  describe "non-empty array and string uniqueness constraints" do
+    test "rejects empty allOf, anyOf, and oneOf arrays in both drafts" do
+      for draft <- ["draft7", "draft2020_12"], kw <- ["allOf", "anyOf", "oneOf"] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{kw => []}, draft: draft)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == [kw]
+        assert error.value == []
+        assert error.context.contrast == "non_empty_array"
+        assert JSONSchex.format_error(error) == "Keyword '#{kw}' must be a non-empty array, got: []"
+
+        assert {:error, %Error{path: ["properties", "x", ^kw]}} =
+                 JSONSchex.compile(%{"properties" => %{"x" => %{kw => []}}}, draft: draft)
+      end
+    end
+
+    test "rejects duplicate strings in required, dependencies, and dependentRequired" do
+      for draft <- ["draft7", "draft2020_12"], dup <- [["a", "a"], ["a", "b", "a"]] do
+        assert {:error, %Error{} = req_err} = JSONSchex.compile(%{"required" => dup}, draft: draft)
+        assert req_err.rule == :invalid_keyword_value
+        assert req_err.path == ["required"]
+        assert req_err.value == dup
+        assert req_err.context.contrast == "unique_array_of_strings"
+
+        assert JSONSchex.format_error(req_err) ==
+                 "Keyword 'required' must be an array of unique strings, got: #{inspect(dup)}"
+
+        assert {:error, %Error{} = dep_err} =
+                 JSONSchex.compile(%{"dependencies" => %{"a" => dup}}, draft: draft)
+
+        assert dep_err.rule == :invalid_keyword_value
+        assert dep_err.path == ["dependencies", "a"]
+        assert dep_err.value == dup
+        assert dep_err.context.contrast == "unique_array_of_strings"
+
+        assert JSONSchex.format_error(dep_err) ==
+                 "At /dependencies/a: Entry in 'dependencies' must be an array of unique strings, got: #{inspect(dup)}"
+      end
+
+      for dup <- [["x", "x"], ["x", "y", "x"]] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{"dependentRequired" => %{"a" => dup}})
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["dependentRequired", "a"]
+        assert error.value == dup
+        assert error.context.contrast == "unique_array_of_strings"
+
+        assert JSONSchex.format_error(error) ==
+                 "At /dependentRequired/a: Entry in 'dependentRequired' must be an array of unique strings, got: #{inspect(dup)}"
+      end
+
+      # Valid unique multi-element string arrays continue to compile and validate.
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:ok, compiled} =
+                 JSONSchex.compile(
+                   %{
+                     "required" => ["a", "b", "c"],
+                     "dependencies" => %{"a" => ["b", "c"]}
+                   },
+                   draft: draft
+                 )
+
+        assert :ok == JSONSchex.validate(compiled, %{"a" => 1, "b" => 2, "c" => 3})
+      end
+    end
+
+    test "preserves allowed empty arrays for required, dependencies, dependentRequired, enum, and prefixItems" do
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:ok, _} = JSONSchex.compile(%{"required" => []}, draft: draft)
+        assert {:ok, _} = JSONSchex.compile(%{"dependencies" => %{"a" => []}}, draft: draft)
+        assert {:ok, _} = JSONSchex.compile(%{"enum" => []}, draft: draft)
+      end
+
+      assert {:ok, _} = JSONSchex.compile(%{"dependentRequired" => %{"a" => []}})
+      assert {:ok, _} = JSONSchex.compile(%{"prefixItems" => []})
+    end
+
+    test "does not enforce non-empty or uniqueness rules on inactive keywords or Draft 7 $ref siblings" do
+      draft7_ref = %{
+        "$ref" => "#/definitions/ok",
+        "definitions" => %{"ok" => true},
+        "allOf" => [],
+        "anyOf" => [],
+        "oneOf" => [],
+        "required" => ["a", "a"],
+        "dependencies" => %{"a" => ["x", "x"]}
+      }
+
+      assert {:ok, compiled} = JSONSchex.compile(draft7_ref, draft: "draft7")
+      assert :ok == JSONSchex.validate(compiled, 1)
+
+      assert {:ok, _} = JSONSchex.compile(%{"dependentRequired" => %{"a" => ["x", "x"]}}, draft: "draft7")
+
+      core = "https://json-schema.org/draft/2020-12/vocab/core"
+      applicator = "https://json-schema.org/draft/2020-12/vocab/applicator"
+      validation = "https://json-schema.org/draft/2020-12/vocab/validation"
+
+      assert {:ok, _} =
+               JSONSchex.compile(%{
+                 "$schema" => "https://json-schema.org/draft/2020-12/schema",
+                 "$vocabulary" => %{core => true, validation => true},
+                 "allOf" => [],
+                 "anyOf" => [],
+                 "oneOf" => []
+               })
+
+      assert {:ok, _} =
+               JSONSchex.compile(%{
+                 "$schema" => "https://json-schema.org/draft/2020-12/schema",
+                 "$vocabulary" => %{core => true, applicator => true},
+                 "required" => ["a", "a"],
+                 "dependentRequired" => %{"a" => ["x", "x"]}
+               })
+    end
+
+    test "direct empty anyOf and oneOf rules return structured non-empty error lists" do
+      context = {[], nil, nil}
+
+      assert {:error, [%Error{rule: :anyOf, path: [], value: 1} = any_err]} =
+               JSONSchex.Validator.Rules.apply(%JSONSchex.Types.Rule{name: :anyOf, params: []}, 1, context)
+
+      assert JSONSchex.format_error(any_err) == "Failed 'anyOf' constraint: Value 1 matched no subschemas"
+
+      assert {:error, [%Error{rule: :oneOf, path: [], value: 1} = one_err]} =
+               JSONSchex.Validator.Rules.apply(%JSONSchex.Types.Rule{name: :oneOf, params: []}, 1, context)
+
+      assert JSONSchex.format_error(one_err) == "Failed 'oneOf' constraint: Value 1 matched no subschemas"
+    end
+  end
 end

@@ -121,6 +121,14 @@ defmodule JSONSchex.ErrorFormatter do
     "Array must contain at most #{max} matching items, found #{count}"
   end
 
+  defp format_message(%Error{rule: :anyOf, context: %{input: input}}) do
+    "Failed 'anyOf' constraint: Value #{inspect(input)} matched no subschemas"
+  end
+
+  defp format_message(%Error{rule: :oneOf, context: %{contrast: 0, input: input}}) do
+    "Failed 'oneOf' constraint: Value #{inspect(input)} matched no subschemas"
+  end
+
   defp format_message(%Error{rule: :oneOf, context: %{contrast: 1, input: input}}) do
     "Failed 'oneOf' constraint: Value #{inspect(input)} is ambiguous because it matched multiple subschemas"
   end
@@ -247,7 +255,15 @@ defmodule JSONSchex.ErrorFormatter do
   end
 
   defp format_invalid_keyword(kw, value, %{contrast: contrast})
-       when contrast in ["object", "array", "array_of_strings", "schema", "schema_or_array_of_strings"] do
+       when contrast in [
+              "object",
+              "array",
+              "non_empty_array",
+              "array_of_strings",
+              "unique_array_of_strings",
+              "schema",
+              "schema_or_array_of_strings"
+            ] do
     "Keyword '#{kw}' must be #{invalid_value_expectation(contrast)}, got: #{inspect(value)}"
   end
 
@@ -291,7 +307,9 @@ defmodule JSONSchex.ErrorFormatter do
 
   defp invalid_value_expectation("object"), do: "an object"
   defp invalid_value_expectation("array"), do: "an array"
+  defp invalid_value_expectation("non_empty_array"), do: "a non-empty array"
   defp invalid_value_expectation("array_of_strings"), do: "an array of strings"
+  defp invalid_value_expectation("unique_array_of_strings"), do: "an array of unique strings"
   defp invalid_value_expectation("schema"), do: "a schema"
   defp invalid_value_expectation("schema_or_array_of_strings"), do: "a schema or an array of strings"
   defp invalid_value_expectation(other), do: to_string(other)
