@@ -378,7 +378,7 @@ defmodule JSONSchex.Validator.Reference do
 
     # A retrieval-only document root need not have a registry key. Never use
     # that fallback for a tuple frame belonging to an isolated remote.
-    previous = if frame, do: Map.get(frame, base), else: Map.get(root.defs, base) || doc_root || root
+    previous = if frame, do: Map.get(frame, base), else: (Map.get(root.defs, base) || doc_root) || root
     resource != nil and previous != nil and same_document?(resource, owner) and same_owner?(previous, resource)
   end
 
