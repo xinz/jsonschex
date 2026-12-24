@@ -8,13 +8,13 @@ defmodule JSONSchex.Draft7.ScopeScanner do
   def scan_schema(schema, opts \\ []) do
     base_uri = Keyword.get(opts, :base_uri)
     owner = document_owner(schema, base_uri)
-    schema |> do_scan_schema(base_uri, new_state(), owner) |> finish(opts)
+    schema |> do_scan_schema(base_uri, new_state(), owner) |> finish(owner, opts)
   end
 
   def scan_document(document, base_uri, opts) do
     path = Keyword.get(opts, :schema_path)
     owner = document_owner(document, base_uri)
-    document |> do_scan_document(base_uri, new_state(), :document, path, owner) |> finish(opts)
+    document |> do_scan_document(base_uri, new_state(), :document, path, owner) |> finish(owner, opts)
   end
 
   defp new_state(fallback_resources \\ %{}) do
@@ -158,8 +158,8 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   defp scope_entry(schema, owner), do: %{schema: schema, resource: owner.resource}
 
-  defp finish(state, opts) do
-    discovered = follow_refs(state.pending, [], %{}, %{state | pending: []}, false)
+  defp finish(state, doc_owner, opts) do
+    discovered = follow_refs(state.pending, [], %{}, %{state | pending: []}, doc_owner, false)
     entries = Map.merge(discovered.fallback_resources, discovered.resources)
     registry = Map.new(entries, fn {id, entry} -> {id, entry.schema} end)
 
@@ -174,18 +174,18 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
   # Growth includes fallback identities and promotion to ordinary resources.
   # Replay attempted lookups too: their resource may now have a different raw root.
-  defp follow_refs([], replay_candidates, seen, state, true) when replay_candidates != [] do
-    follow_refs(Enum.reverse(replay_candidates), [], seen, state, false)
+  defp follow_refs([], replay_candidates, seen, state, doc_owner, true) when replay_candidates != [] do
+    follow_refs(Enum.reverse(replay_candidates), [], seen, state, doc_owner, false)
   end
-  defp follow_refs([], _replay_candidates, _seen, state, _grew?), do: state
+  defp follow_refs([], _replay_candidates, _seen, state, _doc_owner, _grew?), do: state
 
-  defp follow_refs([{owner, ref} = item | pending], replay_candidates, seen, state, grew?) do
-    {more, state, seen, changed?} = discover_reference(owner, ref, state, seen)
-    follow_refs(more ++ pending, [item | replay_candidates], seen, state, grew? or changed?)
+  defp follow_refs([{owner, ref} = item | pending], replay_candidates, seen, state, doc_owner, grew?) do
+    {more, state, seen, changed?} = discover_reference(owner, ref, state, seen, doc_owner)
+    follow_refs(more ++ pending, [item | replay_candidates], seen, state, doc_owner, grew? or changed?)
   end
 
-  defp discover_reference(owner, ref, state, seen) do
-    with {:ok, target_owner, pointer} <- pointer_owner(ref, owner, state),
+  defp discover_reference(owner, ref, state, seen, doc_owner) do
+    with {:ok, target_owner, pointer} <- pointer_owner(ref, owner, state, doc_owner),
          {:unseen, seen} <- visit_owner(target_owner, pointer, seen) do
       discover_target(target_owner, pointer, state, seen)
     else
@@ -245,7 +245,7 @@ defmodule JSONSchex.Draft7.ScopeScanner do
       map_size(updated.fallback_resources) > map_size(before.fallback_resources)
   end
 
-  defp pointer_owner(ref, owner, state) do
+  defp pointer_owner(ref, owner, state, doc_owner) do
     case URIUtil.split_fragment(ref) do
       {"", pointer} ->
         {:ok, owner, pointer}
@@ -257,28 +257,53 @@ defmodule JSONSchex.Draft7.ScopeScanner do
 
         if ref_base == resource_base,
           do: {:ok, owner, pointer},
-          else: lookup_pointer_owner(ref_base, pointer, owner.priority, state)
+          else: lookup_pointer_owner(ref_base, pointer, owner.priority, state, doc_owner)
     end
   end
 
-  defp lookup_pointer_owner(base_uri, pointer, priority, state) do
+  defp lookup_pointer_owner(base_uri, pointer, priority, state, doc_owner) do
     # Entering an ordinary resource cannot promote a fallback-derived reference.
-    {resource, priority} =
-      case Map.fetch(state.resources, base_uri) do
-        {:ok, resource} -> {resource, priority}
-        :error -> {Map.get(state.fallback_resources, base_uri), :fallback}
-      end
+    case Map.fetch(state.resources, base_uri) do
+      {:ok, resource} ->
+        build_pointer_owner(resource, base_uri, pointer, priority)
 
-    case resource do
-      %{schema: resource, resource: resource_context} when is_map(resource) ->
-        # Normalize only the resolution copy; the reference owner retains its ID.
-        owner = %{key: {:id, base_uri}, raw: Map.delete(resource, "$id"),
-                  base_uri: base_uri, priority: priority, resource: resource_context}
-        {:ok, owner, pointer}
-      _ ->
-        :unknown_resource
+      :error ->
+        case Map.fetch(state.fallback_resources, base_uri) do
+          {:ok, resource} ->
+            build_pointer_owner(resource, base_uri, pointer, :fallback)
+
+          :error ->
+            lookup_document_pointer_owner(base_uri, pointer, priority, doc_owner)
+        end
     end
   end
+
+  defp build_pointer_owner(%{schema: resource, resource: resource_context}, base_uri, pointer, priority)
+       when is_map(resource) do
+    # Normalize only the resolution copy; the reference owner retains its ID.
+    owner = %{key: {:id, base_uri}, raw: Map.delete(resource, "$id"),
+              base_uri: base_uri, priority: priority, resource: resource_context}
+    {:ok, owner, pointer}
+  end
+
+  defp build_pointer_owner(_resource, _base_uri, _pointer, _priority), do: :unknown_resource
+
+  defp lookup_document_pointer_owner(base_uri, pointer, priority, %{raw: raw} = doc_owner)
+       when base_uri != "" and is_map(raw) do
+    doc_base =
+      raw
+      |> ResourceContext.effective_base(doc_owner.base_uri, "draft7")
+      |> URIUtil.resource_base()
+
+    if doc_base == base_uri do
+      {:ok, %{doc_owner | priority: priority}, pointer}
+    else
+      :unknown_resource
+    end
+  end
+
+  defp lookup_document_pointer_owner(_base_uri, _pointer, _priority, _doc_owner),
+    do: :unknown_resource
 
   # Along a selected path, only the $ref sibling rule affects $id resolution.
   # Draft 7 ignores $id alongside $ref.

@@ -136,15 +136,28 @@ defmodule JSONSchex.Compiler do
   # Crossing an embedded $id can change a leaf's pointer root (`owner`)
   # without changing its document identity or dialect fallback (`source`).
   @doc false
-  @spec compile_reference_target(map() | boolean(), keyword(), map(), map() | nil) ::
-          {:ok, Schema.t()} | {:error, Error.t()}
+  @spec compile_reference_target(
+          map() | boolean(),
+          keyword(),
+          map(),
+          map() | {:owner_id, term()} | nil
+        ) :: {:ok, Schema.t()} | {:error, Error.t()}
   def compile_reference_target(target, opts, source, owner) when is_map(target) do
     document_dialect = source.document_dialect
+
+    {scope_mode, root_owner_id} =
+      case owner do
+        {:owner_id, id} -> {:schema, id}
+        nil -> {:schema, nil}
+        %{} -> {{:reference, owner}, nil}
+      end
+
     root = %{
       document: target,
       source_owner_id: source.owner_id,
+      root_owner_id: root_owner_id,
       base_uri: Keyword.get(opts, :base_uri),
-      scope_mode: if(is_nil(owner), do: :schema, else: {:reference, owner}),
+      scope_mode: scope_mode,
       fallback_source: if(is_binary(document_dialect), do: %{"$schema" => document_dialect})
     }
 
@@ -294,7 +307,17 @@ defmodule JSONSchex.Compiler do
               do: Map.merge(resolved_runtime_defs, root_compiled.local_refs),
               else: root_compiled.local_refs
 
-          root_compiled = %{root_compiled | defs: defs, local_refs: local_refs, loader: loader}
+          document_root =
+            document_root_entry(context_document, init_base, root_compiled, defs, scope_mode, ctx)
+
+          root_compiled = %{
+            root_compiled
+            | defs: defs,
+              local_refs: local_refs,
+              loader: loader,
+              document_root: document_root
+          }
+
           defs = bind_reference_roots(defs, resources, root_compiled, existing_defs)
           {:ok, %{root_compiled | defs: defs}}
       end
@@ -306,6 +329,11 @@ defmodule JSONSchex.Compiler do
   defp bind_entry_owner(compiled, raw, %{scope_mode: {:reference, owner}}, document_id) do
     id = owner.owner_id || new_owner_id(document_id)
     {%{compiled | raw: raw, owner_id: id, local_refs: owner.local_refs}, owner.existing_defs}
+  end
+
+  defp bind_entry_owner(compiled, raw, %{root_owner_id: id}, _document_id) when id != nil do
+    refs = if raw === compiled.raw, do: compiled.local_refs, else: %{}
+    {%{compiled | raw: raw, owner_id: id, local_refs: refs}, %{}}
   end
 
   # Only a whole document can execute its own rules on a root cache miss.
@@ -355,15 +383,49 @@ defmodule JSONSchex.Compiler do
   defp resource_owner_metadata(%{raw: raw, source_id: source_id}, schema, root_schema, defs, existing_defs) do
     base = URIUtil.resource_base(source_id)
 
-    if raw === root_schema.raw and base == URIUtil.resource_base(root_schema.source_id) do
-      {root_schema.local_refs, root_schema.owner_id}
-    else
-      case Map.get(defs, base) || existing_resource(existing_defs, base, root_schema.owner_id) do
-        %{raw: ^raw, local_refs: refs, owner_id: owner_id} -> {refs, owner_id}
-        _ -> {%{}, schema.owner_id}
-      end
+    cond do
+      raw === root_schema.raw and base == URIUtil.resource_base(root_schema.source_id) ->
+        {root_schema.local_refs, root_schema.owner_id}
+
+      match?(%{source_id: ^base, raw: ^raw}, root_schema.document_root) ->
+        {%{}, root_schema.document_root.owner_id}
+
+      true ->
+        case Map.get(defs, base) || existing_resource(existing_defs, base, root_schema.owner_id) do
+          %{raw: ^raw, local_refs: refs, owner_id: owner_id} -> {refs, owner_id}
+          _ -> {%{}, schema.owner_id}
+        end
     end
   end
+
+  # An anonymous containing document identified only by `:base_uri` has no `$id`
+  # entry in `defs`, and may not be a valid JSON Schema itself (for example,
+  # OpenAPI). Retain its raw handle for nested fragment back-references without
+  # compiling the containing document eagerly.
+  defp document_root_entry(context_document, init_base, root_compiled, defs, {:document, [_ | _]}, ctx)
+       when is_map(context_document) do
+    doc_base =
+      context_document
+      |> ResourceContext.effective_base(init_base, ctx.draft)
+      |> URIUtil.resource_base()
+
+    if doc_base == "" or Map.has_key?(defs, doc_base) do
+      nil
+    else
+      owner_id =
+        if root_compiled.raw === context_document and
+             URIUtil.resource_base(root_compiled.source_id) == doc_base do
+          root_compiled.owner_id
+        else
+          {ctx.document_id, :root}
+        end
+
+      %{source_id: doc_base, raw: context_document, owner_id: owner_id}
+    end
+  end
+
+  defp document_root_entry(_context_document, _init_base, _root_compiled, _defs, _scope_mode, _ctx),
+    do: nil
 
   # A JIT delta omits already registered child roots. Borrow their caches only
   # within this document: equal raw schemas may inherit different dialects.

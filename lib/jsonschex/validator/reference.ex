@@ -369,16 +369,21 @@ defmodule JSONSchex.Validator.Reference do
   end
 
   defp pending_owner?(base, frame, owner, local, root) do
+    doc_root = if is_nil(local), do: document_root_meta(base, root)
+
     resource =
       if base == URIUtil.resource_base(owner.source_id),
         do: owner,
-        else: Map.get(local || root.defs, base)
+        else: Map.get(local || root.defs, base) || doc_root
 
     # A retrieval-only document root need not have a registry key. Never use
     # that fallback for a tuple frame belonging to an isolated remote.
-    previous = if frame, do: Map.get(frame, base), else: Map.get(root.defs, base, root)
+    previous = if frame, do: Map.get(frame, base), else: Map.get(root.defs, base) || doc_root || root
     resource != nil and previous != nil and same_document?(resource, owner) and same_owner?(previous, resource)
   end
+
+  defp document_root_meta(base, %Schema{document_root: %{source_id: base} = doc_root}), do: doc_root
+  defp document_root_meta(_base, _root), do: nil
 
   defp lookup_dynamic_anchor_in_scope({base_uri, scope_defs}, anchor, defs) do
     key = base_uri <> "#" <> anchor
@@ -668,12 +673,21 @@ defmodule JSONSchex.Validator.Reference do
   defp resolve_missing_ref(ref_string, validation_context) do
     uri_to_load = resolve_relative_uri(validation_context.source_id, ref_string)
 
-    with nil <- check_registry_for_base(uri_to_load, validation_context.root_schema.defs),
+    with nil <- check_local_base(uri_to_load, validation_context.root_schema),
          :ok <- check_load_remote(validation_context.root_schema.loader, uri_to_load),
          result <- load_remote_schema(uri_to_load, validation_context) do
       result
     else
-      {:ok, base_schema, fragment} when is_map(base_schema) ->
+      {:registry, base_schema, fragment} when is_map(base_schema) ->
+        resolve_loaded_schema(base_schema, fragment, validation_context)
+
+      {:document_root, :compiled, base_schema, nil} ->
+        resolve_target({base_schema, :registry}, validation_context)
+
+      {:document_root, :document, doc_owner, nil} ->
+        resolve_document_root(validation_context, doc_owner)
+
+      {:document_root, _kind, base_schema, fragment} ->
         resolve_registry_base_match(validation_context, base_schema, fragment)
 
       :halt ->
@@ -731,7 +745,11 @@ defmodule JSONSchex.Validator.Reference do
       end
     else
       updated_context =
-        merge_defs_into_context(validation_context, shared_remote_defs(base_schema))
+        if base_schema.defs === validation_context.root_schema.defs do
+          validation_context
+        else
+          merge_defs_into_context(validation_context, shared_remote_defs(base_schema))
+        end
 
       origin = target_origin_for(base_schema, updated_context)
 
@@ -776,25 +794,75 @@ defmodule JSONSchex.Validator.Reference do
     end
   end
 
+  defp merge_defs_into_context(validation_context, new_defs) when map_size(new_defs) == 0,
+    do: validation_context
+
   defp merge_defs_into_context(validation_context, new_defs) when is_map(new_defs) do
     merged_defs = Map.merge(validation_context.root_schema.defs, new_defs)
     updated_root = %{validation_context.root_schema | defs: merged_defs}
     %{validation_context | root_schema: updated_root}
   end
 
-  defp check_registry_for_base(uri, registry) do
+  # Check registered bases first, then an anonymous containing document
+  # identified only by its retrieval URI, before falling through to `loader`.
+  defp check_local_base(uri, %Schema{defs: defs} = root) do
     case URIUtil.split_fragment(uri) do
       {"", _} ->
         nil
 
-      {_base, nil} ->
-        nil
-
       {base, fragment} ->
-        case Map.get(registry, base) do
-          nil -> nil
-          schema -> {:ok, schema, fragment}
+        case Map.get(defs, base) do
+          nil ->
+            case matching_document_root(base, root) do
+              {kind, base_schema} -> {:document_root, kind, base_schema, fragment}
+              nil -> nil
+            end
+
+          schema ->
+            {:registry, schema, fragment}
         end
+    end
+  end
+
+  defp matching_document_root(base, %Schema{owner_id: {_, :root}} = root) do
+    if URIUtil.resource_base(root.source_id) == base, do: {:compiled, root}
+  end
+
+  defp matching_document_root(
+         base,
+         %Schema{document_root: %{source_id: base, raw: raw, owner_id: owner_id}} = root
+       ) do
+    local_refs =
+      if raw === root.raw and URIUtil.resource_base(root.source_id) == base,
+        do: root.local_refs,
+        else: %{}
+
+    {:document,
+     %Schema{
+       source_id: base,
+       raw: raw,
+       document_dialect: root.document_dialect,
+       owner_id: owner_id,
+       local_refs: local_refs,
+       defs: root.defs,
+       loader: root.loader,
+       format_assertion: root.format_assertion,
+       content_assertion: root.content_assertion,
+       draft: root.draft
+     }}
+  end
+
+  defp matching_document_root(_base, _root), do: nil
+
+  defp resolve_document_root(validation_context, doc_owner) do
+    case resolve_jit("#", validation_context, doc_owner, :registry) do
+      {:ok, target, context} ->
+        root = context.root_schema
+        defs = Map.put_new(root.defs, doc_owner.source_id, target)
+        {:ok, target, %{context | root_schema: %{root | defs: defs}}}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -1152,7 +1220,15 @@ defmodule JSONSchex.Validator.Reference do
   # Standalone compilation sees the target (possibly with an inherited $schema),
   # not its original pointer root. Only a resource root owns the resulting cache.
   defp compile_standalone_target(target, opts, owner, resource, kind) do
-    with {:ok, compiled} <- Compiler.compile_reference_target(target, opts, owner, nil) do
+    # Recompiling the owner's own root (for example, an anonymous containing
+    # document) must keep its owner_id so newly discovered anchors stay bound to
+    # the same resource identity as the root entry.
+    owner_arg =
+      if kind == :root and resource === owner.raw and owner.owner_id != nil,
+        do: {:owner_id, owner.owner_id},
+        else: nil
+
+    with {:ok, compiled} <- Compiler.compile_reference_target(target, opts, owner, owner_arg) do
       case kind do
         :root ->
           {:ok, %{compiled | raw: resource, document_dialect: owner.document_dialect}}
