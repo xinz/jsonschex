@@ -19,9 +19,34 @@ defmodule JSONSchex.Test.CompileFragment do
     def schema, do: @schema
   end
 
+  defmodule CompileTimeAnonymousDocBackRefValidator do
+    use JSONSchex
+
+    @doc_schema %{
+      "shared" => %{"type" => "string"},
+      "entry" => %{"$id" => "sub.json", "$ref" => "doc.json#/shared"}
+    }
+
+    defvalidator :validate_entry,
+                 JSONSchex.Schema.compile_fragment!(
+                   @doc_schema,
+                   entry: "#/entry",
+                   base_uri: "https://e.test/doc.json"
+                 )
+  end
+
   test "compile-time fragment macro embeds the compiled schema" do
     assert :ok == JSONSchex.validate(CompileTimeFragmentSchema.schema(), "Ada")
     assert {:error, [%{rule: :type}]} = JSONSchex.validate(CompileTimeFragmentSchema.schema(), 123)
+  end
+
+  test "defvalidator and compile_fragment! retain anonymous containing-document back-refs" do
+    assert CompileTimeAnonymousDocBackRefValidator.validate_entry?("ok")
+    assert :ok == CompileTimeAnonymousDocBackRefValidator.validate_entry("ok")
+    refute CompileTimeAnonymousDocBackRefValidator.validate_entry?(1)
+
+    assert {:error, [%{rule: :type, context: %{contrast: "string"}}]} =
+             CompileTimeAnonymousDocBackRefValidator.validate_entry(1)
   end
 
   @request_body_pointer "#/paths/~1users/post/requestBody/content/application~1json/schema"
@@ -501,6 +526,13 @@ defmodule JSONSchex.Test.CompileFragment do
   end
 
   test "retains containing-document context outside a nested entry resource" do
+    parent = self()
+
+    loader = fn uri ->
+      send(parent, {:unexpected_load, uri})
+      {:error, {:unexpected_load, uri}}
+    end
+
     document = %{
       "components" => %{
         "schemas" => %{"Value" => %{"type" => "integer"}}
@@ -511,15 +543,768 @@ defmodule JSONSchex.Test.CompileFragment do
       }
     }
 
-    assert {:ok, bundled} =
-             JSONSchex.bundle_fragment(document,
-               entry: "#/container/schema",
-               base_uri: @base_uri
+    opts = [entry: "#/container/schema", base_uri: @base_uri, loader: loader]
+
+    assert {:ok, direct} = JSONSchex.compile_fragment(document, opts)
+    assert {:ok, bundled} = JSONSchex.bundle_fragment(document, opts)
+    assert {:ok, standalone} = JSONSchex.compile(bundled)
+
+    for compiled <- [direct, standalone] do
+      assert :ok == JSONSchex.validate(compiled, 123)
+      assert JSONSchex.valid?(compiled, 123)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, "123")
+      refute JSONSchex.valid?(compiled, "123")
+    end
+
+    refute_received {:unexpected_load, _}
+  end
+
+  for draft <- ["draft2020_12", "draft7"] do
+    test "independent $id entry resolves back-refs to an anonymous containing document without loader (#{draft})" do
+      parent = self()
+
+      loader = fn uri ->
+        send(parent, {:loaded, uri})
+        {:error, {:unexpected_load, uri}}
+      end
+
+      entry =
+        if unquote(draft) == "draft7" do
+          %{"$id" => "sub.json", "allOf" => [%{"$ref" => "doc.json#/shared"}]}
+        else
+          %{"$id" => "sub.json", "$ref" => "doc.json#/shared"}
+        end
+
+      document = %{
+        "shared" => %{"type" => "string"},
+        "entry" => entry
+      }
+
+      opts = [
+        entry: "#/entry",
+        base_uri: "https://e.test/doc.json",
+        draft: unquote(draft),
+        loader: loader
+      ]
+
+      assert {:ok, direct} = JSONSchex.compile_fragment(document, opts)
+      assert {:ok, direct_no_loader} = JSONSchex.compile_fragment(document, Keyword.delete(opts, :loader))
+      assert {:ok, bundled} = JSONSchex.bundle_fragment(document, opts)
+      assert {:ok, standalone} = JSONSchex.compile(bundled, draft: unquote(draft))
+
+      for compiled <- [direct, direct_no_loader, standalone] do
+        assert :ok == JSONSchex.validate(compiled, "ok")
+        assert JSONSchex.valid?(compiled, "ok")
+        assert {:error, [%{rule: :type, context: %{contrast: "string"}}]} = JSONSchex.validate(compiled, 1)
+        refute JSONSchex.valid?(compiled, 1)
+      end
+
+      negated_document = %{
+        "shared" => %{"type" => "string"},
+        "entry" => %{"$id" => "sub.json", "not" => %{"$ref" => "doc.json#/shared"}}
+      }
+
+      assert {:ok, direct_not} = JSONSchex.compile_fragment(negated_document, opts)
+      assert {:ok, bundled_not} = JSONSchex.bundle_fragment(negated_document, opts)
+      assert {:ok, standalone_not} = JSONSchex.compile(bundled_not, draft: unquote(draft))
+
+      for compiled <- [direct_not, standalone_not] do
+        assert {:error, [%{rule: :not}]} = JSONSchex.validate(compiled, "ok")
+        refute JSONSchex.valid?(compiled, "ok")
+        assert :ok == JSONSchex.validate(compiled, 1)
+        assert JSONSchex.valid?(compiled, 1)
+      end
+
+      refute_received {:loaded, _}
+    end
+  end
+
+  describe "containing-document back-references and loader controls" do
+    setup do
+      parent = self()
+
+      loader = fn
+        "https://e.test/other.json" = uri ->
+          send(parent, {:loaded, uri})
+          {:ok, %{"value" => %{"type" => "integer"}}}
+
+        "https://e.test/doc.json.bak" = uri ->
+          send(parent, {:loaded, uri})
+          {:ok, %{"value" => %{"type" => "boolean"}}}
+
+        "https://e.test/doc.json" = uri ->
+          send(parent, {:loaded, uri})
+          {:ok, %{"shared" => %{"const" => "from-external-loader"}}}
+
+        uri ->
+          send(parent, {:unexpected_load, uri})
+          {:error, {:unexpected_load, uri}}
+      end
+
+      %{loader: loader}
+    end
+
+    test "resolves nested relative entry $id back-refs with explicit root $id matching base_uri",
+         %{loader: loader} do
+      doc = %{
+        "$id" => "https://e.test/doc.json",
+        "shared" => %{"type" => "string"},
+        "container" => %{
+          "$id" => "nested/dir/",
+          "entry" => %{"$id" => "sub.json", "$ref" => "../../doc.json#/shared"}
+        }
+      }
+
+      for opts <- [
+            [entry: "#/container/entry", base_uri: "https://e.test/doc.json", loader: loader],
+            [entry: "https://e.test/doc.json#/container/entry", loader: loader],
+            [entry: "#/container/entry", base_uri: "https://e.test/doc.json#", loader: loader]
+          ] do
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundled} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundled)
+
+        for compiled <- [direct, standalone] do
+          assert :ok == JSONSchex.validate(compiled, "ok")
+          assert JSONSchex.valid?(compiled, "ok")
+          assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, 1)
+          refute JSONSchex.valid?(compiled, 1)
+        end
+      end
+
+      refute_received {:loaded, _}
+      refute_received {:unexpected_load, _}
+    end
+
+    test "resolves nested relative entry $id back-refs on an anonymous document via base_uri, URI entry, and empty fragment",
+         %{loader: loader} do
+      doc = %{
+        "shared" => %{"type" => "string"},
+        "container" => %{
+          "$id" => "nested/dir/",
+          "entry" => %{"$id" => "sub.json", "$ref" => "../../doc.json#/shared"}
+        }
+      }
+
+      for opts <- [
+            [entry: "#/container/entry", base_uri: "https://e.test/doc.json", loader: loader],
+            [entry: "https://e.test/doc.json#/container/entry", loader: loader],
+            [entry: "#/container/entry", base_uri: "https://e.test/doc.json#", loader: loader]
+          ] do
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundled} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundled)
+
+        for compiled <- [direct, standalone] do
+          assert :ok == JSONSchex.validate(compiled, "ok")
+          assert JSONSchex.valid?(compiled, "ok")
+          assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, 1)
+          refute JSONSchex.valid?(compiled, 1)
+        end
+      end
+
+      refute_received {:loaded, _}
+      refute_received {:unexpected_load, _}
+    end
+
+    test "does not suppress genuine external or prefix-similar URIs alongside local back-refs",
+         %{loader: loader} do
+      mixed = %{
+        "shared" => %{"type" => "string"},
+        "entry" => %{
+          "$id" => "sub.json",
+          "type" => "object",
+          "properties" => %{
+            "local" => %{"$ref" => "doc.json#/shared"},
+            "ext" => %{"$ref" => "other.json#/value"},
+            "similar" => %{"$ref" => "doc.json.bak#/value"}
+          }
+        }
+      }
+
+      opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: loader]
+      assert {:ok, direct} = JSONSchex.compile_fragment(mixed, opts)
+      assert {:ok, bundled} = JSONSchex.bundle_fragment(mixed, opts)
+      assert {:ok, standalone} = JSONSchex.compile(bundled)
+
+      assert_received {:loaded, "https://e.test/other.json"}
+      assert_received {:loaded, "https://e.test/doc.json.bak"}
+      refute_received {:loaded, "https://e.test/doc.json"}
+
+      valid_payload = %{"local" => "ok", "ext" => 1, "similar" => true}
+
+      for compiled <- [direct, standalone] do
+        assert :ok == JSONSchex.validate(compiled, valid_payload)
+        assert JSONSchex.valid?(compiled, valid_payload)
+        assert {:error, [%{rule: :type, path: ["local"]}]} = JSONSchex.validate(compiled, %{valid_payload | "local" => 1})
+        assert {:error, [%{rule: :type, path: ["ext"]}]} = JSONSchex.validate(compiled, %{valid_payload | "ext" => "bad"})
+        assert {:error, [%{rule: :type, path: ["similar"]}]} = JSONSchex.validate(compiled, %{valid_payload | "similar" => 1})
+      end
+
+      assert_received {:loaded, "https://e.test/other.json"}
+      assert_received {:loaded, "https://e.test/doc.json.bak"}
+      refute_received {:loaded, "https://e.test/doc.json"}
+      refute_received {:unexpected_load, _}
+    end
+
+    test "keeps external loader resolution for base_uri when explicit root $id declares a different canonical URI",
+         %{loader: loader} do
+      doc = %{
+        "$id" => "https://e.test/canonical.json",
+        "shared" => %{"type" => "string"},
+        "entry" => %{
+          "$id" => "sub.json",
+          "properties" => %{
+            "canon" => %{"$ref" => "canonical.json#/shared"},
+            "external" => %{"$ref" => "https://e.test/doc.json#/shared"}
+          }
+        }
+      }
+
+      opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: loader]
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+
+      assert :ok == JSONSchex.validate(direct, %{"canon" => "ok", "external" => "from-external-loader"})
+      assert JSONSchex.valid?(direct, %{"canon" => "ok", "external" => "from-external-loader"})
+      assert {:error, [%{rule: :type, path: ["canon"]}]} = JSONSchex.validate(direct, %{"canon" => 1})
+      assert {:error, [%{rule: :const, path: ["external"]}]} = JSONSchex.validate(direct, %{"external" => "ok"})
+      assert_received {:loaded, "https://e.test/doc.json"}
+      refute_received {:unexpected_load, _}
+    end
+  end
+
+  test "anonymous non-schema containing documents are not compiled eagerly on fragment back-refs" do
+    parent = self()
+
+    loader = fn uri ->
+      send(parent, {:loaded, uri})
+      {:error, {:unexpected_load, uri}}
+    end
+
+    openapi_doc = %{
+      "openapi" => "3.1.0",
+      "type" => "not-a-json-schema-type",
+      "components" => %{
+        "schemas" => %{"Shared" => %{"type" => "string"}}
+      },
+      "entry" => %{
+        "$id" => "sub.json",
+        "$ref" => "doc.json#/components/schemas/Shared"
+      }
+    }
+
+    assert {:ok, compiled} =
+             JSONSchex.compile_fragment(openapi_doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
              )
 
-    assert {:ok, compiled} = JSONSchex.compile(bundled)
-    assert :ok == JSONSchex.validate(compiled, 123)
-    assert {:error, _} = JSONSchex.validate(compiled, "123")
+    assert :ok == JSONSchex.validate(compiled, "ok")
+    assert JSONSchex.valid?(compiled, "ok")
+    assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, 1)
+    refute JSONSchex.valid?(compiled, 1)
+
+    # Referencing the invalid containing document itself fails as an invalid schema without calling loader.
+    whole_ref_doc = Map.put(openapi_doc, "entry", %{"$id" => "sub.json", "$ref" => "doc.json"})
+
+    assert {:ok, whole_compiled} =
+             JSONSchex.compile_fragment(whole_ref_doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
+             )
+
+    assert {:error, [%{rule: :ref, context: %{contrast: "invalid_schema"}}]} =
+             JSONSchex.validate(whole_compiled, "ok")
+
+    refute JSONSchex.valid?(whole_compiled, "ok")
+    refute_received {:loaded, _}
+  end
+
+  describe "back-references to anonymous containing documents" do
+    setup do
+      parent = self()
+
+      loader = fn uri ->
+        send(parent, {:loaded, uri})
+        {:error, {:unexpected_load, uri}}
+      end
+
+      %{loader: loader}
+    end
+
+    test "resolves recursive whole-document references without loading", %{loader: loader} do
+      for ref <- ["doc.json", "doc.json#"] do
+        doc = %{
+          "type" => "object",
+          "properties" => %{"next" => %{"$ref" => "#"}},
+          "entry" => %{"$id" => "sub.json", "$ref" => ref}
+        }
+
+        opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: loader]
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundled} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundled)
+
+        for compiled <- [direct, standalone] do
+          assert :ok == JSONSchex.validate(compiled, %{"next" => %{"next" => %{}}})
+          assert JSONSchex.valid?(compiled, %{"next" => %{"next" => %{}}})
+          assert {:error, [%{rule: :type, path: ["next"]}]} = JSONSchex.validate(compiled, %{"next" => 1})
+          refute JSONSchex.valid?(compiled, %{"next" => 1})
+        end
+      end
+
+      refute_received {:loaded, _}
+    end
+
+    test "reports missing local pointers and anchors without loading", %{loader: loader} do
+      for ref <- ["doc.json#missing", "doc.json#/missing"] do
+        doc = %{
+          "shared" => %{"type" => "string"},
+          "entry" => %{"$id" => "sub.json", "not" => %{"$ref" => ref}}
+        }
+
+        assert {:ok, compiled} =
+                 JSONSchex.compile_fragment(doc,
+                   entry: "#/entry",
+                   base_uri: "https://e.test/doc.json",
+                   loader: loader
+                 )
+
+        assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found"}}]} =
+                 JSONSchex.validate(compiled, "ok")
+
+        refute JSONSchex.valid?(compiled, "ok")
+      end
+
+      refute_received {:loaded, _}
+    end
+
+    test "discovers anchors reached through containing-document pointers", %{loader: loader} do
+      for {draft, defs_key, anchor_entry} <- [
+            {"draft2020_12", "$defs", %{"$anchor" => "hit", "type" => "string"}},
+            {"draft7", "definitions", %{"$id" => "#hit", "type" => "string"}}
+          ] do
+        doc = %{
+          "default" => %{defs_key => %{"v" => anchor_entry}},
+          "entry" => %{
+            "$id" => "sub.json",
+            "allOf" => [%{"$ref" => "doc.json#/default"}, %{"$ref" => "doc.json#hit"}]
+          }
+        }
+
+        opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", draft: draft, loader: loader]
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundled} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundled, draft: draft)
+
+        for compiled <- [direct, standalone] do
+          assert :ok == JSONSchex.validate(compiled, "ok")
+          assert JSONSchex.valid?(compiled, "ok")
+          assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, 1)
+          refute JSONSchex.valid?(compiled, 1)
+        end
+      end
+
+      refute_received {:loaded, _}
+    end
+
+    test "preserves dynamic scope across containing-document references", %{loader: loader} do
+      dyn_doc = %{
+        "$defs" => %{"slot" => %{"$dynamicAnchor" => "slot", "const" => "from_doc"}},
+        "shared" => %{"$dynamicRef" => "#slot"},
+        "entry" => %{
+          "$id" => "sub.json",
+          "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => "from_entry"}},
+          "$ref" => "doc.json#/shared"
+        }
+      }
+
+      dyn_opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: loader]
+      assert {:ok, dyn_direct} = JSONSchex.compile_fragment(dyn_doc, dyn_opts)
+      assert :ok == JSONSchex.validate(dyn_direct, "from_entry")
+      assert JSONSchex.valid?(dyn_direct, "from_entry")
+      assert {:error, [%{rule: :const}]} = JSONSchex.validate(dyn_direct, "from_doc")
+      refute JSONSchex.valid?(dyn_direct, "from_doc")
+      refute_received {:loaded, _}
+    end
+
+    test "resolves containing-document back-refs from nested $id children under an anonymous entry",
+         %{loader: loader} do
+      nested_child_doc = %{
+        "type" => "object",
+        "shared" => %{"type" => "string"},
+        "entry" => %{
+          "properties" => %{
+            "a" => %{"$id" => "sub.json", "$ref" => "doc.json#/shared"},
+            "whole" => %{"$id" => "sub2.json", "$ref" => "doc.json"}
+          }
+        }
+      }
+
+      assert {:ok, compiled} =
+               JSONSchex.compile_fragment(nested_child_doc,
+                 entry: "#/entry",
+                 base_uri: "https://e.test/doc.json",
+                 loader: loader
+               )
+
+      assert :ok == JSONSchex.validate(compiled, %{"a" => "ok", "whole" => %{}})
+      assert JSONSchex.valid?(compiled, %{"a" => "ok", "whole" => %{}})
+      assert {:error, [%{rule: :type, path: ["a"]}]} = JSONSchex.validate(compiled, %{"a" => 1})
+      assert {:error, [%{rule: :type, path: ["whole"]}]} = JSONSchex.validate(compiled, %{"whole" => 1})
+      refute_received {:loaded, _}
+    end
+
+    test "resolves containing-document back-refs from embedded $id subschemas in compile/2",
+         %{loader: loader} do
+      for {draft, defs_key} <- [{"draft2020_12", "$defs"}, {"draft7", "definitions"}] do
+        sub_ptr =
+          if draft == "draft7",
+            do: %{"$id" => "sub.json", "allOf" => [%{"$ref" => "doc.json#/definitions/shared"}]},
+            else: %{"$id" => "sub.json", "$ref" => "doc.json#/$defs/shared"}
+
+        sub_whole =
+          if draft == "draft7",
+            do: %{"$id" => "sub2.json", "allOf" => [%{"$ref" => "doc.json"}]},
+            else: %{"$id" => "sub2.json", "$ref" => "doc.json"}
+
+        schema = %{
+          "type" => "object",
+          defs_key => %{
+            "shared" => %{"type" => "string"},
+            "sub" => sub_ptr,
+            "sub2" => sub_whole
+          },
+          "properties" => %{
+            "a" => %{"$ref" => "#/" <> defs_key <> "/sub"},
+            "next" => %{"$ref" => "#/" <> defs_key <> "/sub2"}
+          }
+        }
+
+        assert {:ok, compiled} =
+                 JSONSchex.compile(schema,
+                   base_uri: "https://e.test/doc.json",
+                   draft: draft,
+                   loader: loader
+                 )
+
+        assert :ok == JSONSchex.validate(compiled, %{"a" => "ok", "next" => %{"a" => "ok"}})
+        assert JSONSchex.valid?(compiled, %{"a" => "ok", "next" => %{"a" => "ok"}})
+        assert {:error, [%{rule: :type, path: ["a"]}]} = JSONSchex.validate(compiled, %{"a" => 1})
+        assert {:error, [%{rule: :type, path: ["next"]}]} = JSONSchex.validate(compiled, %{"next" => 1})
+      end
+
+      refute_received {:loaded, _}
+    end
+
+    test "remains compatible with legacy Schema structs missing :document_root" do
+      assert {:ok, legacy_base} =
+               JSONSchex.compile(%{"$ref" => "https://e.test/missing.json"}, base_uri: "https://e.test/doc.json")
+
+      legacy = Map.delete(legacy_base, :document_root)
+      assert {:error, [%{rule: :ref}]} = JSONSchex.validate(legacy, "ok")
+      refute JSONSchex.valid?(legacy, "ok")
+    end
+  end
+
+  test "whole-document back-ref keeps owner_id consistent across newly discovered anchors and dynamic overrides" do
+    parent = self()
+
+    loader = fn
+      "https://e.test/hop.json" = uri ->
+        send(parent, {:loaded, uri})
+        {:ok, %{"$ref" => "https://e.test/doc.json"}}
+
+      "https://e.test/hop2.json" = uri ->
+        send(parent, {:loaded, uri})
+        {:ok, %{"$ref" => "https://e.test/mid.json"}}
+
+      "https://unused.test/meta" = uri ->
+        send(parent, {:loaded, uri})
+        {:error, :poison_meta_loaded}
+
+      uri ->
+        send(parent, {:unexpected_load, uri})
+        {:error, {:unexpected_load, uri}}
+    end
+
+    doc = %{
+      "$defs" => %{
+        "mid" => %{
+          "$id" => "https://e.test/mid.json",
+          "$defs" => %{
+            "poison" => %{
+              "$dynamicAnchor" => "slot",
+              "$ref" => "#/examples/0"
+            }
+          },
+          "examples" => [
+            %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+          ],
+          "$ref" => "https://e.test/doc.json#bridge"
+        },
+        "base" => %{
+          "$id" => "https://e.test/base",
+          "$dynamicAnchor" => "slot",
+          "const" => "base"
+        }
+      },
+      "$ref" => "#/examples/0",
+      "examples" => [
+        %{
+          "$defs" => %{
+            "b" => %{
+              "$anchor" => "bridge",
+              "$ref" => "#/examples/1"
+            }
+          },
+          "$ref" => "hop2.json"
+        },
+        %{
+          "$defs" => %{
+            "s" => %{"$dynamicAnchor" => "slot", "const" => "from_doc"}
+          },
+          "$dynamicRef" => "https://e.test/base#slot"
+        }
+      ],
+      "entry" => %{
+        "$id" => "sub.json",
+        "$ref" => "hop.json"
+      }
+    }
+
+    assert {:ok, compiled} =
+             JSONSchex.compile_fragment(doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
+             )
+
+    ctx0 = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+    assert {:ok, _hop, ctx1} = JSONSchex.Validator.Reference.resolve_ref("hop.json", ctx0)
+    assert {:ok, doc_target, ctx2} = JSONSchex.Validator.Reference.resolve_ref("https://e.test/doc.json", ctx1)
+    bridge = Map.fetch!(ctx2.root_schema.defs, "https://e.test/doc.json#bridge")
+    assert doc_target.owner_id == compiled.document_root.owner_id
+    assert bridge.owner_id == doc_target.owner_id
+
+    assert :ok == JSONSchex.validate(compiled, "from_doc")
+    assert JSONSchex.valid?(compiled, "from_doc")
+    assert {:error, [%{rule: :const, context: %{contrast: "from_doc"}}]} = JSONSchex.validate(compiled, "wrong")
+    refute JSONSchex.valid?(compiled, "wrong")
+
+    refute_received {:loaded, "https://unused.test/meta"}
+    refute_received {:unexpected_load, _}
+  end
+
+  test "anonymous containing-document back-refs isolate dialects and resolve relative refs against document base" do
+    parent = self()
+    custom_meta = %{"$vocabulary" => %{"https://json-schema.org/draft/2020-12/vocab/core" => true}}
+
+    loader = fn
+      "https://custom.test/meta" ->
+        {:ok, custom_meta}
+
+      "https://e.test/dir/leaf.json" = uri ->
+        send(parent, {:loaded, uri})
+        {:ok, %{"const" => "from-doc-dir"}}
+
+      "https://e.test/dir/nested/leaf.json" = uri ->
+        send(parent, {:loaded, uri})
+        {:ok, %{"const" => "from-entry-dir"}}
+
+      uri ->
+        send(parent, {:unexpected_load, uri})
+        {:error, {:unexpected_load, uri}}
+    end
+
+    # Containing document disables validation vocabulary while independent entry uses standard dialect.
+    custom_doc = %{
+      "$schema" => "https://custom.test/meta",
+      "shared" => %{"type" => "string"},
+      "entry" => %{
+        "$id" => "sub.json",
+        "$schema" => "https://json-schema.org/draft/2020-12/schema",
+        "$ref" => "doc.json#/shared"
+      }
+    }
+
+    assert {:ok, custom_compiled} =
+             JSONSchex.compile_fragment(custom_doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(custom_compiled, 1)
+    assert JSONSchex.valid?(custom_compiled, 1)
+
+    # Reverse: standard containing document while independent entry disables validation vocabulary.
+    standard_doc = %{
+      "shared" => %{"type" => "string"},
+      "entry" => %{
+        "$id" => "sub.json",
+        "$schema" => "https://custom.test/meta",
+        "$ref" => "doc.json#/shared"
+      }
+    }
+
+    assert {:ok, standard_compiled} =
+             JSONSchex.compile_fragment(standard_doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(standard_compiled, "ok")
+    assert JSONSchex.valid?(standard_compiled, "ok")
+    assert {:error, [%{rule: :type}]} = JSONSchex.validate(standard_compiled, 1)
+    refute JSONSchex.valid?(standard_compiled, 1)
+
+    # Relative ref inside doc.shared must resolve against dir/doc.json, not dir/nested/sub.json.
+    rel_doc = %{
+      "shared" => %{"$ref" => "leaf.json"},
+      "container" => %{
+        "$id" => "nested/",
+        "entry" => %{"$id" => "sub.json", "$ref" => "../doc.json#/shared"}
+      }
+    }
+
+    assert {:ok, rel_compiled} =
+             JSONSchex.compile_fragment(rel_doc,
+               entry: "#/container/entry",
+               base_uri: "https://e.test/dir/doc.json",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(rel_compiled, "from-doc-dir")
+    assert JSONSchex.valid?(rel_compiled, "from-doc-dir")
+    assert {:error, [%{rule: :const}]} = JSONSchex.validate(rel_compiled, "from-entry-dir")
+    refute JSONSchex.valid?(rel_compiled, "from-entry-dir")
+    assert_received {:loaded, "https://e.test/dir/leaf.json"}
+    refute_received {:loaded, "https://e.test/dir/nested/leaf.json"}
+    refute_received {:unexpected_load, _}
+  end
+
+  test "Draft 7 back-refs handle trailing-hash, fragment-only, and $ref-ignored root $ids without loader" do
+    parent = self()
+
+    loader = fn uri ->
+      send(parent, {:loaded, uri})
+      {:error, {:unexpected_load, uri}}
+    end
+
+    cases = [
+      {
+        "trailing-hash root $id without base_uri",
+        %{
+          "$id" => "https://e.test/doc.json#",
+          "shared" => %{"type" => "string"},
+          "entry" => %{"$id" => "sub.json", "allOf" => [%{"$ref" => "doc.json#/shared"}]}
+        },
+        [entry: "#/entry", draft: "draft7", loader: loader]
+      },
+      {
+        "fragment-only root $id with base_uri",
+        %{
+          "$id" => "#root_anchor",
+          "shared" => %{"type" => "string"},
+          "entry" => %{"$id" => "sub.json", "allOf" => [%{"$ref" => "doc.json#/shared"}]}
+        },
+        [entry: "#/entry", base_uri: "https://e.test/doc.json", draft: "draft7", loader: loader]
+      },
+      {
+        "$ref-ignored root $id with base_uri",
+        %{
+          "$id" => "https://wrong.test/ignored.json",
+          "$ref" => "#/shared",
+          "shared" => %{"type" => "string"},
+          "entry" => %{"$id" => "sub.json", "allOf" => [%{"$ref" => "doc.json#/shared"}]}
+        },
+        [entry: "#/entry", base_uri: "https://e.test/doc.json", draft: "draft7", loader: loader]
+      },
+      {
+        "explicit root $id referenced with trailing # and no loader",
+        %{
+          "$id" => "https://e.test/doc.json",
+          "type" => "string",
+          "entry" => %{"$id" => "sub.json", "allOf" => [%{"$ref" => "doc.json#"}]}
+        },
+        [entry: "#/entry", draft: "draft7"]
+      }
+    ]
+
+    for {label, doc, opts} <- cases do
+      assert {:ok, compiled} = JSONSchex.compile_fragment(doc, opts), label
+      assert :ok == JSONSchex.validate(compiled, "ok"), label
+      assert JSONSchex.valid?(compiled, "ok"), label
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, 1), label
+      refute JSONSchex.valid?(compiled, 1), label
+    end
+
+    refute_received {:loaded, _}
+  end
+
+  test "back-refs support URN base_uri, percent-encoded pointers, and missing $dynamicRef anchors without loader" do
+    parent = self()
+
+    loader = fn uri ->
+      send(parent, {:loaded, uri})
+      {:error, {:unexpected_load, uri}}
+    end
+
+    urn_doc = %{
+      "shared" => %{"type" => "string"},
+      "entry" => %{"$id" => "urn:example:sub", "$ref" => "urn:example:doc#/shared"}
+    }
+
+    assert {:ok, urn_compiled} =
+             JSONSchex.compile_fragment(urn_doc,
+               entry: "#/entry",
+               base_uri: "urn:example:doc",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(urn_compiled, "ok")
+    assert JSONSchex.valid?(urn_compiled, "ok")
+    assert {:error, [%{rule: :type}]} = JSONSchex.validate(urn_compiled, 1)
+    refute JSONSchex.valid?(urn_compiled, 1)
+
+    pct_doc = %{
+      "shared" => %{"type" => "string"},
+      "entry" => %{"$id" => "sub.json", "$ref" => "doc.json#%2Fshared"}
+    }
+
+    assert {:ok, pct_compiled} =
+             JSONSchex.compile_fragment(pct_doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
+             )
+
+    assert :ok == JSONSchex.validate(pct_compiled, "ok")
+    assert JSONSchex.valid?(pct_compiled, "ok")
+    assert {:error, [%{rule: :type}]} = JSONSchex.validate(pct_compiled, 1)
+    refute JSONSchex.valid?(pct_compiled, 1)
+
+    dyn_missing_doc = %{
+      "shared" => %{"type" => "string"},
+      "entry" => %{"$id" => "sub.json", "$dynamicRef" => "doc.json#missing"}
+    }
+
+    assert {:ok, dyn_missing} =
+             JSONSchex.compile_fragment(dyn_missing_doc,
+               entry: "#/entry",
+               base_uri: "https://e.test/doc.json",
+               loader: loader
+             )
+
+    assert {:error, [%{rule: :dynamicRef, context: %{contrast: "ref_not_found", input: "#missing"}}]} =
+             JSONSchex.validate(dyn_missing, "ok")
+
+    refute JSONSchex.valid?(dyn_missing, "ok")
+    refute_received {:loaded, _}
   end
 
   test "bundles a local fragment into a standalone schema" do

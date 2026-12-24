@@ -16,7 +16,10 @@ defmodule JSONSchex.Types do
     discovery can distinguish embedded resources from independently loaded ones.
     Structural children inherit that reference context during validation. `document_dialect` keeps
     the containing document's Draft 2020-12 `$schema` URI available when a
-    pointer starts at an embedded resource. `dynamic_anchor` retains
+    pointer starts at an embedded resource. `document_root` retains the
+    containing document's retrieval base, raw map, and owner token for nested
+    `compile_fragment/2` roots when the document itself has no `$id` entry in
+    `defs`. `dynamic_anchor` retains
     the selected node's own `$dynamicAnchor` name, independently of its owning
     resource.
 
@@ -46,6 +49,7 @@ defmodule JSONSchex.Types do
             raw: map() | boolean() | nil,
             scope_raw: map() | nil,
             document_dialect: String.t() | nil,
+            document_root: %{source_id: String.t(), raw: map(), owner_id: term()} | nil,
             owner_id: term() | nil,
             loader:
               (String.t() ->
@@ -68,6 +72,7 @@ defmodule JSONSchex.Types do
       :raw,
       :scope_raw,
       :document_dialect,
+      :document_root,
       :owner_id,
       :dynamic_anchor,
       :loader,
