@@ -550,7 +550,59 @@ defmodule JSONSchex.StaticCompiler do
     {quote(do: unquote(var) == unquote(Macro.escape(value))), state}
   end
 
-  defp compile_rule(%Rule{name: :enum, params: values}, _type, _schema, var, state) do
+  defp compile_rule(%Rule{name: :enum, params: %{kind: :exact, index: index}}, type, _schema, var, state) do
+    escaped = Macro.escape(index)
+
+    ast =
+      if type in ["string", "boolean", "null"] do
+        quote(do: :maps.is_key(unquote(var), unquote(escaped)))
+      else
+        quote(do: JSONSchex.Compiler.Predicates.enum_exact_member?(unquote(escaped), unquote(var)))
+      end
+
+    {ast, state}
+  end
+
+  defp compile_rule(%Rule{name: :enum, params: %{kind: :scalar, index: index}}, type, _schema, var, state) do
+    escaped = Macro.escape(index)
+
+    ast =
+      if type in ["string", "boolean", "null"] do
+        quote(do: :maps.is_key(unquote(var), unquote(escaped)))
+      else
+        quote(do: JSONSchex.Compiler.Predicates.enum_scalar_member?(unquote(escaped), unquote(var)))
+      end
+
+    {ast, state}
+  end
+
+  defp compile_rule(
+         %Rule{name: :enum, params: %{kind: :composite, index: index, max_budget: max_budget}},
+         type,
+         _schema,
+         var,
+         state
+       ) do
+    escaped = Macro.escape(index)
+
+    ast =
+      if type in ["string", "boolean", "null"] do
+        quote(do: :maps.is_key(unquote(var), unquote(escaped)))
+      else
+        quote do
+          JSONSchex.Compiler.Predicates.enum_composite_member?(
+            unquote(escaped),
+            unquote(max_budget),
+            unquote(var)
+          )
+        end
+      end
+
+    {ast, state}
+  end
+
+  defp compile_rule(%Rule{name: :enum, params: values}, _type, _schema, var, state)
+       when is_list(values) do
     # `in` uses `===` which breaks JSON numeric equality (`1 == 1.0`), so only use `in`
     # when all enum values are strings/atoms/booleans/nil.
     ast =

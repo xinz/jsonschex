@@ -28,7 +28,7 @@ defmodule JSONSchex.Compiler do
   alias JSONSchex.URIUtil
   alias JSONSchex.Compiler.Fragment
   alias JSONSchex.Compiler.Fragment.Bundle
-  alias JSONSchex.Compiler.{Cache, DialectContext}
+  alias JSONSchex.Compiler.{Cache, DialectContext, Predicates}
 
   import JSONSchex.Types,
     only: [
@@ -1404,7 +1404,7 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_keyword({"enum", v}, _, _base, _vocabs, _ctx),
-    do: {:ok, %Rule{name: :enum, params: v}}
+    do: {:ok, %Rule{name: :enum, params: Predicates.compile_enum(v)}}
 
   defp compile_keyword({"const", c}, _, _base, _vocabs, _ctx),
     do: {:ok, %Rule{name: :const, params: c}}
