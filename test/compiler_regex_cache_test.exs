@@ -83,7 +83,7 @@ defmodule JSONSchex.Test.CompilerRegexCacheTest do
     assert List.starts_with?(error.context.error_detail, ~c"missing terminating ]")
   end
 
-  test "sibling child schema errors retain their existing path contracts" do
+  test "sibling child schema errors report root-first schema paths" do
     pattern_child_error = %{
       "patternProperties" => %{"^x-" => %{"minLength" => -1}},
       "additionalProperties" => false
@@ -95,10 +95,12 @@ defmodule JSONSchex.Test.CompilerRegexCacheTest do
     }
 
     assert {:error, %Error{} = pattern_error} = JSONSchex.compile(pattern_child_error)
-    assert pattern_error.path == ["minLength", "^x-"]
+    assert pattern_error.path == ["patternProperties", "^x-", "minLength"]
+    assert JSONSchex.format_error(pattern_error) == "Keyword 'minLength' must be a non-negative integer, got: -1"
 
     assert {:error, %Error{} = additional_error} = JSONSchex.compile(additional_child_error)
-    assert additional_error.path == ["minLength"]
+    assert additional_error.path == ["additionalProperties", "minLength"]
+    assert JSONSchex.format_error(additional_error) == "Keyword 'minLength' must be a non-negative integer, got: -1"
   end
 
   @tag :performance

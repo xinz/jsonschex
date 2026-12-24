@@ -93,6 +93,13 @@ defmodule JSONSchex.Compiler do
   @doc false
   defguard is_local_rule(name) when name in @local_rules
 
+  defguardp is_non_neg_int_value?(value)
+            when (is_integer(value) and value >= 0) or
+                   (is_float(value) and value >= 0.0 and trunc(value) == value)
+
+  # JSON objects must be plain maps, not Elixir structs.
+  defguardp is_plain_map(value) when is_map(value) and not is_struct(value)
+
   defp vocab_supported?(supported, uri) when is_list(supported), do: uri in supported
 
   @doc """
@@ -636,21 +643,24 @@ defmodule JSONSchex.Compiler do
   end
 
   # $ref and $id are used before the vocabulary-gated keyword reducer.
-  defp compile_schema_node(%{"$ref" => ref}, _parent_base, _vocabs, _ctx) when not is_binary(ref) do
+  defp compile_schema_node(%{"$ref" => ref} = schema, _parent_base, _vocabs, _ctx)
+       when is_plain_map(schema) and not is_binary(ref) do
     invalid_string_keyword("$ref", ref)
   end
 
   # Draft 7 ignores all $ref siblings, including invalid IDs. Retain the raw
   # schema for explicit pointers, but compile only the reference.
-  defp compile_schema_node(%{"$ref" => ref} = schema, parent_base, vocabs, %{draft: "draft7"} = ctx) do
+  defp compile_schema_node(%{"$ref" => ref} = schema, parent_base, vocabs, %{draft: "draft7"} = ctx)
+       when is_plain_map(schema) do
     compile_schema_map(schema, %{"$ref" => ref}, parent_base, vocabs, ctx)
   end
 
-  defp compile_schema_node(%{"$id" => id}, _parent_base, _vocabs, _ctx) when not is_binary(id) do
+  defp compile_schema_node(%{"$id" => id} = schema, _parent_base, _vocabs, _ctx)
+       when is_plain_map(schema) and not is_binary(id) do
     invalid_string_keyword("$id", id)
   end
 
-  defp compile_schema_node(schema, parent_base, vocabs, ctx) when is_map(schema) do
+  defp compile_schema_node(schema, parent_base, vocabs, ctx) when is_plain_map(schema) do
     compile_schema_map(schema, schema, parent_base, vocabs, ctx)
   end
 
@@ -708,14 +718,44 @@ defmodule JSONSchex.Compiler do
   end
 
   defp invalid_string_keyword(keyword, value) do
+    invalid_keyword_value(keyword, value, "string")
+  end
+
+  defp invalid_keyword_value(keyword, value, contrast) do
     {:error,
      %Error{
        rule: :invalid_keyword_value,
        path: [keyword],
        value: value,
-       context: %ErrorContext{contrast: "string", input: value}
+       context: %ErrorContext{contrast: contrast, input: value}
      }}
   end
+
+  defp invalid_entry_value(keyword, entry_key, value, contrast) do
+    {:error,
+     %Error{
+       rule: :invalid_keyword_value,
+       path: [keyword, entry_key],
+       value: value,
+       context: %ErrorContext{contrast: contrast, input: value, error_detail: keyword}
+     }}
+  end
+
+  defp wrap_entry_schema_error(%Error{path: [], context: %ErrorContext{} = context} = error, keyword, entry) do
+    %{error | path: [keyword, entry], context: %{context | error_detail: keyword}}
+  end
+
+  defp wrap_entry_schema_error(%Error{path: []} = error, keyword, entry) do
+    %{error | path: [keyword, entry]}
+  end
+
+  defp wrap_entry_schema_error(%Error{path: path} = error, keyword, entry) do
+    %{error | path: [keyword, entry | (path || [])]}
+  end
+
+  defp string_list?([]), do: true
+  defp string_list?([head | tail]) when is_binary(head), do: string_list?(tail)
+  defp string_list?(_), do: false
 
   defp resolve_uri(parent, id, "draft2020_12"),
     do: parent |> URIUtil.resolve(id) |> URIUtil.strip_empty_fragment()
@@ -724,25 +764,29 @@ defmodule JSONSchex.Compiler do
 
   defp compile_local_defs(_schema, _base, _vocabs, %{draft: "draft7"}), do: {:ok, %{}, %{}}
 
-  defp compile_local_defs(%{"$defs" => raw_defs}, base, vocabs, ctx) when is_map(raw_defs) do
-    Enum.reduce_while(raw_defs, {:ok, %{}, []}, fn {key, sub}, {:ok, acc, aliases} ->
-      case compile_schema_node(sub, base, vocabs, ctx) do
-        {:ok, compiled_sub} ->
-          local_ref = "#/$defs/" <> key
-          pointer =
-            cond do
-              needs_pointer_dialect_check?(sub) -> nil
-              skip_definition_cache?(compiled_sub, base, vocabs, ctx) -> nil
-              unescaped_def_key?(key) -> local_ref
-              true -> ExJSONPointer.encode_path(["$defs", key], format: "uri_fragment")
-            end
+  defp compile_local_defs(%{"$defs" => raw_defs}, base, vocabs, ctx) when is_plain_map(raw_defs) do
+    Enum.reduce_while(raw_defs, {:ok, %{}, []}, fn
+      {key, sub}, {:ok, acc, aliases} when is_binary(key) ->
+        case compile_schema_node(sub, base, vocabs, ctx) do
+          {:ok, compiled_sub} ->
+            local_ref = "#/$defs/" <> key
+            pointer =
+              cond do
+                needs_pointer_dialect_check?(sub) -> nil
+                skip_definition_cache?(compiled_sub, base, vocabs, ctx) -> nil
+                unescaped_def_key?(key) -> local_ref
+                true -> ExJSONPointer.encode_path(["$defs", key], format: "uri_fragment")
+              end
 
-          aliases = if pointer == local_ref, do: aliases, else: [{local_ref, pointer} | aliases]
-          {:cont, {:ok, Map.put(acc, local_ref, compiled_sub), aliases}}
+            aliases = if pointer == local_ref, do: aliases, else: [{local_ref, pointer} | aliases]
+            {:cont, {:ok, Map.put(acc, local_ref, compiled_sub), aliases}}
 
-        {:error, error} ->
-          {:halt, {:error, %{error | path: ["$defs", key] ++ error.path}}}
-      end
+          {:error, error} ->
+            {:halt, {:error, wrap_entry_schema_error(error, "$defs", key)}}
+        end
+
+      {key, _sub}, _acc ->
+        {:halt, invalid_keyword_value("$defs", key, "string_keys")}
     end)
     |> case do
       {:ok, defs, aliases} -> {:ok, defs, canonical_local_refs(defs, aliases)}
@@ -789,8 +833,8 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_standard_keywords(schema, base, vocabs, ctx, ref_rule) do
-    {uneval_props, rest} = Map.pop(schema, "unevaluatedProperties")
-    {uneval_items, rest} = Map.pop(rest, "unevaluatedItems")
+    {uneval_props, rest} = Map.pop(schema, "unevaluatedProperties", :absent)
+    {uneval_items, rest} = Map.pop(rest, "unevaluatedItems", :absent)
 
     with {:ok, base_rules} <- compile_keywords_list(rest, base, vocabs, ctx),
          {:ok, props_rule} <-
@@ -870,7 +914,13 @@ defmodule JSONSchex.Compiler do
     partition_rules(rest, guards_rev, locals_rev, [rule | deferred_rev])
   end
 
-  defp compile_keywords_list(%{"patternProperties" => _, "additionalProperties" => _} = keywords_map, base, vocabs, ctx) do
+  defp compile_keywords_list(
+         %{"patternProperties" => patterns, "additionalProperties" => _} = keywords_map,
+         base,
+         vocabs,
+         ctx
+       )
+       when is_plain_map(patterns) do
     # Regexes are shared only by these sibling object keywords and only for
     # this node. Enter this path after $defs compilation; the existing gate
     # still controls whether either keyword prepares a regex.
@@ -948,11 +998,11 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp compile_unevaluted(_, nil, _base, _vocabs, _ctx), do: {:ok, nil}
+  defp compile_unevaluted(_, :absent, _base, _vocabs, _ctx), do: {:ok, nil}
 
   defp compile_unevaluted("unevaluatedProperties" = keyword, sub_schema, base, vocabs, ctx) do
     if keyword_allowed?(keyword, vocabs, ctx) do
-      case compile_schema_node(sub_schema, base, vocabs, ctx) do
+      case compile_subschema_at(keyword, sub_schema, base, vocabs, ctx) do
         {:ok, compiled} ->
           {:ok, build_unevaluated_props_rule(compiled)}
 
@@ -966,7 +1016,7 @@ defmodule JSONSchex.Compiler do
 
   defp compile_unevaluted("unevaluatedItems" = keyword, sub_schema, base, vocabs, ctx) do
     if keyword_allowed?(keyword, vocabs, ctx) do
-      case compile_schema_node(sub_schema, base, vocabs, ctx) do
+      case compile_subschema_at(keyword, sub_schema, base, vocabs, ctx) do
         {:ok, compiled} ->
           {:ok, build_unevaluated_items_rule(compiled)}
 
@@ -1019,13 +1069,25 @@ defmodule JSONSchex.Compiler do
   end
 
   defp content_assertion_rule(name, full_schema) do
-    %Rule{
-      name: name,
-      params: %{
-        media_type: Map.get(full_schema, "contentMediaType"),
-        encoding: Map.get(full_schema, "contentEncoding")
-      }
-    }
+    with {:ok, media_type} <- optional_string_keyword(full_schema, "contentMediaType"),
+         {:ok, encoding} <- optional_string_keyword(full_schema, "contentEncoding") do
+      {:ok,
+       %Rule{
+         name: name,
+         params: %{
+           media_type: media_type,
+           encoding: encoding
+         }
+       }}
+    end
+  end
+
+  defp optional_string_keyword(full_schema, key) do
+    case full_schema do
+      %{^key => value} when is_binary(value) -> {:ok, value}
+      %{^key => value} -> invalid_string_keyword(key, value)
+      _ -> {:ok, nil}
+    end
   end
 
   defp content_schema_enabled?(schema, vocabs, ctx) do
@@ -1033,42 +1095,55 @@ defmodule JSONSchex.Compiler do
   end
 
   # A media-type assertion also decodes sibling contentEncoding, avoiding duplicate work.
-  defp compile_keyword({"contentMediaType", _media_type}, full_schema, _base, vocabs, ctx) do
-    if ctx.content_assertion and not content_schema_enabled?(full_schema, vocabs, ctx) do
-      {:ok, content_assertion_rule(:contentMediaType, full_schema)}
+  defp compile_keyword({"contentMediaType", media_type}, full_schema, _base, vocabs, ctx) do
+    if ctx.content_assertion do
+      cond do
+        not is_binary(media_type) ->
+          invalid_string_keyword("contentMediaType", media_type)
+
+        content_schema_enabled?(full_schema, vocabs, ctx) ->
+          {:ok, nil}
+
+        true ->
+          content_assertion_rule(:contentMediaType, full_schema)
+      end
     else
       {:ok, nil}
     end
   end
 
-  defp compile_keyword({"contentEncoding", _encoding}, full_schema, _base, vocabs, ctx) do
-    if ctx.content_assertion and not content_schema_enabled?(full_schema, vocabs, ctx) and
-         not Map.has_key?(full_schema, "contentMediaType") do
-      {:ok, content_assertion_rule(:contentEncoding, full_schema)}
+  defp compile_keyword({"contentEncoding", encoding}, full_schema, _base, vocabs, ctx) do
+    if ctx.content_assertion do
+      cond do
+        not is_binary(encoding) ->
+          invalid_string_keyword("contentEncoding", encoding)
+
+        content_schema_enabled?(full_schema, vocabs, ctx) or
+            Map.has_key?(full_schema, "contentMediaType") ->
+          {:ok, nil}
+
+        true ->
+          content_assertion_rule(:contentEncoding, full_schema)
+      end
     else
       {:ok, nil}
     end
   end
 
   defp compile_keyword({"contentSchema", schema}, full_schema, base, vocabs, ctx) do
-    content_media_type = Map.get(full_schema, "contentMediaType")
-    content_encoding = Map.get(full_schema, "contentEncoding")
-
     if ctx.content_assertion == true do
-      case compile_schema_node(schema, base, vocabs, ctx) do
-        {:ok, compiled_sub} ->
-          {:ok,
-           %Rule{
-             name: :contentSchema,
-             params: %{
-               schema: compiled_sub,
-               media_type: content_media_type,
-               encoding: content_encoding
-             }
-           }}
-
-        {:error, error} ->
-          {:error, error}
+      with {:ok, content_media_type} <- optional_string_keyword(full_schema, "contentMediaType"),
+           {:ok, content_encoding} <- optional_string_keyword(full_schema, "contentEncoding"),
+           {:ok, compiled_sub} <- compile_subschema_at("contentSchema", schema, base, vocabs, ctx) do
+        {:ok,
+         %Rule{
+           name: :contentSchema,
+           params: %{
+             schema: compiled_sub,
+             media_type: content_media_type,
+             encoding: content_encoding
+           }
+         }}
       end
     else
       {:ok, nil}
@@ -1078,11 +1153,15 @@ defmodule JSONSchex.Compiler do
   defp compile_keyword({"format", format}, _, _base, vocabs, ctx) do
     if ctx.format_assertion == true or
          (ctx.draft == "draft2020_12" and vocab_supported?(vocabs, Vocabulary.format_assertion())) do
-      {:ok,
-       %Rule{
-         name: :format,
-         params: format
-       }}
+      if is_binary(format) do
+        {:ok,
+         %Rule{
+           name: :format,
+           params: format
+         }}
+      else
+        invalid_string_keyword("format", format)
+      end
     else
       {:ok, nil}
     end
@@ -1176,16 +1255,8 @@ defmodule JSONSchex.Compiler do
     do: {:ok, %Rule{name: :multipleOf, params: m}}
 
   defp compile_keyword({kw, m}, _, _base, _vocabs, _ctx)
-       when is_non_neg_int_keywords?(kw) and
-              not (is_integer(m) and m >= 0) and
-              not (is_float(m) and m >= 0.0 and trunc(m) == m) do
-    {:error,
-     %Error{
-       rule: :invalid_keyword_value,
-       path: [kw],
-       value: m,
-       context: %ErrorContext{contrast: "non_negative_integer", input: m}
-     }}
+       when is_non_neg_int_keywords?(kw) and not is_non_neg_int_value?(m) do
+    invalid_keyword_value(kw, m, "non_negative_integer")
   end
 
   defp compile_keyword({"minLength", m}, _, _base, _vocabs, _ctx),
@@ -1193,6 +1264,13 @@ defmodule JSONSchex.Compiler do
 
   defp compile_keyword({"maxLength", m}, _, _base, _vocabs, _ctx),
     do: {:ok, %Rule{name: :maxLength, params: m}}
+
+  defp compile_keyword({"minContains", _m}, _, _base, _vocabs, _ctx), do: {:ok, nil}
+  defp compile_keyword({"maxContains", _m}, _, _base, _vocabs, _ctx), do: {:ok, nil}
+
+  defp compile_keyword({"pattern", p}, _, _base, _vocabs, _ctx) when not is_binary(p) do
+    invalid_string_keyword("pattern", p)
+  end
 
   defp compile_keyword({"pattern", p}, _, _base, _vocabs, _ctx) do
     case JSONSchex.Compiler.ECMARegex.compile(p) do
@@ -1229,17 +1307,15 @@ defmodule JSONSchex.Compiler do
     do: {:ok, %Rule{name: :maxItems, params: m}}
 
   defp compile_keyword({"uniqueItems", b}, _, _base, _vocabs, _ctx) when not is_boolean(b) do
-    {:error,
-     %Error{
-       rule: :invalid_keyword_value,
-       path: ["uniqueItems"],
-       value: b,
-       context: %ErrorContext{contrast: "boolean", input: b}
-     }}
+    invalid_keyword_value("uniqueItems", b, "boolean")
   end
 
   defp compile_keyword({"uniqueItems", b}, _, _base, _vocabs, _ctx),
     do: {:ok, %Rule{name: :uniqueItems, params: b}}
+
+  defp compile_keyword({"enum", v}, _, _base, _vocabs, _ctx) when not is_list(v) do
+    invalid_keyword_value("enum", v, "array")
+  end
 
   defp compile_keyword({"enum", v}, _, _base, _vocabs, _ctx),
     do: {:ok, %Rule{name: :enum, params: v}}
@@ -1249,23 +1325,39 @@ defmodule JSONSchex.Compiler do
 
   defp compile_keyword({"required", []}, _, _base, _vocabs, _ctx), do: {:ok, nil}
 
-  defp compile_keyword({"required", req}, _, _base, _vocabs, _ctx) do
-    {:ok,
-     %Rule{
-       name: :required,
-       params: req
-     }}
+  defp compile_keyword({"required", req}, _, _base, _vocabs, _ctx) when is_list(req) do
+    if string_list?(req) do
+      {:ok,
+       %Rule{
+         name: :required,
+         params: req
+       }}
+    else
+      invalid_keyword_value("required", req, "array_of_strings")
+    end
   end
 
-  defp compile_keyword({"properties", props}, _, _base, _vocabs, _ctx) when map_size(props) == 0,
-    do: {:ok, nil}
+  defp compile_keyword({"required", req}, _, _base, _vocabs, _ctx) do
+    invalid_keyword_value("required", req, "array_of_strings")
+  end
 
-  defp compile_keyword({"properties", props}, _, base, vocabs, ctx) do
-    Enum.reduce_while(props, {:ok, []}, fn {key, sub}, {:ok, acc} ->
-      case compile_schema_node(sub, base, vocabs, ctx) do
-        {:ok, c} -> {:cont, {:ok, [{key, c} | acc]}}
-        {:error, compile_error} -> {:halt, {:error, compile_error}}
-      end
+  defp compile_keyword({"properties", props}, _, _base, _vocabs, _ctx)
+       when is_plain_map(props) and map_size(props) == 0,
+       do: {:ok, nil}
+
+  defp compile_keyword({"properties", props}, _, base, vocabs, ctx) when is_plain_map(props) do
+    Enum.reduce_while(props, {:ok, []}, fn
+      {key, sub}, {:ok, acc} when is_binary(key) ->
+        case compile_schema_node(sub, base, vocabs, ctx) do
+          {:ok, c} ->
+            {:cont, {:ok, [{key, c} | acc]}}
+
+          {:error, compile_error} ->
+            {:halt, {:error, wrap_entry_schema_error(compile_error, "properties", key)}}
+        end
+
+      {key, _sub}, _acc ->
+        {:halt, invalid_keyword_value("properties", key, "string_keys")}
     end)
     |> case do
       {:ok, compiled_props} ->
@@ -1280,20 +1372,27 @@ defmodule JSONSchex.Compiler do
     end
   end
 
+  defp compile_keyword({"properties", props}, _, _base, _vocabs, _ctx) do
+    invalid_keyword_value("properties", props, "object")
+  end
+
   defp compile_keyword({"patternProperties", patterns}, _, _base, _vocabs, _ctx)
-       when map_size(patterns) == 0,
+       when is_plain_map(patterns) and map_size(patterns) == 0,
        do: {:ok, nil}
 
-  defp compile_keyword({"patternProperties", patterns}, _, base, vocabs, ctx) do
+  defp compile_keyword({"patternProperties", patterns}, _, base, vocabs, ctx)
+       when is_plain_map(patterns) do
     result =
       Enum.reduce_while(patterns, {:ok, []}, fn {pattern, sub}, {:ok, acc} ->
         with {:ok, pattern_entry} <- compile_pattern_entry(pattern),
              {:ok, compiled_sub} <- compile_schema_node(sub, base, vocabs, ctx) do
           {:cont, {:ok, [pattern_property_entry(pattern_entry, compiled_sub) | acc]}}
         else
+          {:error, {:invalid_pattern_key, key}} ->
+            {:halt, invalid_keyword_value("patternProperties", key, "string_keys")}
+
           {:error, %Error{} = error} ->
-            path = error.path || []
-            {:halt, {:error, %{error | path: path ++ [pattern]}}}
+            {:halt, {:error, wrap_entry_schema_error(error, "patternProperties", pattern)}}
 
           {:error, {regex_term, _}} ->
             {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
@@ -1306,23 +1405,16 @@ defmodule JSONSchex.Compiler do
     end
   end
 
+  defp compile_keyword({"patternProperties", patterns}, _, _base, _vocabs, _ctx) do
+    invalid_keyword_value("patternProperties", patterns, "object")
+  end
+
   defp compile_keyword({"additionalProperties", sub_schema}, full_schema, base, vocabs, ctx) do
-    raw_patterns = Map.keys(Map.get(full_schema, "patternProperties", %{}))
-
-    regex_compilation =
-      Enum.reduce_while(raw_patterns, {:ok, []}, fn pattern, {:ok, acc} ->
-        case compile_pattern_entry(pattern) do
-          {:ok, pattern_entry} ->
-            {:cont, {:ok, [pattern_entry | acc]}}
-
-          {:error, {regex_term, _}} ->
-            {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
-        end
-      end)
-
-    with {:ok, compiled_patterns} <- regex_compilation,
-         {:ok, compiled_sub} <- compile_schema_node(sub_schema, base, vocabs, ctx) do
-      known_props_set = Map.keys(Map.get(full_schema, "properties", %{})) |> MapSet.new()
+    with {:ok, raw_patterns} <- sibling_pattern_keys(full_schema),
+         {:ok, compiled_patterns} <- compile_pattern_keys(raw_patterns),
+         {:ok, known_props_set} <- sibling_properties_keys(full_schema),
+         {:ok, compiled_sub} <-
+           compile_subschema_at("additionalProperties", sub_schema, base, vocabs, ctx) do
       always_valid? = match?(%Schema{rules: []}, compiled_sub)
 
       {:ok,
@@ -1339,49 +1431,84 @@ defmodule JSONSchex.Compiler do
   end
 
   # Pre-2019 compatibility: "dependencies" combines dependentRequired and dependentSchemas.
-  defp compile_keyword({"dependencies", deps}, _, base, vocabs, ctx) do
-    {required_deps, schema_deps} =
-      Enum.reduce(deps, {%{}, %{}}, fn
-        {key, dep_list}, {req_acc, schema_acc} when is_list(dep_list) ->
-          {Map.put(req_acc, key, dep_list), schema_acc}
+  defp compile_keyword({"dependencies", deps}, _, base, vocabs, ctx) when is_plain_map(deps) do
+    partitioned =
+      Enum.reduce_while(deps, {:ok, {%{}, %{}}}, fn
+        {key, _val}, _acc when not is_binary(key) ->
+          {:halt, invalid_keyword_value("dependencies", key, "string_keys")}
 
-        {key, dep_schema}, {req_acc, schema_acc}
-        when is_map(dep_schema) or is_boolean(dep_schema) ->
-          {req_acc, Map.put(schema_acc, key, dep_schema)}
+        {key, dep_list}, {:ok, {req_acc, schema_acc}} when is_list(dep_list) ->
+          if string_list?(dep_list) do
+            {:cont, {:ok, {Map.put(req_acc, key, dep_list), schema_acc}}}
+          else
+            {:halt, invalid_entry_value("dependencies", key, dep_list, "array_of_strings")}
+          end
+
+        {key, dep_schema}, {:ok, {req_acc, schema_acc}}
+        when is_plain_map(dep_schema) or is_boolean(dep_schema) ->
+          {:cont, {:ok, {req_acc, Map.put(schema_acc, key, dep_schema)}}}
+
+        {key, invalid}, _acc ->
+          {:halt, invalid_entry_value("dependencies", key, invalid, "schema_or_array_of_strings")}
       end)
 
-    compiled_schema_deps = compile_dependent_schemas_map(schema_deps, base, vocabs, ctx)
+    with {:ok, {required_deps, schema_deps}} <- partitioned do
+      case compile_dependent_schemas_map(schema_deps, base, vocabs, ctx) do
+        {:ok, compiled_schemas} ->
+          {:ok,
+           %Rule{
+             name: :dependencies,
+             params: build_dependencies_params(required_deps, compiled_schemas)
+           }}
 
-    case compiled_schema_deps do
-      {:ok, compiled_schemas} ->
-        {:ok,
-         %Rule{
-           name: :dependencies,
-           params: build_dependencies_params(required_deps, compiled_schemas)
-         }}
-
-      {:error, error, key} ->
-        {:error, %{error | path: ["dependencies", key] ++ error.path}}
+        {:error, error, key} ->
+          {:error, wrap_entry_schema_error(error, "dependencies", key)}
+      end
     end
   end
 
+  defp compile_keyword({"dependencies", deps}, _, _base, _vocabs, _ctx) do
+    invalid_keyword_value("dependencies", deps, "object")
+  end
+
   defp compile_keyword({"dependentRequired", deps}, _, _base, _vocabs, _ctx)
-       when map_size(deps) == 0,
+       when is_plain_map(deps) and map_size(deps) == 0,
        do: {:ok, nil}
 
+  defp compile_keyword({"dependentRequired", deps}, _, _base, _vocabs, _ctx) when is_plain_map(deps) do
+    Enum.reduce_while(deps, :ok, fn
+      {key, _req_keys}, :ok when not is_binary(key) ->
+        {:halt, invalid_keyword_value("dependentRequired", key, "string_keys")}
+
+      {key, req_keys}, :ok ->
+        if is_list(req_keys) and string_list?(req_keys) do
+          {:cont, :ok}
+        else
+          {:halt, invalid_entry_value("dependentRequired", key, req_keys, "array_of_strings")}
+        end
+    end)
+    |> case do
+      :ok ->
+        {:ok,
+         %Rule{
+           name: :dependentRequired,
+           params: deps
+         }}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
   defp compile_keyword({"dependentRequired", deps}, _, _base, _vocabs, _ctx) do
-    {:ok,
-     %Rule{
-       name: :dependentRequired,
-       params: deps
-     }}
+    invalid_keyword_value("dependentRequired", deps, "object")
   end
 
   defp compile_keyword({"dependentSchemas", deps}, _, _base, _vocabs, _ctx)
-       when map_size(deps) == 0,
+       when is_plain_map(deps) and map_size(deps) == 0,
        do: {:ok, nil}
 
-  defp compile_keyword({"dependentSchemas", deps}, _, base, vocabs, ctx) do
+  defp compile_keyword({"dependentSchemas", deps}, _, base, vocabs, ctx) when is_plain_map(deps) do
     case compile_dependent_schemas_map(deps, base, vocabs, ctx) do
       {:ok, compiled_deps} ->
         {:ok,
@@ -1390,9 +1517,16 @@ defmodule JSONSchex.Compiler do
            params: compiled_deps
          }}
 
+      {:error, :invalid_key, key} ->
+        invalid_keyword_value("dependentSchemas", key, "string_keys")
+
       {:error, error, key} ->
-        {:error, %{error | path: ["dependentSchemas", key] ++ error.path}}
+        {:error, wrap_entry_schema_error(error, "dependentSchemas", key)}
     end
+  end
+
+  defp compile_keyword({"dependentSchemas", deps}, _, _base, _vocabs, _ctx) do
+    invalid_keyword_value("dependentSchemas", deps, "object")
   end
 
   defp compile_keyword({"propertyNames", schema}, _, base, vocabs, ctx) do
@@ -1411,39 +1545,37 @@ defmodule JSONSchex.Compiler do
 
   defp compile_keyword({"prefixItems", []}, _, _base, _vocabs, _ctx), do: {:ok, nil}
 
-  defp compile_keyword({"prefixItems", schemas}, _, base, vocabs, ctx) do
-    case map_compile_list(schemas, base, vocabs, ctx) do
-      {:ok, compiled_schemas} ->
-        {:ok,
-         %Rule{
-           name: :prefixItems,
-           params: compiled_schemas
-         }}
-
-      {:error, error} ->
-        {:error, %{error | path: ["prefixItems"] ++ error.path}}
+  defp compile_keyword({"prefixItems", schemas}, _, base, vocabs, ctx) when is_list(schemas) do
+    with {:ok, compiled_schemas} <- map_compile_list(schemas, "prefixItems", base, vocabs, ctx) do
+      {:ok,
+       %Rule{
+         name: :prefixItems,
+         params: compiled_schemas
+       }}
     end
+  end
+
+  defp compile_keyword({"prefixItems", schemas}, _, _base, _vocabs, _ctx) do
+    invalid_keyword_value("prefixItems", schemas, "array")
   end
 
   # Process Draft 7's array-form items.
   defp compile_keyword({"items", sub_schemas}, full_schema, base, vocabs, %{draft: "draft7"} = ctx)
        when is_list(sub_schemas) do
-    case map_compile_list(sub_schemas, base, vocabs, ctx) do
-      {:ok, compiled_schemas} ->
-        case compile_schema_node(Map.get(full_schema, "additionalItems", true), base, vocabs, ctx) do
-          {:ok, compiled_additional} ->
-            {:ok,
-             %Rule{
-               name: :items,
-               params: %{draft: "draft7", schemas: compiled_schemas, additional: compiled_additional}
-             }}
-
-          {:error, error} ->
-            {:error, %{error | path: ["additionalItems"] ++ (error.path || [])}}
-        end
-
-      {:error, error} ->
-        {:error, %{error | path: ["items"] ++ (error.path || [])}}
+    with {:ok, compiled_schemas} <- map_compile_list(sub_schemas, "items", base, vocabs, ctx),
+         {:ok, compiled_additional} <-
+           compile_subschema_at(
+             "additionalItems",
+             Map.get(full_schema, "additionalItems", true),
+             base,
+             vocabs,
+             ctx
+           ) do
+      {:ok,
+       %Rule{
+         name: :items,
+         params: %{draft: "draft7", schemas: compiled_schemas, additional: compiled_additional}
+       }}
     end
   end
 
@@ -1467,19 +1599,14 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_keyword({"contains", sub_schema}, full_schema, base, vocabs, ctx) do
-    case compile_schema_node(sub_schema, base, vocabs, ctx) do
-      {:ok, compiled_sub} ->
-        min = if ctx.draft == "draft7", do: 1, else: Map.get(full_schema, "minContains", 1)
-        max = if ctx.draft == "draft7", do: nil, else: Map.get(full_schema, "maxContains")
-
-        {:ok,
-         %Rule{
-           name: :contains,
-           params: %{schema: compiled_sub, min: min, max: max}
-         }}
-
-      {:error, error} ->
-        {:error, %{error | path: ["contains"] ++ error.path}}
+    with {:ok, compiled_sub} <- compile_subschema_at("contains", sub_schema, base, vocabs, ctx),
+         {:ok, min} <- contains_bound(full_schema, "minContains", 1, vocabs, ctx),
+         {:ok, max} <- contains_bound(full_schema, "maxContains", nil, vocabs, ctx) do
+      {:ok,
+       %Rule{
+         name: :contains,
+         params: %{schema: compiled_sub, min: min, max: max}
+       }}
     end
   end
 
@@ -1508,20 +1635,14 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_keyword({"if", if_schema}, full_schema, base, vocabs, ctx) do
-    then_schema = Map.get(full_schema, "then")
-    else_schema = Map.get(full_schema, "else")
-
-    with {:ok, compiled_if} <- compile_schema_node(if_schema, base, vocabs, ctx),
-         {:ok, compiled_then} <- compile_optional_schema(then_schema, base, vocabs, ctx),
-         {:ok, compiled_else} <- compile_optional_schema(else_schema, base, vocabs, ctx) do
+    with {:ok, compiled_if} <- compile_subschema_at("if", if_schema, base, vocabs, ctx),
+         {:ok, compiled_then} <- compile_optional_subschema(full_schema, "then", base, vocabs, ctx),
+         {:ok, compiled_else} <- compile_optional_subschema(full_schema, "else", base, vocabs, ctx) do
       {:ok,
        %Rule{
          name: :if,
          params: %{if: compiled_if, then: compiled_then, else: compiled_else}
        }}
-    else
-      {:error, %Error{} = error} ->
-        {:error, %{error | path: ["if"] ++ error.path}}
     end
   end
 
@@ -1532,10 +1653,11 @@ defmodule JSONSchex.Compiler do
   defp compile_keyword(_, _, _base, _vocabs, _ctx), do: {:ok, nil}
 
   defp compile_pattern_properties(patterns, _base, _vocabs, _ctx, regex_cache)
-       when map_size(patterns) == 0,
+       when is_plain_map(patterns) and map_size(patterns) == 0,
        do: {:ok, nil, regex_cache}
 
-  defp compile_pattern_properties(patterns, base, vocabs, ctx, regex_cache) do
+  defp compile_pattern_properties(patterns, base, vocabs, ctx, regex_cache)
+       when is_plain_map(patterns) do
     Enum.reduce_while(patterns, {:ok, [], regex_cache}, fn {pattern, sub},
                                                             {:ok, acc, cache} ->
       case fetch_or_compile_pattern(pattern, cache) do
@@ -1546,14 +1668,20 @@ defmodule JSONSchex.Compiler do
                {:ok, [pattern_property_entry(pattern_entry, compiled_sub) | acc], updated_cache}}
 
             {:error, %Error{} = error} ->
-              path = error.path || []
-              {:halt, {:error, %{error | path: path ++ [pattern]}}}
+              {:halt, {:error, wrap_entry_schema_error(error, "patternProperties", pattern)}}
           end
+
+        {:error, {:invalid_pattern_key, key}} ->
+          {:halt, invalid_keyword_value("patternProperties", key, "string_keys")}
 
         {:error, {regex_term, _}} ->
           {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
       end
     end)
+  end
+
+  defp compile_pattern_properties(patterns, _base, _vocabs, _ctx, _regex_cache) do
+    invalid_keyword_value("patternProperties", patterns, "object")
   end
 
   defp build_pattern_properties_rule(nil), do: nil
@@ -1565,8 +1693,9 @@ defmodule JSONSchex.Compiler do
   defp compile_additional_properties(sub_schema, full_schema, base, vocabs, ctx, regex_cache) do
     with {:ok, compiled_patterns, updated_cache} <-
            compile_additional_pattern_regexes(full_schema, regex_cache),
-         {:ok, compiled_sub} <- compile_schema_node(sub_schema, base, vocabs, ctx) do
-      known_props_set = Map.keys(Map.get(full_schema, "properties", %{})) |> MapSet.new()
+         {:ok, known_props_set} <- sibling_properties_keys(full_schema),
+         {:ok, compiled_sub} <-
+           compile_subschema_at("additionalProperties", sub_schema, base, vocabs, ctx) do
       always_valid? = match?(%Schema{rules: []}, compiled_sub)
 
       {:ok,
@@ -1583,18 +1712,69 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_additional_pattern_regexes(full_schema, regex_cache) do
-    raw_patterns = Map.keys(Map.get(full_schema, "patternProperties", %{}))
+    with {:ok, raw_patterns} <- sibling_pattern_keys(full_schema) do
+      Enum.reduce_while(raw_patterns, {:ok, [], regex_cache}, fn pattern, {:ok, acc, cache} ->
+        case fetch_or_compile_pattern(pattern, cache) do
+          {:ok, pattern_entry, updated_cache} ->
+            {:cont, {:ok, [pattern_entry | acc], updated_cache}}
 
-    Enum.reduce_while(raw_patterns, {:ok, [], regex_cache}, fn pattern, {:ok, acc, cache} ->
-      case fetch_or_compile_pattern(pattern, cache) do
-        {:ok, pattern_entry, updated_cache} ->
-          {:cont, {:ok, [pattern_entry | acc], updated_cache}}
+          {:error, {:invalid_pattern_key, key}} ->
+            {:halt, invalid_keyword_value("patternProperties", key, "string_keys")}
+
+          {:error, {regex_term, _}} ->
+            {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
+        end
+      end)
+    end
+  end
+
+  defp compile_pattern_keys(raw_patterns) do
+    Enum.reduce_while(raw_patterns, {:ok, []}, fn pattern, {:ok, acc} ->
+      case compile_pattern_entry(pattern) do
+        {:ok, pattern_entry} ->
+          {:cont, {:ok, [pattern_entry | acc]}}
+
+        {:error, {:invalid_pattern_key, key}} ->
+          {:halt, invalid_keyword_value("patternProperties", key, "string_keys")}
 
         {:error, {regex_term, _}} ->
           {:halt, {:error, invalid_pattern_properties_regex_error(pattern, regex_term)}}
       end
     end)
   end
+
+  # The `properties` compiler validates individual keys. Building the sibling
+  # index in bulk avoids repeated MapSet updates for large object schemas.
+  defp sibling_properties_keys(%{"properties" => props}) when is_plain_map(props),
+    do: {:ok, MapSet.new(Map.keys(props))}
+
+  defp sibling_properties_keys(%{"properties" => value}),
+    do: invalid_keyword_value("properties", value, "object")
+
+  defp sibling_properties_keys(_full_schema), do: {:ok, MapSet.new()}
+
+  defp sibling_pattern_keys(%{"patternProperties" => patterns}) when is_plain_map(patterns),
+    do: {:ok, Map.keys(patterns)}
+
+  defp sibling_pattern_keys(%{"patternProperties" => value}),
+    do: invalid_keyword_value("patternProperties", value, "object")
+
+  defp sibling_pattern_keys(_full_schema), do: {:ok, []}
+
+  defp contains_bound(full_schema, key, default, vocabs, ctx) do
+    if keyword_allowed?(key, vocabs, ctx) do
+      case full_schema do
+        %{^key => m} when is_non_neg_int_value?(m) -> {:ok, normalize_non_neg_int(m)}
+        %{^key => value} -> invalid_keyword_value(key, value, "non_negative_integer")
+        _ -> {:ok, default}
+      end
+    else
+      {:ok, default}
+    end
+  end
+
+  defp normalize_non_neg_int(m) when is_float(m), do: trunc(m)
+  defp normalize_non_neg_int(m), do: m
 
   defp fetch_or_compile_pattern(pattern, regex_cache) do
     case Map.fetch(regex_cache, pattern) do
@@ -1610,6 +1790,10 @@ defmodule JSONSchex.Compiler do
             error
         end
     end
+  end
+
+  defp compile_pattern_entry(pattern) when not is_binary(pattern) do
+    {:error, {:invalid_pattern_key, pattern}}
   end
 
   defp compile_pattern_entry(pattern) do
@@ -1640,27 +1824,35 @@ defmodule JSONSchex.Compiler do
     }
   end
 
-  defp compile_optional_schema(nil, _base, _vocabs, _ctx), do: {:ok, nil}
+  defp compile_optional_subschema(full_schema, key, base, vocabs, ctx) do
+    case full_schema do
+      %{^key => schema} -> compile_subschema_at(key, schema, base, vocabs, ctx)
+      _ -> {:ok, nil}
+    end
+  end
 
-  defp compile_optional_schema(schema, base, vocabs, ctx),
-    do: compile_schema_node(schema, base, vocabs, ctx)
+  defp compile_subschema_at(key, schema, base, vocabs, ctx) do
+    case compile_schema_node(schema, base, vocabs, ctx) do
+      {:ok, _} = ok -> ok
+      {:error, %Error{} = error} -> {:error, %{error | path: [key | (error.path || [])]}}
+    end
+  end
 
-  defp map_compile_list(list, base, vocabs, ctx) do
-    Enum.reduce_while(list, {:ok, []}, fn sub, {:ok, acc} ->
-      case compile_schema_node(sub, base, vocabs, ctx) do
-        {:ok, c} ->
-          {:cont, {:ok, [c | acc]}}
+  defp map_compile_list(list, keyword, base, vocabs, ctx) do
+    do_map_compile_list(list, 0, keyword, base, vocabs, ctx, [])
+  end
 
-        {:error, _error} = error ->
-          {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, reversed} ->
-        {:ok, Enum.reverse(reversed)}
+  defp do_map_compile_list([], _index, _keyword, _base, _vocabs, _ctx, acc) do
+    {:ok, Enum.reverse(acc)}
+  end
 
-      error ->
-        error
+  defp do_map_compile_list([sub | rest], index, keyword, base, vocabs, ctx, acc) do
+    case compile_schema_node(sub, base, vocabs, ctx) do
+      {:ok, compiled} ->
+        do_map_compile_list(rest, index + 1, keyword, base, vocabs, ctx, [compiled | acc])
+
+      {:error, %Error{} = error} ->
+        {:error, wrap_entry_schema_error(error, keyword, index)}
     end
   end
 
@@ -1669,11 +1861,15 @@ defmodule JSONSchex.Compiler do
   end
 
   defp compile_dependent_schemas_map(deps, base, vocabs, ctx) do
-    Enum.reduce_while(deps, {:ok, %{}}, fn {prop, schema}, {:ok, acc} ->
-      case compile_schema_node(schema, base, vocabs, ctx) do
-        {:ok, compiled} -> {:cont, {:ok, Map.put(acc, prop, compiled)}}
-        {:error, error} -> {:halt, {:error, error, prop}}
-      end
+    Enum.reduce_while(deps, {:ok, %{}}, fn
+      {prop, schema}, {:ok, acc} when is_binary(prop) ->
+        case compile_schema_node(schema, base, vocabs, ctx) do
+          {:ok, compiled} -> {:cont, {:ok, Map.put(acc, prop, compiled)}}
+          {:error, error} -> {:halt, {:error, error, prop}}
+        end
+
+      {prop, _schema}, _acc ->
+        {:halt, {:error, :invalid_key, prop}}
     end)
   end
 
@@ -1696,18 +1892,18 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp compile_applicator(name, schemas, base, vocabs, ctx) do
-    case map_compile_list(schemas, base, vocabs, ctx) do
-      {:ok, compiled_schemas} ->
-        {:ok,
-         %Rule{
-           name: name,
-           params: compiled_schemas
-         }}
-
-      {:error, error} ->
-        {:error, %{error | path: [name | error.path]}}
+  defp compile_applicator(name, schemas, base, vocabs, ctx) when is_list(schemas) do
+    with {:ok, compiled_schemas} <- map_compile_list(schemas, Atom.to_string(name), base, vocabs, ctx) do
+      {:ok,
+       %Rule{
+         name: name,
+         params: compiled_schemas
+       }}
     end
+  end
+
+  defp compile_applicator(name, schemas, _base, _vocabs, _ctx) do
+    invalid_keyword_value(Atom.to_string(name), schemas, "array")
   end
 
   defp build_unevaluated_props_rule(sub_schema) do
