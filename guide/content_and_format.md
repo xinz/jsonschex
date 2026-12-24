@@ -42,7 +42,7 @@ When `content_assertion` is enabled:
   - `application/json`
   - Any media type ending in `+json`
 - Encoding and media type are asserted even when `contentSchema` is absent.
-- In Draft 2020-12, a supported `contentSchema` also validates the decoded and parsed value.
+- In Draft 2020-12, `contentSchema` validates the decoded and parsed value only when a sibling `contentMediaType` is present on the same schema object; without sibling `contentMediaType`, `contentSchema` is ignored (without suppressing sibling `contentEncoding`).
 - In Draft 7, `contentSchema` is ignored even when assertions are enabled; it does not suppress encoding or media-type checks.
 - These checks apply only to strings. Use `"type" => "string"` when other instance types must be rejected.
 

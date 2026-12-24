@@ -1555,7 +1555,8 @@ defmodule JSONSchex.Validator.Keywords do
 
   @doc """
   Validates content against a schema after decoding (`contentSchema`).
-  Only active when `content_assertion: true`.
+  Only active when `content_assertion: true` and a sibling `contentMediaType`
+  is present.
   """
   def validate_content_schema(
         data,
@@ -1571,9 +1572,13 @@ defmodule JSONSchex.Validator.Keywords do
 
     with {:ok, decoded} <- decode_content(data, normalized_encoding),
          {:ok, content_value} <- parse_content(decoded, normalized_media_type) do
-      case Validator.validate_entry(compiled_sub, content_value, path, root, nil) do
-        {:error, errs} -> {:error, errs}
-        {:ok, _} -> :ok
+      if is_nil(normalized_media_type) do
+        :ok
+      else
+        case Validator.validate_entry(compiled_sub, content_value, path, root, nil) do
+          {:error, errs} -> {:error, errs}
+          {:ok, _} -> :ok
+        end
       end
     else
       {:error, {rule, context}} ->
