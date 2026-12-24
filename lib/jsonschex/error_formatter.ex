@@ -10,6 +10,15 @@ defmodule JSONSchex.ErrorFormatter do
   @doc """
   Returns a human-readable message for the given `Error`.
   """
+  def format(%Error{
+        rule: :invalid_keyword_value,
+        path: path,
+        value: value,
+        context: %{contrast: contrast, error_detail: owner_kw}
+      })
+      when is_binary(owner_kw) do
+    "At #{format_path(path)}: Entry in '#{owner_kw}' must be #{invalid_value_expectation(contrast)}, got: #{inspect(value)}"
+  end
 
   def format(%Error{rule: :invalid_keyword_value, path: path, value: value, context: context}) do
     keyword = List.last(path)
@@ -220,12 +229,26 @@ defmodule JSONSchex.ErrorFormatter do
   defp format_instance_path(path), do: format_path(path)
 
   defp format_path(path) when is_binary(path), do: path
-  defp format_path([single]), do: "/" <> to_string(single)
-  defp format_path([_ | _] = path), do: "/" <> Enum.join(path, "/")
+  defp format_path([single]), do: "/" <> format_path_segment(single)
+  defp format_path([_ | _] = path), do: "/" <> Enum.map_join(path, "/", &format_path_segment/1)
   defp format_path(_), do: "/"
 
-  defp format_invalid_keyword(kw, value, %{contrast: "string"}) when kw in ["$ref", "$id", "$dynamicRef"] do
+  defp format_path_segment(segment) when is_binary(segment), do: segment
+  defp format_path_segment(segment) when is_integer(segment), do: Integer.to_string(segment)
+  defp format_path_segment(segment) when is_atom(segment) and not is_nil(segment), do: Atom.to_string(segment)
+  defp format_path_segment(segment), do: inspect(segment)
+
+  defp format_invalid_keyword(kw, value, %{contrast: "string"}) do
     "Keyword '#{kw}' must be a string, got: #{inspect(value)}"
+  end
+
+  defp format_invalid_keyword(kw, value, %{contrast: "string_keys"}) do
+    "Keyword '#{kw}' must have string keys, got: #{inspect(value)}"
+  end
+
+  defp format_invalid_keyword(kw, value, %{contrast: contrast})
+       when contrast in ["object", "array", "array_of_strings", "schema", "schema_or_array_of_strings"] do
+    "Keyword '#{kw}' must be #{invalid_value_expectation(contrast)}, got: #{inspect(value)}"
   end
 
   defp format_invalid_keyword("type", value, %{contrast: valid_types}) when is_binary(value) and is_list(valid_types) do
@@ -234,8 +257,12 @@ defmodule JSONSchex.ErrorFormatter do
   end
 
   defp format_invalid_keyword("type", value, %{contrast: valid_types}) when is_list(value) and is_list(valid_types) do
-    invalid = Enum.reject(value, &(is_binary(&1) and &1 in valid_types))
-    "Keyword 'type' contains unknown type(s): #{Enum.join(invalid, ", ")}"
+    invalid =
+      value
+      |> Enum.reject(&(is_binary(&1) and &1 in valid_types))
+      |> Enum.map_join(", ", fn item -> if is_binary(item), do: item, else: inspect(item) end)
+
+    "Keyword 'type' contains unknown type(s): #{invalid}"
   end
 
   defp format_invalid_keyword("type", value, _context) do
@@ -261,4 +288,11 @@ defmodule JSONSchex.ErrorFormatter do
   defp format_invalid_keyword(kw, value, _context) do
     "Keyword '#{kw}' has an invalid value: #{inspect(value)}"
   end
+
+  defp invalid_value_expectation("object"), do: "an object"
+  defp invalid_value_expectation("array"), do: "an array"
+  defp invalid_value_expectation("array_of_strings"), do: "an array of strings"
+  defp invalid_value_expectation("schema"), do: "a schema"
+  defp invalid_value_expectation("schema_or_array_of_strings"), do: "a schema or an array of strings"
+  defp invalid_value_expectation(other), do: to_string(other)
 end

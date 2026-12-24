@@ -228,7 +228,7 @@ defmodule JSONSchex do
   defdelegate valid?(schema, data), to: JSONSchex.Validator.ShortCircuit
 
   @doc """
-  Formats a validation error into a human-readable string.
+  Formats a compilation or validation error returned by `JSONSchex` into a human-readable string.
 
   ## Examples
 

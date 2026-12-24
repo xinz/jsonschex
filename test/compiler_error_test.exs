@@ -36,7 +36,7 @@ defmodule JSONSchex.Test.CompilerErrorTest do
         raw = %{"properties" => %{"value" => %{"$ref" => false}}}
         assert {:error, %Error{} = error} = JSONSchex.compile(raw, draft: draft)
         assert error.rule == :invalid_keyword_value
-        assert error.path == ["$ref"]
+        assert error.path == ["properties", "value", "$ref"]
         assert error.value === false
       end
     end
@@ -78,7 +78,8 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert {:ok, compiled} = JSONSchex.compile(raw, draft: "draft7")
       assert :ok == JSONSchex.validate(compiled, "ok")
       assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, "other")
-      assert {:error, %Error{rule: :invalid_keyword_value, path: ["$ref"], value: nil}} = JSONSchex.compile(raw)
+      assert {:error, %Error{rule: :invalid_keyword_value, path: ["properties", "ignored", "$ref"], value: nil}} =
+               JSONSchex.compile(raw)
     end
 
     test "formats a non-string reference error" do
@@ -103,7 +104,8 @@ defmodule JSONSchex.Test.CompilerErrorTest do
           assert error.context.contrast == "string"
           assert error.context.input === value
           assert JSONSchex.format_error(error) == "Keyword '#{keyword}' must be a string, got: #{inspect(value)}"
-          assert {:error, ^error} = JSONSchex.compile(%{"properties" => %{"x" => schema}}, opts)
+          assert {:error, %{error | path: ["properties", "x", keyword]}} ==
+                   JSONSchex.compile(%{"properties" => %{"x" => schema}}, opts)
           assert {:error, ^error} = JSONSchex.compile_fragment(%{"x" => schema}, [entry: "#/x"] ++ opts)
         end
       end
@@ -366,10 +368,16 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert msg =~ ~s(got: "1")
     end
 
-    test "formats an invalid type array" do
+    test "formats an invalid type array including non-string members safely" do
       {:error, error} = JSONSchex.compile(%{"type" => ["string", "foo"]})
       assert JSONSchex.format_error(error) =~
                "Keyword 'type' contains unknown type(s): foo"
+
+      {:error, map_error} = JSONSchex.compile(%{"type" => [%{}]})
+      assert JSONSchex.format_error(map_error) == "Keyword 'type' contains unknown type(s): %{}"
+
+      {:error, mixed_error} = JSONSchex.compile(%{"type" => ["string", "foo", %{}, 123]})
+      assert JSONSchex.format_error(mixed_error) == "Keyword 'type' contains unknown type(s): foo, %{}, 123"
     end
 
     test "formats a wrong value type for type keyword" do
@@ -424,15 +432,35 @@ defmodule JSONSchex.Test.CompilerErrorTest do
       assert List.starts_with?(error.context.error_detail, ~c"missing terminating ]") == true
     end
 
-    test "formats atom applicator names in root-first schema paths" do
-      for name <- [:allOf, :anyOf, :oneOf] do
-        schema = %{Atom.to_string(name) => [%{"pattern" => "["}]}
+    test "formats applicator regex errors in root-first schema paths with index" do
+      for name <- ["allOf", "anyOf", "oneOf"] do
+        schema = %{name => [true, %{"pattern" => "["}]}
         assert {:error, %Error{rule: :invalid_regex} = error} = JSONSchex.compile(schema)
-        assert error.path == [name, "pattern"]
+        assert error.path == [name, 1, "pattern"]
 
         assert JSONSchex.format_error(error) ==
-                 "At /#{name}/pattern: Invalid regex at schema /#{name}/pattern: #{error.context.error_detail}"
+                 "At /#{name}/1/pattern: Invalid regex at schema /#{name}/1/pattern: #{error.context.error_detail}"
       end
+
+      # ErrorFormatter still safely formats legacy atom and non-String.Chars path segments.
+      atom_err = %Error{
+        rule: :invalid_regex,
+        path: [:allOf, "pattern"],
+        context: %JSONSchex.Types.ErrorContext{error_detail: ~c"missing terminating ]"}
+      }
+
+      assert JSONSchex.format_error(atom_err) ==
+               "At /allOf/pattern: Invalid regex at schema /allOf/pattern: missing terminating ]"
+
+      non_str_err = %Error{
+        rule: :invalid_keyword_value,
+        path: ["properties", %{}],
+        value: 123,
+        context: %JSONSchex.Types.ErrorContext{contrast: "schema", input: 123, error_detail: "properties"}
+      }
+
+      assert JSONSchex.format_error(non_str_err) ==
+               "At /properties/%{}: Entry in 'properties' must be a schema, got: 123"
     end
 
     test "returns structured error for invalid patternProperties regex" do
@@ -497,6 +525,481 @@ defmodule JSONSchex.Test.CompilerErrorTest do
 
       path = "/$defs/bad_def/pattern"
       assert JSONSchex.format_error(error) == "At #{path}: Invalid regex at schema #{path}: #{error.context.error_detail}"
+    end
+  end
+
+  describe "malformed string, list, and map keyword values" do
+    test "rejects non-string pattern values in both drafts without raising" do
+      for draft <- ["draft7", "draft2020_12"], value <- [nil, true, false, 123, 1.5, [], %{}] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{"pattern" => value}, draft: draft)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["pattern"]
+        assert error.value === value
+        assert error.context.contrast == "string"
+        assert JSONSchex.format_error(error) == "Keyword 'pattern' must be a string, got: #{inspect(value)}"
+      end
+    end
+
+    test "rejects non-array enum values and preserves empty and heterogeneous enum arrays" do
+      for draft <- ["draft7", "draft2020_12"], value <- [nil, true, false, 123, "bad", %{}] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{"enum" => value}, draft: draft)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["enum"]
+        assert error.value === value
+        assert error.context.contrast == "array"
+        assert JSONSchex.format_error(error) == "Keyword 'enum' must be an array, got: #{inspect(value)}"
+      end
+
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:ok, empty_enum} = JSONSchex.compile(%{"enum" => []}, draft: draft)
+        refute JSONSchex.valid?(empty_enum, 1)
+        assert {:error, [%{rule: :enum}]} = JSONSchex.validate(empty_enum, 1)
+
+        assert {:ok, mixed} = JSONSchex.compile(%{"enum" => [nil, true, 1, "a", [], %{}]}, draft: draft)
+        assert JSONSchex.valid?(mixed, nil)
+        assert :ok == JSONSchex.validate(mixed, %{})
+      end
+    end
+
+    test "rejects malformed required values and non-string required entries" do
+      bad_values = [nil, true, false, 123, "bad", %{}, [123], ["a", nil], [%{}]]
+
+      for draft <- ["draft7", "draft2020_12"], value <- bad_values do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{"required" => value}, draft: draft)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["required"]
+        assert error.value === value
+        assert error.context.contrast == "array_of_strings"
+        assert JSONSchex.format_error(error) == "Keyword 'required' must be an array of strings, got: #{inspect(value)}"
+      end
+
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:ok, empty} = JSONSchex.compile(%{"required" => []}, draft: draft)
+        assert :ok == JSONSchex.validate(empty, %{})
+      end
+    end
+
+    test "rejects non-object map keywords and malformed sibling properties/patternProperties" do
+      non_maps = [nil, true, false, 123, "bad", [], [123]]
+
+      for draft <- ["draft7", "draft2020_12"],
+          kw <- ["properties", "patternProperties", "dependencies"],
+          value <- non_maps do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{kw => value}, draft: draft)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == [kw]
+        assert error.value === value
+        assert error.context.contrast == "object"
+        assert JSONSchex.format_error(error) == "Keyword '#{kw}' must be an object, got: #{inspect(value)}"
+      end
+
+      for kw <- ["dependentRequired", "dependentSchemas"], value <- non_maps do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{kw => value})
+        assert error.rule == :invalid_keyword_value
+        assert error.path == [kw]
+        assert error.value === value
+        assert error.context.contrast == "object"
+        assert JSONSchex.format_error(error) == "Keyword '#{kw}' must be an object, got: #{inspect(value)}"
+      end
+
+      # Sibling additionalProperties must reject malformed properties / patternProperties cleanly.
+      for draft <- ["draft7", "draft2020_12"] do
+        for {kw, schema} <- [
+              {"properties", %{"additionalProperties" => false, "properties" => 123}},
+              {"patternProperties", %{"additionalProperties" => false, "patternProperties" => 123}},
+              {"properties",
+               %{"additionalProperties" => false, "patternProperties" => %{"^a" => true}, "properties" => 123}}
+            ] do
+          assert {:error, %Error{} = error} = JSONSchex.compile(schema, draft: draft)
+          assert error.rule == :invalid_keyword_value
+          assert error.path == [kw]
+          assert error.value == 123
+        end
+
+        for schema <- [
+              %{"patternProperties" => %{123 => true}},
+              %{"patternProperties" => %{123 => true}, "additionalProperties" => false}
+            ] do
+          assert {:error, %Error{} = error} = JSONSchex.compile(schema, draft: draft)
+          assert error.rule == :invalid_keyword_value
+          assert error.path == ["patternProperties"]
+          assert error.value == 123
+          assert JSONSchex.format_error(error) == "Keyword 'patternProperties' must have string keys, got: 123"
+        end
+      end
+
+      # Non-string Elixir map keys are rejected consistently across all map keywords without crashing format_error/1.
+      for {kw, schema} <- [
+            {"properties", %{"properties" => %{%{} => 123}}},
+            {"properties", %{"additionalProperties" => false, "properties" => %{123 => true}}},
+            {"properties",
+             %{"additionalProperties" => false, "patternProperties" => %{"^a" => true}, "properties" => %{123 => true}}},
+            {"patternProperties", %{"patternProperties" => %{%{} => true}}},
+            {"dependencies", %{"dependencies" => %{%{} => ["a"]}}},
+            {"dependentRequired", %{"dependentRequired" => %{%{} => 1}}},
+            {"dependentSchemas", %{"dependentSchemas" => %{123 => true}}},
+            {"$defs", %{"$defs" => %{123 => true}}}
+          ] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(schema)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == [kw]
+        assert error.context.contrast == "string_keys"
+        assert JSONSchex.format_error(error) == "Keyword '#{kw}' must have string keys, got: #{inspect(error.value)}"
+      end
+
+      # Structs are maps in Elixir, but not valid JSON objects or schemas.
+      for struct_val <- [%URI{}, %{__struct__: :example}] do
+        for kw <- ["$defs", "properties", "patternProperties", "dependencies", "dependentRequired", "dependentSchemas"] do
+          assert {:error, %Error{} = error} = JSONSchex.compile(%{kw => struct_val})
+          assert error.rule == :invalid_keyword_value
+          assert error.path == [kw]
+          assert error.value === struct_val
+          assert error.context.contrast == "object"
+          assert JSONSchex.format_error(error) == "Keyword '#{kw}' must be an object, got: #{inspect(struct_val)}"
+        end
+
+        for {kw, schema} <- [
+              {"properties", %{"additionalProperties" => false, "properties" => struct_val}},
+              {"patternProperties", %{"additionalProperties" => false, "patternProperties" => struct_val}}
+            ] do
+          assert {:error, %Error{} = error} = JSONSchex.compile(schema)
+          assert error.rule == :invalid_keyword_value
+          assert error.path == [kw]
+          assert error.context.contrast == "object"
+        end
+
+        assert {:error, %Error{rule: :invalid_keyword_value, path: ["not"], value: ^struct_val}} =
+                 JSONSchex.compile(%{"not" => struct_val})
+
+        assert {:error, %Error{rule: :invalid_keyword_value, path: ["properties", "a"], value: ^struct_val}} =
+                 JSONSchex.compile(%{"properties" => %{"a" => struct_val}})
+
+        assert {:error, %Error{rule: :invalid_keyword_value, path: ["dependencies", "a"], value: ^struct_val}} =
+                 JSONSchex.compile(%{"dependencies" => %{"a" => struct_val}})
+      end
+    end
+
+    test "rejects malformed dependencies and dependentRequired entries with entry paths" do
+      for draft <- ["draft7", "draft2020_12"], value <- [nil, 123, "bad"] do
+        assert {:error, %Error{} = error} =
+                 JSONSchex.compile(%{"dependencies" => %{"a" => value}}, draft: draft)
+
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["dependencies", "a"]
+        assert error.value === value
+        assert error.context.contrast == "schema_or_array_of_strings"
+
+        assert JSONSchex.format_error(error) ==
+                 "At /dependencies/a: Entry in 'dependencies' must be a schema or an array of strings, got: #{inspect(value)}"
+      end
+
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:error, %Error{} = error} =
+                 JSONSchex.compile(%{"dependencies" => %{"a" => [123]}}, draft: draft)
+
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["dependencies", "a"]
+        assert error.value == [123]
+        assert error.context.contrast == "array_of_strings"
+
+        assert {:ok, valid} =
+                 JSONSchex.compile(
+                   %{"dependencies" => %{"a" => [], "b" => ["c"], "d" => true, "e" => %{"type" => "object"}}},
+                   draft: draft
+                 )
+
+        assert :ok == JSONSchex.validate(valid, %{"a" => 1, "b" => 1, "c" => 1, "d" => 1, "e" => 1})
+      end
+
+      for value <- [nil, true, 123, "bad", %{}, [123], ["b", nil]] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{"dependentRequired" => %{"a" => value}})
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["dependentRequired", "a"]
+        assert error.value === value
+        assert error.context.contrast == "array_of_strings"
+
+        assert JSONSchex.format_error(error) ==
+                 "At /dependentRequired/a: Entry in 'dependentRequired' must be an array of strings, got: #{inspect(value)}"
+      end
+
+      assert {:ok, valid} = JSONSchex.compile(%{"dependentRequired" => %{"a" => [], "b" => ["c"]}})
+      assert :ok == JSONSchex.validate(valid, %{"a" => 1, "b" => 1, "c" => 1})
+    end
+
+    test "rejects non-array schema-list keywords and preserves valid boundaries" do
+      non_lists = [nil, true, false, 123, "bad", %{}]
+
+      for draft <- ["draft7", "draft2020_12"], kw <- ["allOf", "anyOf", "oneOf"], value <- non_lists do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{kw => value}, draft: draft)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == [kw]
+        assert error.value === value
+        assert error.context.contrast == "array"
+        assert JSONSchex.format_error(error) == "Keyword '#{kw}' must be an array, got: #{inspect(value)}"
+      end
+
+      for value <- non_lists do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{"prefixItems" => value})
+        assert error.rule == :invalid_keyword_value
+        assert error.path == ["prefixItems"]
+        assert error.value === value
+        assert error.context.contrast == "array"
+      end
+
+      for kw <- ["allOf", "anyOf", "oneOf", "prefixItems"] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(%{kw => [true, nil]})
+        assert error.rule == :invalid_keyword_value
+        assert error.path == [kw, 1]
+        assert error.value === nil
+        assert JSONSchex.format_error(error) == "At /#{kw}/1: Entry in '#{kw}' must be a schema, got: nil"
+
+        assert {:error, %Error{} = nested} = JSONSchex.compile(%{kw => [true, %{"pattern" => 123}]})
+        assert nested.rule == :invalid_keyword_value
+        assert nested.path == [kw, 1, "pattern"]
+        assert nested.value == 123
+        assert JSONSchex.format_error(nested) == "Keyword 'pattern' must be a string, got: 123"
+      end
+
+      assert {:error, %Error{} = tuple_err} = JSONSchex.compile(%{"items" => [true, 123]}, draft: "draft7")
+      assert tuple_err.rule == :invalid_keyword_value
+      assert tuple_err.path == ["items", 1]
+      assert JSONSchex.format_error(tuple_err) == "At /items/1: Entry in 'items' must be a schema, got: 123"
+
+      assert {:ok, compiled} = JSONSchex.compile(%{"prefixItems" => [], "items" => %{"type" => "integer"}})
+      assert :ok == JSONSchex.validate(compiled, [1, 2])
+    end
+
+    test "nested errors in properties, patternProperties, and additionalProperties keep root-first paths" do
+      for {schema, expected_path, expected_msg} <- [
+            {%{"properties" => %{"a" => %{"required" => "bad"}}}, ["properties", "a", "required"],
+             ~s(Keyword 'required' must be an array of strings, got: "bad")},
+            {%{"additionalProperties" => %{"required" => 1}}, ["additionalProperties", "required"],
+             "Keyword 'required' must be an array of strings, got: 1"},
+            {%{"patternProperties" => %{"^x" => %{"required" => 1}}}, ["patternProperties", "^x", "required"],
+             "Keyword 'required' must be an array of strings, got: 1"},
+            {%{"patternProperties" => %{"^x" => %{"required" => 1}}, "additionalProperties" => false},
+             ["patternProperties", "^x", "required"], "Keyword 'required' must be an array of strings, got: 1"},
+            {%{"patternProperties" => %{"^x" => %{"type" => "no"}}}, ["patternProperties", "^x", "type"],
+             ~s(Keyword 'type' must be one of [string, integer, number, boolean, object, array, null], got: "no")},
+            {%{"patternProperties" => %{"^x" => %{"dependencies" => %{"foo" => 1}}}},
+             ["patternProperties", "^x", "dependencies", "foo"],
+             "At /patternProperties/^x/dependencies/foo: Entry in 'dependencies' must be a schema or an array of strings, got: 1"},
+            {%{"patternProperties" => %{"^x" => true}, "additionalProperties" => %{"required" => 1}},
+             ["additionalProperties", "required"], "Keyword 'required' must be an array of strings, got: 1"}
+          ] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(schema)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == expected_path
+        assert JSONSchex.format_error(error) == expected_msg
+      end
+    end
+
+    test "rejects malformed minContains and maxContains standalone and with contains" do
+      bad_values = ["bad", -1, -0.5, 1.5, nil, true, false, [], %{}]
+
+      for kw <- ["minContains", "maxContains"], value <- bad_values do
+        for schema <- [%{kw => value}, %{"contains" => %{"type" => "integer"}, kw => value}] do
+          assert {:error, %Error{} = error} = JSONSchex.compile(schema)
+          assert error.rule == :invalid_keyword_value
+          assert error.path == [kw]
+          assert error.value === value
+          assert error.context.contrast == "non_negative_integer"
+
+          assert JSONSchex.format_error(error) ==
+                   "Keyword '#{kw}' must be a non-negative integer, got: #{inspect(value)}"
+        end
+      end
+
+      # Valid non-negative integers, including whole-number floats, normalize to integer counts.
+      assert {:ok, compiled} =
+               JSONSchex.compile(%{
+                 "contains" => %{"type" => "integer"},
+                 "minContains" => 2.0,
+                 "maxContains" => 3.0
+               })
+
+      assert :ok == JSONSchex.validate(compiled, [1, 2])
+      assert JSONSchex.valid?(compiled, [1, 2, 3])
+      assert {:error, [%{rule: :contains, context: %{contrast: 2, error_detail: "min"}}]} =
+               JSONSchex.validate(compiled, [1])
+      refute JSONSchex.valid?(compiled, [1])
+      assert {:error, [%{rule: :contains, context: %{contrast: 3, error_detail: "max"}}]} =
+               JSONSchex.validate(compiled, [1, 2, 3, 4])
+      refute JSONSchex.valid?(compiled, [1, 2, 3, 4])
+
+      assert {:ok, zero_min} =
+               JSONSchex.compile(%{"contains" => %{"type" => "integer"}, "minContains" => 0.0})
+
+      assert :ok == JSONSchex.validate(zero_min, [])
+      assert JSONSchex.valid?(zero_min, [])
+    end
+
+    test "rejects explicit nil and non-schema values in conditional, unevaluated, property, format, and content keywords" do
+      for {schema, expected_path, expected_value} <- [
+            {%{"if" => true, "then" => nil}, ["then"], nil},
+            {%{"if" => true, "else" => nil}, ["else"], nil},
+            {%{"if" => true, "then" => 123}, ["then"], 123},
+            {%{"if" => true, "else" => "bad"}, ["else"], "bad"},
+            {%{"unevaluatedProperties" => nil}, ["unevaluatedProperties"], nil},
+            {%{"unevaluatedItems" => nil}, ["unevaluatedItems"], nil},
+            {%{"unevaluatedProperties" => 123}, ["unevaluatedProperties"], 123},
+            {%{"unevaluatedItems" => "bad"}, ["unevaluatedItems"], "bad"},
+            {%{"additionalProperties" => 123}, ["additionalProperties"], 123},
+            {%{"properties" => %{"a" => 123}}, ["properties", "a"], 123},
+            {%{"patternProperties" => %{"^a" => 123}}, ["patternProperties", "^a"], 123},
+            {%{"dependentSchemas" => %{"a" => 123}}, ["dependentSchemas", "a"], 123},
+            {%{"format" => 123}, ["format"], 123}
+          ] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(schema)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == expected_path
+        assert error.value === expected_value
+        assert is_binary(JSONSchex.format_error(error))
+      end
+
+      for {schema, expected_path} <- [
+            {%{"contentMediaType" => 123}, ["contentMediaType"]},
+            {%{"contentEncoding" => 123}, ["contentEncoding"]},
+            {%{"contentSchema" => 123}, ["contentSchema"]},
+            {%{"contentSchema" => true, "contentMediaType" => 123}, ["contentMediaType"]},
+            {%{"contentMediaType" => "application/json", "contentEncoding" => 123}, ["contentEncoding"]}
+          ] do
+        assert {:error, %Error{} = error} = JSONSchex.compile(schema, content_assertion: true)
+        assert error.rule == :invalid_keyword_value
+        assert error.path == expected_path
+        assert error.value == 123
+        assert is_binary(JSONSchex.format_error(error))
+      end
+    end
+
+    test "does not validate unknown, inactive-draft, disabled-vocabulary, or Draft 7 $ref sibling keywords" do
+      # Unknown keywords in both drafts.
+      for draft <- ["draft7", "draft2020_12"] do
+        assert {:ok, compiled} =
+                 JSONSchex.compile(%{"x-pattern" => 123, "x-required" => "bad", "then" => 123, "else" => nil},
+                   draft: draft
+                 )
+
+        assert :ok == JSONSchex.validate(compiled, %{"a" => 1})
+      end
+
+      # Draft 2020-12-only keywords are ignored in Draft 7, including alongside `contains`.
+      draft7_inactive = %{
+        "$defs" => "bad",
+        "prefixItems" => "bad",
+        "dependentRequired" => "bad",
+        "dependentSchemas" => "bad",
+        "unevaluatedProperties" => nil,
+        "unevaluatedItems" => 123,
+        "contentSchema" => 123,
+        "contains" => %{"type" => "integer"},
+        "minContains" => "bad",
+        "maxContains" => 1.5
+      }
+
+      assert {:ok, d7} = JSONSchex.compile(draft7_inactive, draft: "draft7", content_assertion: true)
+      assert :ok == JSONSchex.validate(d7, [1])
+      assert {:error, [%{rule: :contains}]} = JSONSchex.validate(d7, ["x"])
+
+      # Draft 7 ignores all malformed siblings alongside `$ref`.
+      draft7_ref_siblings = %{
+        "$ref" => "#/definitions/ok",
+        "definitions" => %{"ok" => %{"type" => "integer"}},
+        "pattern" => 123,
+        "enum" => "bad",
+        "required" => "bad",
+        "properties" => "bad",
+        "patternProperties" => 123,
+        "additionalProperties" => false,
+        "dependencies" => %{"a" => 123},
+        "allOf" => "bad",
+        "anyOf" => "bad",
+        "oneOf" => "bad",
+        "if" => true,
+        "then" => nil
+      }
+
+      assert {:ok, d7_ref} = JSONSchex.compile(draft7_ref_siblings, draft: "draft7")
+      assert :ok == JSONSchex.validate(d7_ref, 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(d7_ref, "x")
+
+      # Disabled Draft 2020-12 vocabularies ignore malformed keywords from those vocabularies.
+      core = "https://json-schema.org/draft/2020-12/vocab/core"
+      applicator = "https://json-schema.org/draft/2020-12/vocab/applicator"
+      validation = "https://json-schema.org/draft/2020-12/vocab/validation"
+
+      applicator_only = %{
+        "$schema" => "https://json-schema.org/draft/2020-12/schema",
+        "$vocabulary" => %{core => true, applicator => true},
+        "pattern" => 123,
+        "enum" => "bad",
+        "required" => "bad",
+        "dependentRequired" => "bad",
+        "contains" => true,
+        "minContains" => "bad",
+        "maxContains" => 1.5,
+        "unevaluatedProperties" => nil,
+        "unevaluatedItems" => 123
+      }
+
+      assert {:ok, app_compiled} = JSONSchex.compile(applicator_only)
+      assert :ok == JSONSchex.validate(app_compiled, [1])
+      assert {:error, [%{rule: :contains}]} = JSONSchex.validate(app_compiled, [])
+
+      validation_only = %{
+        "$schema" => "https://json-schema.org/draft/2020-12/schema",
+        "$vocabulary" => %{core => true, validation => true},
+        "properties" => "bad",
+        "patternProperties" => 123,
+        "additionalProperties" => false,
+        "dependentSchemas" => "bad",
+        "prefixItems" => "bad",
+        "allOf" => "bad",
+        "anyOf" => "bad",
+        "oneOf" => "bad",
+        "if" => true,
+        "then" => nil
+      }
+
+      assert {:ok, val_compiled} = JSONSchex.compile(validation_only)
+      assert :ok == JSONSchex.validate(val_compiled, %{"a" => 1})
+
+      # Annotation-only format and content keywords are not rejected when assertions are disabled.
+      assert {:ok, _} =
+               JSONSchex.compile(
+                 %{
+                   "$schema" => "https://json-schema.org/draft/2020-12/schema",
+                   "format" => 123,
+                   "contentMediaType" => 123,
+                   "contentEncoding" => 123,
+                   "contentSchema" => 123
+                 }
+               )
+
+      assert {:ok, _} =
+               JSONSchex.compile(%{"format" => 123, "contentMediaType" => 123, "contentEncoding" => 123},
+                 draft: "draft7"
+               )
+    end
+
+    test "compile_fragment and pointer targets handle malformed keywords without crashing" do
+      doc = %{
+        "good" => %{"type" => "integer"},
+        "bad" => %{"pattern" => 123},
+        "ref_bad" => %{"$ref" => "#/bad"}
+      }
+
+      assert {:ok, good} = JSONSchex.compile_fragment(doc, entry: "#/good")
+      assert :ok == JSONSchex.validate(good, 1)
+
+      assert {:error, %Error{rule: :invalid_keyword_value, path: ["pattern"], value: 123}} =
+               JSONSchex.compile_fragment(doc, entry: "#/bad")
+
+      assert {:ok, ref_bad} = JSONSchex.compile_fragment(doc, entry: "#/ref_bad")
+      assert {:error, [%{rule: :ref, context: %{contrast: "invalid_schema", error_detail: detail}}]} =
+               JSONSchex.validate(ref_bad, "x")
+      refute JSONSchex.valid?(ref_bad, "x")
+      assert %Error{rule: :invalid_keyword_value, path: ["pattern"], value: 123} = detail
     end
   end
 end

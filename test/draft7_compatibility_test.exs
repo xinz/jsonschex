@@ -37,9 +37,9 @@ defmodule JSONSchex.Test.Draft7Compatibility do
           {%{"items" => [true], "additionalItems" => %{"type" => 42}},
            ["additionalItems", "type"]},
           {%{"items" => [true, %{"type" => 42}], "additionalItems" => true},
-           ["items", "type"]},
+           ["items", 1, "type"]},
           {%{"items" => [%{"type" => 42}], "additionalItems" => %{"type" => 43}},
-           ["items", "type"]},
+           ["items", 0, "type"]},
           {%{"items" => [true], "additionalItems" => %{"not" => %{"type" => 42}}},
            ["additionalItems", "not", "type"]}
         ], mode <- ["schema", "document"] do

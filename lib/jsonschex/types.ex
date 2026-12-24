@@ -212,7 +212,7 @@ defmodule JSONSchex.Types do
     defstruct [:contrast, :input, :error_detail]
   end
 
-  @non_neg_int_keywords ~w(minLength maxLength minProperties maxProperties minItems maxItems)
+  @non_neg_int_keywords ~w(minLength maxLength minProperties maxProperties minItems maxItems minContains maxContains)
   @numeric_keywords ~w(minimum maximum exclusiveMinimum exclusiveMaximum)
   @valid_types ~w(string integer number boolean object array null)
 
