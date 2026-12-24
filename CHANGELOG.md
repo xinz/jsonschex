@@ -11,7 +11,7 @@
 
 ### Bug Fixes and Improvements
 
-Speed up validation and `defvalidator` predicates for large `enum` lists (33 or more entries) by prebuilding a JSON-equivalence map index at compile time while retaining small `enum` lists unchanged. Numeric equivalence (`1` vs `1.0`, `0` vs `-0.0`), nested composite equivalence, original `ErrorContext.contrast` lists, and legacy compiled schemas remain preserved.
+Speed up validation and `defvalidator` predicates for large `enum` lists (33 or more entries) by prebuilding a JSON-equivalence map index at compile time while retaining small `enum` lists unchanged. Numeric equivalence (`1` vs `1.0`, `0` vs `-0.0`), nested composite equivalence, original `ErrorContext.contrast` lists, and legacy compiled schemas remain preserved. ([#78](https://github.com/xinz/jsonschex/pull/78))
 
 Fix `JSONSchex.compile_fragment/2` and `JSONSchex.compile/2` when an anonymous containing document is identified only by `:base_uri` (or a URI `:entry`) and an entry or embedded `$id` subschema references back to that document. Back-references now resolve against the containing document without calling `:loader` or eagerly compiling non-schema containing documents (such as OpenAPI documents), while preserving explicit root `$id` semantics and genuine external loader requests. ([#76](https://github.com/xinz/jsonschex/pull/76))
 
