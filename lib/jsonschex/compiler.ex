@@ -1169,8 +1169,11 @@ defmodule JSONSchex.Compiler do
     end
   end
 
+  # Draft 2020-12 §8.5: contentSchema applies only alongside a sibling contentMediaType.
   defp content_schema_enabled?(schema, vocabs, ctx) do
-    Map.has_key?(schema, "contentSchema") and keyword_allowed?("contentSchema", vocabs, ctx)
+    Map.has_key?(schema, "contentSchema") and
+      Map.has_key?(schema, "contentMediaType") and
+      keyword_allowed?("contentSchema", vocabs, ctx)
   end
 
   # A media-type assertion also decodes sibling contentEncoding, avoiding duplicate work.
@@ -1191,14 +1194,14 @@ defmodule JSONSchex.Compiler do
     end
   end
 
-  defp compile_keyword({"contentEncoding", encoding}, full_schema, _base, vocabs, ctx) do
+  defp compile_keyword({"contentEncoding", encoding}, full_schema, _base, _vocabs, ctx) do
     if ctx.content_assertion do
       cond do
         not is_binary(encoding) ->
           invalid_string_keyword("contentEncoding", encoding)
 
-        content_schema_enabled?(full_schema, vocabs, ctx) or
-            Map.has_key?(full_schema, "contentMediaType") ->
+        # Sibling contentMediaType (or its paired contentSchema) decodes contentEncoding.
+        Map.has_key?(full_schema, "contentMediaType") ->
           {:ok, nil}
 
         true ->
@@ -1214,15 +1217,19 @@ defmodule JSONSchex.Compiler do
       with {:ok, content_media_type} <- optional_string_keyword(full_schema, "contentMediaType"),
            {:ok, content_encoding} <- optional_string_keyword(full_schema, "contentEncoding"),
            {:ok, compiled_sub} <- compile_subschema_at("contentSchema", schema, base, vocabs, ctx) do
-        {:ok,
-         %Rule{
-           name: :contentSchema,
-           params: %{
-             schema: compiled_sub,
-             media_type: content_media_type,
-             encoding: content_encoding
-           }
-         }}
+        if is_binary(content_media_type) do
+          {:ok,
+           %Rule{
+             name: :contentSchema,
+             params: %{
+               schema: compiled_sub,
+               media_type: content_media_type,
+               encoding: content_encoding
+             }
+           }}
+        else
+          {:ok, nil}
+        end
       end
     else
       {:ok, nil}
