@@ -132,6 +132,12 @@ defmodule JSONSchex.Validator.Rules do
   def apply_rule(:uniqueItems, unique_items, data, _ctx),
     do: Predicates.check_unique_items(data, unique_items)
 
+  def apply_rule(:enum, %{values: values} = enum_index, data, _ctx) do
+    if Predicates.enum_member?(enum_index, data),
+      do: :ok,
+      else: {:error, %ErrorContext{contrast: values, input: data}}
+  end
+
   def apply_rule(:enum, values, data, _ctx) do
     if Enum.any?(values, &(&1 == data)), do: :ok, else: {:error, %ErrorContext{contrast: values, input: data}}
   end

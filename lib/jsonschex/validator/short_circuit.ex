@@ -200,6 +200,9 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp check_rule(:uniqueItems, _unique, _data, _ctx), do: true
 
+  defp check_rule(:enum, %{index: _} = enum_index, data, _ctx),
+    do: Predicates.enum_member?(enum_index, data)
+
   defp check_rule(:enum, values, data, _ctx),
     do: Enum.any?(values, &(&1 == data))
 

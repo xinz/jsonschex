@@ -16,6 +16,9 @@ defmodule JSONSchex.Compiler.Predicates do
   # unrolled counter while keeping charlist allocation bounded.
   @charlist_byte_cutoff 256
 
+  # BEAM switches maps from linear-scan flatmaps to O(1) HAMTs above 32 entries.
+  @enum_index_threshold 33
+
   @doc """
   Checks if data matches the specified JSON Schema type(s).
   """
@@ -102,6 +105,341 @@ defmodule JSONSchex.Compiler.Predicates do
   end
   def valid_max_length?(_, _), do: true
 
+  @typep enum_compiled ::
+           list()
+           | %{values: list(), index: map(), kind: :exact | :scalar}
+           | %{values: list(), index: map(), kind: :composite, max_budget: non_neg_integer()}
+
+  @doc false
+  @spec compile_enum(list()) :: enum_compiled()
+  def compile_enum(values) when is_list(values) do
+    if at_least?(values, @enum_index_threshold) do
+      {pairs, kind, max_budget} = build_enum_pairs(values, [], :exact, 0)
+      index = :maps.from_list(pairs)
+
+      case kind do
+        :composite -> %{values: values, index: index, kind: :composite, max_budget: max_budget}
+        _ -> %{values: values, index: index, kind: kind}
+      end
+    else
+      values
+    end
+  end
+
+  @doc false
+  @spec enum_member?(map(), term()) :: boolean()
+  def enum_member?(%{kind: :exact, index: index}, data),
+    do: enum_exact_member?(index, data)
+
+  def enum_member?(%{kind: :scalar, index: index}, data),
+    do: enum_scalar_member?(index, data)
+
+  def enum_member?(%{kind: :composite, index: index, max_budget: max_budget}, data),
+    do: enum_composite_member?(index, max_budget, data)
+
+  @doc false
+  @spec enum_exact_member?(map(), term()) :: boolean()
+  def enum_exact_member?(index, data) when is_binary(data) or is_atom(data),
+    do: :maps.is_key(data, index)
+
+  def enum_exact_member?(_index, _data), do: false
+
+  @doc false
+  @spec enum_scalar_member?(map(), term()) :: boolean()
+  def enum_scalar_member?(index, data)
+      when is_binary(data) or is_integer(data) or is_atom(data),
+      do: :maps.is_key(data, index)
+
+  def enum_scalar_member?(index, data) when is_float(data) do
+    integer = trunc(data)
+    key = if data == integer, do: integer, else: data
+    :maps.is_key(key, index)
+  end
+
+  def enum_scalar_member?(_index, _data), do: false
+
+  @doc false
+  @spec enum_composite_member?(map(), non_neg_integer(), term()) :: boolean()
+  def enum_composite_member?(index, _max_budget, data)
+      when is_binary(data) or is_integer(data) or is_atom(data),
+      do: :maps.is_key(data, index)
+
+  def enum_composite_member?(index, _max_budget, data) when is_float(data),
+    do: enum_scalar_member?(index, data)
+
+  def enum_composite_member?(index, max_budget, data) do
+    case normalize_json_bounded(data, max_budget) do
+      {:ok, normalized, _remaining} -> :maps.is_key(normalized, index)
+      :over -> false
+    end
+  end
+
+  defp at_least?([_ | _], 1), do: true
+  defp at_least?([_ | rest], n), do: at_least?(rest, n - 1)
+  defp at_least?([], _n), do: false
+
+  defp build_enum_pairs([], acc, kind, max_budget), do: {acc, kind, max_budget}
+
+  defp build_enum_pairs([value | rest], acc, kind, max_budget)
+       when is_binary(value) or is_atom(value) do
+    build_enum_pairs(rest, [{value, true} | acc], kind, max_budget)
+  end
+
+  defp build_enum_pairs([value | rest], acc, kind, max_budget) when is_integer(value) do
+    next_kind = if kind == :exact, do: :scalar, else: kind
+    build_enum_pairs(rest, [{value, true} | acc], next_kind, max_budget)
+  end
+
+  defp build_enum_pairs([value | rest], acc, kind, max_budget) when is_float(value) do
+    integer = trunc(value)
+    key = if value == integer, do: integer, else: value
+    next_kind = if kind == :exact, do: :scalar, else: kind
+    build_enum_pairs(rest, [{key, true} | acc], next_kind, max_budget)
+  end
+
+  defp build_enum_pairs([value | rest], acc, _kind, max_budget) do
+    {normalized, budget} = normalize_and_measure(value)
+    build_enum_pairs(rest, [{normalized, true} | acc], :composite, max(max_budget, budget))
+  end
+
+  defp normalize_and_measure(item)
+       when is_integer(item) or is_binary(item) or is_atom(item),
+       do: {item, 0}
+
+  defp normalize_and_measure(item) when is_float(item) do
+    integer = trunc(item)
+    key = if item == integer, do: integer, else: item
+    {key, 0}
+  end
+
+  defp normalize_and_measure([]), do: {[], 0}
+
+  defp normalize_and_measure([item | rest] = list) do
+    {normalized_item, item_budget} = normalize_and_measure(item)
+    {normalized_rest, rest_budget} = normalize_and_measure(rest)
+
+    out =
+      if normalized_item === item and normalized_rest === rest,
+        do: list,
+        else: [normalized_item | normalized_rest]
+
+    {out, 1 + item_budget + rest_budget}
+  end
+
+  defp normalize_and_measure(map) when is_map(map) do
+    :maps.fold(
+      fn key, value, {acc, budget_acc} ->
+        key_budget = measure_term_budget(key)
+        {normalized, val_budget} = normalize_and_measure(value)
+        next_acc = if normalized === value, do: acc, else: Map.put(acc, key, normalized)
+        {next_acc, budget_acc + key_budget + val_budget}
+      end,
+      {map, map_size(map)},
+      map
+    )
+  end
+
+  defp normalize_and_measure(tuple) when is_tuple(tuple) do
+    {elems_rev, budget, changed?} =
+      tuple
+      |> Tuple.to_list()
+      |> Enum.reduce({[], tuple_size(tuple), false}, fn elem, {acc, b_acc, ch?} ->
+        {normalized, elem_budget} = normalize_and_measure(elem)
+        {[normalized | acc], b_acc + elem_budget, ch? or normalized !== elem}
+      end)
+
+    out = if changed?, do: elems_rev |> Enum.reverse() |> List.to_tuple(), else: tuple
+    {out, budget}
+  end
+
+  defp normalize_and_measure(other), do: {other, 0}
+
+  defp measure_term_budget(term)
+       when is_binary(term) or is_number(term) or is_atom(term),
+       do: 0
+
+  defp measure_term_budget([]), do: 0
+
+  defp measure_term_budget([item | rest]),
+    do: 1 + measure_term_budget(item) + measure_term_budget(rest)
+
+  defp measure_term_budget(map) when is_map(map) do
+    :maps.fold(
+      fn key, value, acc ->
+        acc + measure_term_budget(key) + measure_term_budget(value)
+      end,
+      map_size(map),
+      map
+    )
+  end
+
+  defp measure_term_budget(tuple) when is_tuple(tuple) do
+    tuple
+    |> Tuple.to_list()
+    |> Enum.reduce(tuple_size(tuple), fn elem, acc -> acc + measure_term_budget(elem) end)
+  end
+
+  defp measure_term_budget(_other), do: 0
+
+  defp normalize_json_bounded(item, budget)
+       when is_integer(item) or is_binary(item) or is_atom(item),
+       do: {:ok, item, budget}
+
+  defp normalize_json_bounded(item, budget) when is_float(item) do
+    integer = trunc(item)
+    key = if item == integer, do: integer, else: item
+    {:ok, key, budget}
+  end
+
+  defp normalize_json_bounded([], budget), do: {:ok, [], budget}
+
+  defp normalize_json_bounded([item | rest] = list, budget) when budget > 0 do
+    case normalize_json_bounded(item, budget - 1) do
+      {:ok, normalized_item, remaining} ->
+        case normalize_json_bounded(rest, remaining) do
+          {:ok, normalized_rest, next_remaining} ->
+            # Strict comparison must notice integral-float rewrites despite numeric equality.
+            out =
+              if normalized_item === item and normalized_rest === rest,
+                do: list,
+                else: [normalized_item | normalized_rest]
+
+            {:ok, out, next_remaining}
+
+          :over ->
+            :over
+        end
+
+      :over ->
+        :over
+    end
+  end
+
+  defp normalize_json_bounded([_ | _], _budget), do: :over
+
+  defp normalize_json_bounded(map, budget) when is_map(map) do
+    remaining = budget - map_size(map)
+
+    if remaining < 0 do
+      :over
+    else
+      normalize_map_bounded(:maps.next(:maps.iterator(map)), map, remaining)
+    end
+  end
+
+  defp normalize_json_bounded(tuple, budget) when is_tuple(tuple) do
+    remaining = budget - tuple_size(tuple)
+
+    if remaining < 0 do
+      :over
+    else
+      normalize_tuple_bounded(Tuple.to_list(tuple), tuple, [], false, remaining)
+    end
+  end
+
+  defp normalize_json_bounded(item, budget), do: {:ok, item, budget}
+
+  defp normalize_map_bounded(:none, acc, budget), do: {:ok, acc, budget}
+
+  defp normalize_map_bounded({key, value, iter}, acc, budget) do
+    case deduct_term_budget(key, budget) do
+      :over ->
+        :over
+
+      key_remaining ->
+        case normalize_json_bounded(value, key_remaining) do
+          {:ok, normalized, next_remaining} ->
+            next_acc = if normalized === value, do: acc, else: Map.put(acc, key, normalized)
+            normalize_map_bounded(:maps.next(iter), next_acc, next_remaining)
+
+          :over ->
+            :over
+        end
+    end
+  end
+
+  defp normalize_tuple_bounded([], original, rev, changed?, budget) do
+    out = if changed?, do: rev |> Enum.reverse() |> List.to_tuple(), else: original
+    {:ok, out, budget}
+  end
+
+  defp normalize_tuple_bounded([elem | rest], original, rev, changed?, budget) do
+    case normalize_json_bounded(elem, budget) do
+      {:ok, normalized, next_remaining} ->
+        normalize_tuple_bounded(
+          rest,
+          original,
+          [normalized | rev],
+          changed? or normalized !== elem,
+          next_remaining
+        )
+
+      :over ->
+        :over
+    end
+  end
+
+  defp deduct_term_budget(term, budget)
+       when is_binary(term) or is_number(term) or is_atom(term),
+       do: budget
+
+  defp deduct_term_budget([], budget), do: budget
+
+  defp deduct_term_budget([item | rest], budget) when budget > 0 do
+    case deduct_term_budget(item, budget - 1) do
+      :over -> :over
+      remaining -> deduct_term_budget(rest, remaining)
+    end
+  end
+
+  defp deduct_term_budget([_ | _], _budget), do: :over
+
+  defp deduct_term_budget(map, budget) when is_map(map) do
+    remaining = budget - map_size(map)
+
+    if remaining < 0 do
+      :over
+    else
+      deduct_map_budget(:maps.next(:maps.iterator(map)), remaining)
+    end
+  end
+
+  defp deduct_term_budget(tuple, budget) when is_tuple(tuple) do
+    remaining = budget - tuple_size(tuple)
+
+    if remaining < 0 do
+      :over
+    else
+      deduct_list_budget(Tuple.to_list(tuple), remaining)
+    end
+  end
+
+  defp deduct_term_budget(_other, budget), do: budget
+
+  defp deduct_map_budget(:none, budget), do: budget
+
+  defp deduct_map_budget({key, value, iter}, budget) do
+    case deduct_term_budget(key, budget) do
+      :over ->
+        :over
+
+      key_remaining ->
+        case deduct_term_budget(value, key_remaining) do
+          :over -> :over
+          next_remaining -> deduct_map_budget(:maps.next(iter), next_remaining)
+        end
+    end
+  end
+
+  defp deduct_list_budget([], budget), do: budget
+
+  defp deduct_list_budget([elem | rest], budget) do
+    case deduct_term_budget(elem, budget) do
+      :over -> :over
+      remaining -> deduct_list_budget(rest, remaining)
+    end
+  end
+
   @doc """
   Checks `uniqueItems`. Uses `==` semantics (`1` equals `1.0`).
   """
@@ -146,33 +484,33 @@ defmodule JSONSchex.Compiler.Predicates do
   defp unique_item_hash(item) when is_binary(item), do: :erlang.phash2(item)
   # Equal composites must reach the same bucket; map keys retain exact-key semantics.
   defp unique_item_hash(item) when is_list(item) or is_map(item) or is_tuple(item),
-    do: :erlang.phash2(normalize_unique_item(item))
+    do: :erlang.phash2(normalize_json_value(item))
   defp unique_item_hash(item), do: :erlang.phash2(item)
 
-  defp normalize_unique_item(item) when is_integer(item) or is_binary(item) or is_atom(item),
+  defp normalize_json_value(item) when is_integer(item) or is_binary(item) or is_atom(item),
     do: item
-  defp normalize_unique_item(item) when is_float(item) do
+  defp normalize_json_value(item) when is_float(item) do
     integer = trunc(item)
     if item == integer, do: integer, else: item
   end
-  defp normalize_unique_item([]), do: []
-  defp normalize_unique_item([item | rest] = list) do
-    normalized_item = normalize_unique_item(item)
-    normalized_rest = normalize_unique_item(rest)
+  defp normalize_json_value([]), do: []
+  defp normalize_json_value([item | rest] = list) do
+    normalized_item = normalize_json_value(item)
+    normalized_rest = normalize_json_value(rest)
 
     # Strict comparison must notice integral-float rewrites despite numeric equality.
     if normalized_item === item and normalized_rest === rest,
       do: list, else: [normalized_item | normalized_rest]
   end
-  defp normalize_unique_item(item) when is_map(item) do
+  defp normalize_json_value(item) when is_map(item) do
     :maps.fold(fn key, value, acc ->
-      normalized = normalize_unique_item(value)
+      normalized = normalize_json_value(value)
       if normalized === value, do: acc, else: Map.put(acc, key, normalized)
     end, item, item)
   end
-  defp normalize_unique_item(item) when is_tuple(item),
-    do: item |> Tuple.to_list() |> Enum.map(&normalize_unique_item/1) |> List.to_tuple()
-  defp normalize_unique_item(item), do: item
+  defp normalize_json_value(item) when is_tuple(item),
+    do: item |> Tuple.to_list() |> Enum.map(&normalize_json_value/1) |> List.to_tuple()
+  defp normalize_json_value(item), do: item
 
   # Keep the standard conversion for small and medium strings. The cutoff is
   # measured across UTF-8 widths; ASCII alone would favor the unrolled path sooner.
