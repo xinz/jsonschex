@@ -308,7 +308,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp do_index_fallback_anchors(state, value, base_uri, path, role, entry_path) when is_map(value) do
     role = if entry_path == [], do: :schema, else: role
     {children, base, schema_context?} = fallback_scope(value, role, base_uri, state.draft)
-    state = collect_fallback_anchors(state, value, base_uri, path, role)
+    state = collect_fallback_anchors(state, value, base_uri, base, path, role)
 
     # An explicitly selected subtree is indexed independently by walk_reachable/4.
     # The fallback must never open ignored siblings just to reach that entry.
@@ -343,7 +343,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
   defp fallback_scope(value, role, base, draft) do
-    {value, base, SchemaTraversal.schema_context?(value, role, draft)}
+    schema? = SchemaTraversal.schema_context?(value, role, draft)
+    next_base = if schema?, do: ResourceContext.effective_base(value, base, draft), else: base
+    {value, next_base, schema?}
   end
 
   defp index_fragment_id(state, id, parent, raw, source) do
@@ -356,7 +358,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
-  defp collect_fallback_anchors(%State{draft: "draft7"} = state, value, base_uri, path, role) do
+  defp collect_fallback_anchors(%State{draft: "draft7"} = state, value, base_uri, _base, path, role) do
     case value do
       %{"$ref" => _} -> state
       %{"$id" => id} when is_binary(id) ->
@@ -379,11 +381,11 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
-  defp collect_fallback_anchors(state, value, base_uri, path, _role) do
+  defp collect_fallback_anchors(state, value, base_uri, base, path, _role) do
     ["$anchor", "$dynamicAnchor"]
     |> Enum.reduce(state, fn keyword, acc ->
       case Map.get(value, keyword) do
-        anchor when is_binary(anchor) -> put_fallback_anchor(acc, base_uri, anchor, value, path, base_uri)
+        anchor when is_binary(anchor) -> put_fallback_anchor(acc, base, anchor, value, path, base_uri)
         _ -> acc
       end
     end)
@@ -603,12 +605,35 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp winning_dynamic_anchor_uri({stack, _members, _caller}, anchor, state) when is_binary(anchor) do
     Enum.reduce(stack, nil, fn base, winner ->
       uri = URIUtil.join_fragment(base, anchor)
-      if Map.get(state.dynamic_anchors, uri) == anchor and not Map.has_key?(state.waiting_anchors, uri),
-        do: uri, else: winner
+      if has_dynamic_anchor?(state, uri, anchor), do: uri, else: winner
     end)
   end
 
   defp winning_dynamic_anchor_uri(_dynamic_scope, _anchor, _state), do: nil
+
+  defp has_dynamic_anchor?(state, uri, anchor) do
+    cond do
+      Map.has_key?(state.waiting_anchors, uri) ->
+        false
+
+      Map.get(state.dynamic_anchors, uri) == anchor ->
+        true
+
+      Map.has_key?(state.anchors, uri) ->
+        false
+
+      true ->
+        case Map.get(state.fallback_anchors, uri) do
+          candidates when is_map(candidates) and map_size(candidates) > 0 ->
+            Enum.any?(candidates, fn {_path, {target, _}} ->
+              dynamic_anchor_target?(target, anchor)
+            end)
+
+          _ ->
+            false
+        end
+    end
+  end
 
   defp follow_ref(ref, current_base, dynamic_scope, state, read \\ nil) do
     if state.draft == "draft7" and ReferenceAddress.local_pointer?(current_base, ref, state.pointer_roots) do
