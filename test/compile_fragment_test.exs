@@ -923,11 +923,191 @@ defmodule JSONSchex.Test.CompileFragment do
 
       dyn_opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: loader]
       assert {:ok, dyn_direct} = JSONSchex.compile_fragment(dyn_doc, dyn_opts)
-      assert :ok == JSONSchex.validate(dyn_direct, "from_entry")
-      assert JSONSchex.valid?(dyn_direct, "from_entry")
-      assert {:error, [%{rule: :const}]} = JSONSchex.validate(dyn_direct, "from_doc")
-      refute JSONSchex.valid?(dyn_direct, "from_doc")
+      assert {:ok, dyn_bundle} = JSONSchex.bundle_fragment(dyn_doc, dyn_opts)
+      assert {:ok, dyn_standalone} = JSONSchex.compile(dyn_bundle, draft: "draft2020_12")
+
+      for compiled <- [dyn_direct, dyn_standalone] do
+        assert :ok == JSONSchex.validate(compiled, "from_entry")
+        assert JSONSchex.valid?(compiled, "from_entry")
+        assert {:error, [%{rule: :const}]} = JSONSchex.validate(compiled, "from_doc")
+        refute JSONSchex.valid?(compiled, "from_doc")
+      end
+
       refute_received {:loaded, _}
+    end
+
+    test "isolates fallback $anchor and $dynamicAnchor across embedded $id resources in bundles",
+         %{loader: loader} do
+      # Same-node relative $id + $anchor/$dynamicAnchor on sibling subresource does not collide with doc.json.
+      sibling_doc = %{
+        "other" => %{
+          "$id" => "dir/sub.json",
+          "$anchor" => "hit",
+          "$dynamicAnchor" => "slot",
+          "const" => "from_sub"
+        },
+        "target" => %{"$anchor" => "hit", "$dynamicAnchor" => "slot", "const" => "from_doc"},
+        "entry" => %{"allOf" => [%{"$ref" => "#hit"}, %{"$dynamicRef" => "#slot"}]}
+      }
+
+      opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(sibling_doc, opts)
+      assert {:ok, compiled} = JSONSchex.compile(bundle, draft: "draft2020_12")
+      assert :ok == JSONSchex.validate(compiled, "from_doc")
+      assert JSONSchex.valid?(compiled, "from_doc")
+      refute JSONSchex.valid?(compiled, "from_sub")
+
+      # OpenAPI components.schemas with sibling $id declaring same $anchor.
+      openapi = %{
+        "openapi" => "3.1.0",
+        "info" => %{"$id" => 123, "title" => "Demo"},
+        "components" => %{
+          "schemas" => %{
+            "Sub" => %{"$id" => "sub.json", "$defs" => %{"a" => %{"$anchor" => "hit", "const" => 1}}},
+            "Shared" => %{"$anchor" => "hit", "const" => 2},
+            "Entry" => %{"$ref" => "#hit"}
+          }
+        }
+      }
+
+      openapi_opts = [entry: "#/components/schemas/Entry", base_uri: "https://e.test/openapi.json", loader: loader]
+      assert {:ok, openapi_bundle} = JSONSchex.bundle_fragment(openapi, openapi_opts)
+      assert {:ok, openapi_compiled} = JSONSchex.compile(openapi_bundle, draft: "draft2020_12")
+      assert :ok == JSONSchex.validate(openapi_compiled, 2)
+      refute JSONSchex.valid?(openapi_compiled, 1)
+      refute_received {:loaded, _}
+
+      # Same-node relative $id + $anchor keeps parent base so relative $ref is not double-resolved.
+      rel_doc = %{
+        "sub" => %{
+          "$id" => "dir/sub.json",
+          "$anchor" => "hit",
+          "$ref" => "leaf.json",
+          "child" => %{"$ref" => "#hit"}
+        },
+        "entry" => %{"$ref" => "#/sub/child"}
+      }
+
+      parent = self()
+
+      leaf_loader = fn
+        "https://e.test/dir/leaf.json" ->
+          send(parent, {:loaded_leaf, "https://e.test/dir/leaf.json"})
+          {:ok, %{"const" => 42}}
+
+        uri ->
+          flunk("Unexpected loader URI: #{uri}")
+      end
+
+      rel_opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: leaf_loader]
+      assert {:ok, rel_direct} = JSONSchex.compile_fragment(rel_doc, rel_opts)
+      assert {:ok, rel_bundle} = JSONSchex.bundle_fragment(rel_doc, rel_opts)
+      assert_received {:loaded_leaf, "https://e.test/dir/leaf.json"}
+      refute_received {:loaded_leaf, _}
+      assert {:ok, rel_standalone} = JSONSchex.compile(rel_bundle, draft: "draft2020_12")
+
+      for compiled_rel <- [rel_direct, rel_standalone] do
+        assert :ok == JSONSchex.validate(compiled_rel, 42)
+        assert JSONSchex.valid?(compiled_rel, 42)
+        refute JSONSchex.valid?(compiled_rel, 0)
+      end
+    end
+
+    test "applies fallback $dynamicAnchor overrides from anonymous containing documents without shadowing plain $anchor" do
+      parent = self()
+
+      remote_loader = fn
+        "https://e.test/remote_leaf" ->
+          send(parent, {:loaded_remote, "https://e.test/remote_leaf"})
+          {:ok, %{"const" => "from_remote"}}
+
+        uri ->
+          flunk("Unexpected loader URI: #{uri}")
+      end
+
+      # Anonymous containing doc (both $defs and OpenAPI components.schemas) overrides sub.json fallback.
+      for {doc, entry} <- [
+            {%{
+               "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "https://e.test/remote_leaf"}},
+               "sub" => %{
+                 "$id" => "sub.json",
+                 "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "https://unused.test/decoy"}},
+                 "$dynamicRef" => "#slot"
+               },
+               "entry" => %{"$ref" => "#/sub"}
+             }, "#/entry"},
+            {%{
+               "openapi" => "3.1.0",
+               "components" => %{
+                 "schemas" => %{
+                   "Override" => %{"$dynamicAnchor" => "slot", "$ref" => "https://e.test/remote_leaf"},
+                   "Sub" => %{
+                     "$id" => "sub.json",
+                     "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "https://unused.test/decoy"}},
+                     "$dynamicRef" => "#slot"
+                   },
+                   "Entry" => %{"$ref" => "#/components/schemas/Sub"}
+                 }
+               }
+             }, "#/components/schemas/Entry"}
+          ] do
+        direct_opts = [entry: entry, base_uri: "https://e.test/doc.json", loader: fn
+          "https://e.test/remote_leaf" -> {:ok, %{"const" => "from_remote"}}
+          uri -> flunk("Unexpected loader URI: #{uri}")
+        end]
+        bundle_opts = [entry: entry, base_uri: "https://e.test/doc.json", loader: remote_loader]
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, direct_opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, bundle_opts)
+        assert_received {:loaded_remote, "https://e.test/remote_leaf"}
+        refute_received {:loaded_remote, _}
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft2020_12")
+
+        for compiled <- [direct, standalone] do
+          assert :ok == JSONSchex.validate(compiled, "from_remote")
+          assert JSONSchex.valid?(compiled, "from_remote")
+          refute JSONSchex.valid?(compiled, "from_sub")
+        end
+      end
+
+      # Plain $anchor on outer containing document must NOT override $dynamicRef in sub.json.
+      plain_outer = %{
+        "$defs" => %{"plain" => %{"$anchor" => "slot", "const" => "from_doc_plain"}},
+        "sub" => %{
+          "$id" => "sub.json",
+          "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "const" => "from_sub"}},
+          "$dynamicRef" => "#slot"
+        },
+        "entry" => %{"$ref" => "#/sub"}
+      }
+
+      plain_opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: remote_loader]
+      assert {:ok, plain_bundle} = JSONSchex.bundle_fragment(plain_outer, plain_opts)
+      assert {:ok, plain_compiled} = JSONSchex.compile(plain_bundle, draft: "draft2020_12")
+      assert :ok == JSONSchex.validate(plain_compiled, "from_sub")
+      refute JSONSchex.valid?(plain_compiled, "from_doc_plain")
+
+      # Genuine same-resource duplicate $dynamicAnchor still fails with ambiguous_anchor.
+      dup_dyn_doc = %{
+        "a" => %{"$dynamicAnchor" => "slot", "const" => 1},
+        "b" => %{"$dynamicAnchor" => "slot", "const" => 2},
+        "sub" => %{
+          "$id" => "sub.json",
+          "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "const" => 3}},
+          "$dynamicRef" => "#slot"
+        },
+        "entry" => %{"$ref" => "#/sub"}
+      }
+
+      assert {:error, error} =
+               JSONSchex.bundle_fragment(dup_dyn_doc,
+                 entry: "#/entry",
+                 base_uri: "https://e.test/doc.json",
+                 loader: remote_loader
+               )
+
+      assert error.context.contrast == "ambiguous_anchor"
+      assert error.context.input == "https://e.test/doc.json#slot"
+      assert error.context.error_detail == {:candidate_count, 2}
     end
 
     test "resolves containing-document back-refs from nested $id children under an anonymous entry",

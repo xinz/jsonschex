@@ -11,6 +11,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.bundle_fragment/2` fallback anchor indexing in Draft 2020-12 to advance the resource base across embedded `$id` subschemas and recognize fallback `$dynamicAnchor` overrides during dynamic scope discovery. Same-name `$anchor` and `$dynamicAnchor` declarations in distinct `$id` resources within anonymous containing documents (such as OpenAPI documents) no longer fail with `ambiguous_anchor`, while genuine duplicate anchors within the same resource continue to be rejected. ([#80](https://github.com/xinz/jsonschex/pull/80))
+
 Respect active caller `$dynamicAnchor` overrides during Draft 2020-12 JIT scope discovery when a JSON Pointer selects a resource root declaring its own `$id` (such as a remote or embedded `#/default` subresource). Shadowed local fallbacks are no longer activated or loaded during root discovery, while unoverridden fallbacks, ordinary `$anchor` resolution, relative `$id` resolution, `#` root recursion, `local_refs` caching, and inherited document dialects remain preserved. ([#79](https://github.com/xinz/jsonschex/pull/79))
 
 Speed up validation and `defvalidator` predicates for large `enum` lists (33 or more entries) by prebuilding a JSON-equivalence map index at compile time while retaining small `enum` lists unchanged. Numeric equivalence (`1` vs `1.0`, `0` vs `-0.0`), nested composite equivalence, original `ErrorContext.contrast` lists, and legacy compiled schemas remain preserved. ([#78](https://github.com/xinz/jsonschex/pull/78))
