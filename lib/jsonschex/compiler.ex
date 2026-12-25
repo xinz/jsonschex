@@ -140,16 +140,17 @@ defmodule JSONSchex.Compiler do
           map() | boolean(),
           keyword(),
           map(),
-          map() | {:owner_id, term()} | nil
+          map() | {:root, term(), map() | nil} | nil
         ) :: {:ok, Schema.t()} | {:error, Error.t()}
   def compile_reference_target(target, opts, source, owner) when is_map(target) do
     document_dialect = source.document_dialect
 
-    {scope_mode, root_owner_id} =
+    {scope_mode, root_owner_id, root_scope, existing_defs} =
       case owner do
-        {:owner_id, id} -> {:schema, id}
-        nil -> {:schema, nil}
-        %{} -> {{:reference, owner}, nil}
+        {:root, id, %{scope: scope, existing_defs: defs}} -> {:schema, id, scope, defs}
+        {:root, id, nil} -> {:schema, id, nil, %{}}
+        nil -> {:schema, nil, nil, %{}}
+        %{} -> {{:reference, owner}, nil, nil, %{}}
       end
 
     root = %{
@@ -158,6 +159,8 @@ defmodule JSONSchex.Compiler do
       root_owner_id: root_owner_id,
       base_uri: Keyword.get(opts, :base_uri),
       scope_mode: scope_mode,
+      root_scope: root_scope,
+      existing_defs: existing_defs,
       fallback_source: if(is_binary(document_dialect), do: %{"$schema" => document_dialect})
     }
 
@@ -252,7 +255,7 @@ defmodule JSONSchex.Compiler do
          dialect = DialectContext.with_root_vocabs(ctx.dialect, raw_schema, dialect_schema, root_vocabs),
          ctx = %{ctx | dialect: dialect},
          {:ok, root_compiled} <- compile_schema_node(raw_schema, entry_base, root_vocabs, ctx) do
-      {global_scopes, explicit_refs, resources} = scan_context(context_document, init_base, scope_mode, ctx.draft)
+      {global_scopes, explicit_refs, resources} = scan_context(root, ctx.draft)
       scope_cache = if map_size(global_scopes) == 0, do: %{}, else: Cache.build(root_compiled)
       local_defs = root_compiled.defs
       {root_compiled, existing_defs} = bind_entry_owner(root_compiled, pointer_root, root, ctx.document_id)
@@ -331,9 +334,10 @@ defmodule JSONSchex.Compiler do
     {%{compiled | raw: raw, owner_id: id, local_refs: owner.local_refs}, owner.existing_defs}
   end
 
-  defp bind_entry_owner(compiled, raw, %{root_owner_id: id}, _document_id) when id != nil do
+  defp bind_entry_owner(compiled, raw, %{root_owner_id: id, existing_defs: existing_defs}, _document_id)
+       when id != nil do
     refs = if raw === compiled.raw, do: compiled.local_refs, else: %{}
-    {%{compiled | raw: raw, owner_id: id, local_refs: refs}, %{}}
+    {%{compiled | raw: raw, owner_id: id, local_refs: refs}, existing_defs}
   end
 
   # Only a whole document can execute its own rules on a root cache miss.
@@ -342,10 +346,16 @@ defmodule JSONSchex.Compiler do
     {%{compiled | raw: raw, owner_id: compiled.owner_id || {document_id, :root}}, %{}}
   end
 
-  defp bind_entry_owner(compiled, raw, _root, document_id) do
+  defp bind_entry_owner(compiled, raw, root, document_id) do
     refs = if raw === compiled.raw, do: compiled.local_refs, else: %{}
     id = compiled.owner_id || new_owner_id(document_id)
-    {%{compiled | raw: raw, owner_id: id, local_refs: refs}, %{}}
+    existing_defs =
+      case root do
+        %{existing_defs: defs} -> defs
+        _ -> %{}
+      end
+
+    {%{compiled | raw: raw, owner_id: id, local_refs: refs}, existing_defs}
   end
 
   # Bind pointers to the lexical owner before another registry can replace its
@@ -514,13 +524,25 @@ defmodule JSONSchex.Compiler do
 
   # A JIT scan is limited to the selected target and references it reaches.
   # A document path marks the selected schema, not the limit of discovery.
-  defp scan_context(target, base_uri, {:reference, owner}, "draft2020_12"),
+  defp scan_context(%{document: target, base_uri: base_uri, scope_mode: {:reference, owner}}, "draft2020_12"),
     do: JSONSchex.Draft202012.ScopeScanner.scan_reference_target(target, base_uri, owner.raw, owner.scope)
 
-  defp scan_context(context_document, base_uri, :schema, draft),
+  defp scan_context(
+         %{document: context_document, base_uri: base_uri, scope_mode: :schema, root_scope: {_, _} = root_scope},
+         "draft2020_12"
+       ) do
+    JSONSchex.Draft202012.ScopeScanner.scan_schema(
+      context_document,
+      base_uri: base_uri,
+      with_resource_contexts: true,
+      scope: root_scope
+    )
+  end
+
+  defp scan_context(%{document: context_document, base_uri: base_uri, scope_mode: :schema}, draft),
     do: ScopeScanner.scan_schema(context_document, draft: draft, base_uri: base_uri, with_resource_contexts: true)
 
-  defp scan_context(context_document, base_uri, {:document, path}, draft),
+  defp scan_context(%{document: context_document, base_uri: base_uri, scope_mode: {:document, path}}, draft),
     do: ScopeScanner.scan_document(context_document, base_uri, draft: draft, schema_path: path, with_resource_contexts: true)
 
   defp merge_defs({:error, error}, _), do: {:error, error}

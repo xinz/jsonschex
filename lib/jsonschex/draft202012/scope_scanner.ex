@@ -7,11 +7,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   def scan_schema(schema, opts \\ []) do
     base_uri = Keyword.get(opts, :base_uri)
+    scope = Keyword.get(opts, :scope)
     {owner, registry} = initial_registry(schema, base_uri, opts)
 
     schema
     |> do_scan_schema(base_uri, owner, {registry, MapSet.new(), []})
-    |> finish(schema, base_uri, :schema)
+    |> finish(schema, base_uri, :schema, scope)
   end
 
   # A JIT leaf contributes scopes, not pointer aliases. Follow active references
@@ -202,16 +203,21 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp collect_ref(acc, _ref, _base), do: acc
 
-  defp finish({registry, refs, []}, _document, _base, _path), do: to_scan_result(registry, refs)
+  defp finish(acc, document, base_uri, path, scope \\ nil)
 
-  defp finish({registry, refs, candidates}, document, base_uri, path) do
+  defp finish({registry, refs, []}, _document, _base, _path, nil),
+    do: to_scan_result(registry, refs)
+
+  defp finish({registry, refs, candidates}, document, base_uri, path, scope) do
     base = ResourceContext.effective_base(document, base_uri, "draft2020_12")
     root_base = URIUtil.resource_base(base)
-    root = {root_base, %{raw: document, source_id: base}, nil}
+    root = {root_base, %{raw: document, source_id: base}, scope}
+    initial_scopes = scope_map(registry)
 
-    anchors = Enum.reduce(scope_map(registry), %{}, &index_dynamic_anchor/2)
+    anchors = Enum.reduce(initial_scopes, %{}, &index_dynamic_anchor/2)
     pending = entry_refs(document, base_uri, path, candidates, anchors)
     {registry, seen} = discover(pending, {registry, anchors}, root, %ScopeDependencies{})
+    registry = drop_known_external_scopes(registry, initial_scopes, scope)
 
     # Cached pointers bypass JIT discovery. Schema scans skip extensions as
     # well as literals; document scans already traverse ordinary extensions.
@@ -224,6 +230,18 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
       end)
 
     to_scan_result(registry, refs)
+  end
+
+  defp drop_known_external_scopes(registry, _initial_scopes, nil), do: registry
+
+  defp drop_known_external_scopes({scopes, contexts}, initial_scopes, {lookup, _outer}) do
+    known =
+      for {uri, _} <- scopes,
+          not Map.has_key?(initial_scopes, uri),
+          lookup.(uri) != nil,
+          do: uri
+
+    {Map.drop(scopes, known), Map.drop(contexts, known)}
   end
 
   # A document scan without an entry includes all structural candidates. For
@@ -298,6 +316,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   defp dynamic_anchor?(base, name, anchors, lookup) do
     case lookup.(base <> "#" <> name) do
       %{"$dynamicAnchor" => ^name} -> true
+      {:external_dynamic, ^name} -> true
       nil -> match?(%{^base => %{^name => _}}, anchors)
       _ -> false
     end
@@ -363,11 +382,18 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   # A dynamic override is eligible only after its static target resolves to
   # the same dynamic anchor, never for a pointer or an ordinary $anchor.
-  defp select_target({base, name} = key, "$dynamicRef", path, anchors, {lookup, outer}) when is_binary(name) do
+  defp select_target({base, name} = key, "$dynamicRef", bindings, anchors, {lookup, outer})
+       when is_binary(name) do
     if dynamic_anchor?(base, name, anchors, lookup) do
       case outer.(name, anchors) do
-        :external -> :external
-        override -> {{override || dynamic_base(path, name, anchors, lookup) || base, name}, name}
+        :external ->
+          :external
+
+        override when is_list(bindings) ->
+          {{override || dynamic_base(bindings, name, anchors, lookup) || base, name}, name}
+
+        override when is_map(bindings) ->
+          {{override || Map.get(bindings, name, base), name}, name}
       end
     else
       {key, nil}
@@ -425,6 +451,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
       # An external registration shadows local duplicates, but its source must
       # be scanned only after validation enters the other document.
       :external -> nil
+      {:external_dynamic, _} -> nil
       nil -> nil
       raw -> %{raw: raw, source_id: uri}
     end

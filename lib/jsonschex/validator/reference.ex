@@ -1185,7 +1185,12 @@ defmodule JSONSchex.Validator.Reference do
         result =
           cond do
             found_fragment === resource ->
-              compile_standalone_target(fragment_to_compile, opts, owner, resource, :root)
+              root_ctx =
+                if draft == "draft2020_12" and is_map(found_fragment) do
+                  jit_root_context(owner, target_origin, validation_context)
+                end
+
+              compile_standalone_target(fragment_to_compile, opts, owner, resource, :root, root_ctx)
 
             draft == "draft2020_12" and is_map(found_fragment) ->
               pointer_owner = jit_owner({base_uri, resource}, owner, target_origin, validation_context)
@@ -1219,31 +1224,46 @@ defmodule JSONSchex.Validator.Reference do
 
   # Standalone compilation sees the target (possibly with an inherited $schema),
   # not its original pointer root. Only a resource root owns the resulting cache.
-  defp compile_standalone_target(target, opts, owner, resource, kind) do
+  defp compile_standalone_target(target, opts, owner, resource, kind, root_context \\ nil)
+
+  defp compile_standalone_target(target, opts, owner, resource, :root, root_context) do
     # Recompiling the owner's own root (for example, an anonymous containing
     # document) must keep its owner_id so newly discovered anchors stay bound to
     # the same resource identity as the root entry.
-    owner_arg =
-      if kind == :root and resource === owner.raw and owner.owner_id != nil,
-        do: {:owner_id, owner.owner_id},
-        else: nil
+    root_owner_id = if resource === owner.raw, do: owner.owner_id
+    owner_arg = root_owner_arg(root_owner_id, root_context)
 
     with {:ok, compiled} <- Compiler.compile_reference_target(target, opts, owner, owner_arg) do
-      case kind do
-        :root ->
-          {:ok, %{compiled | raw: resource, document_dialect: owner.document_dialect}}
-
-        :leaf ->
-          # Draft 7 and boolean leaves do not participate in supplemental scans.
-          id = if resource === owner.raw, do: owner.owner_id, else: compiled.owner_id
-          {:ok, %{compiled |
-            raw: resource,
-            document_dialect: owner.document_dialect,
-            owner_id: id,
-            local_refs: %{}
-          }}
-      end
+      {:ok, %{compiled | raw: resource, document_dialect: owner.document_dialect}}
     end
+  end
+
+  defp compile_standalone_target(target, opts, owner, resource, :leaf, nil) do
+    with {:ok, compiled} <- Compiler.compile_reference_target(target, opts, owner, nil) do
+      # Draft 7 and boolean leaves do not participate in supplemental scans.
+      id = if resource === owner.raw, do: owner.owner_id, else: compiled.owner_id
+
+      {:ok,
+       %{
+         compiled
+         | raw: resource,
+           document_dialect: owner.document_dialect,
+           owner_id: id,
+           local_refs: %{}
+       }}
+    end
+  end
+
+  defp root_owner_arg(nil, nil), do: nil
+  defp root_owner_arg(id, root_context), do: {:root, id, root_context}
+
+  # A pointer-selected resource root compiles with its own lexical scope and
+  # cache, while consulting the caller's dynamic stack and same-document bridges.
+  defp jit_root_context(source, origin, context) do
+    local = jit_resource_defs(source, origin)
+    visible = local || context.root_schema.defs
+    fallback = {URIUtil.resource_base(source.source_id), source.raw}
+    %{existing_defs: visible, scope: jit_scope(source, local, visible, fallback, context)}
   end
 
   defp jit_owner({base_uri, resource}, source, origin, context) do
@@ -1251,48 +1271,74 @@ defmodule JSONSchex.Validator.Reference do
     visible = local || context.root_schema.defs
     base = URIUtil.resource_base(base_uri)
     owner = jit_lexical_owner(resource, base, source, visible)
-    entered? = not is_nil(owner)
+    scope = jit_scope(owner, local, visible, {base, resource}, context)
 
-    outer = fn name, anchors ->
-      pending =
-        if entered? and map_size(anchors) > 0, do: {name, anchors, owner, local, context.root_schema}
-
-      case find_outermost_dynamic_match(context.scope_stack, name, context.root_schema.defs, pending) do
-        {:pending, frame_base} -> frame_base
-        {schema, _} ->
-          if entered? and same_document?(schema, owner),
-            do: URIUtil.resource_base(schema.source_id),
-            else: :external
-        nil -> nil
-      end
-    end
-
-    if entered? do
-      document_root? = match?({_, :root}, owner.owner_id)
-      lookup = fn uri ->
-        case Map.get(visible, uri) do
-          %Schema{} = schema ->
-            if same_document?(schema, owner),
-              do: Map.get(schema, :scope_raw) || schema.raw,
-              else: :external
-
-          nil when uri == base and document_root? ->
-            resource
-
-          _ ->
-            nil
-        end
-      end
+    if owner do
       %{
         raw: resource,
         owner_id: owner.owner_id,
         local_refs: owner.local_refs,
         existing_defs: visible,
-        scope: {lookup, outer}
+        scope: scope
       }
     else
-      %{raw: resource, owner_id: nil, local_refs: %{}, existing_defs: %{}, scope: {fn _ -> nil end, outer}}
+      %{raw: resource, owner_id: nil, local_refs: %{}, existing_defs: %{}, scope: scope}
     end
+  end
+
+  defp jit_scope(nil, _local, _visible, _fallback, context) do
+    outer = fn name, _anchors ->
+      if find_outermost_dynamic_match(context.scope_stack, name, context.root_schema.defs) do
+        :external
+      end
+    end
+
+    {fn _ -> nil end, outer}
+  end
+
+  defp jit_scope(owner, local, visible, {fallback_base, fallback_raw}, context) do
+    outer = fn name, anchors ->
+      pending = if map_size(anchors) > 0, do: {name, anchors, owner, local, context.root_schema}
+
+      case find_outermost_dynamic_match(context.scope_stack, name, context.root_schema.defs, pending) do
+        {:pending, frame_base} ->
+          frame_base
+
+        {schema, _} ->
+          if same_document?(schema, owner),
+            do: URIUtil.resource_base(schema.source_id),
+            else: :external
+
+        nil ->
+          nil
+      end
+    end
+
+    document_root? = match?({_, :root}, owner.owner_id)
+
+    lookup = fn uri ->
+      case Map.get(visible, uri) do
+        %Schema{} = schema ->
+          cond do
+            same_document?(schema, owner) ->
+              Map.get(schema, :scope_raw) || schema.raw
+
+            is_binary(schema.dynamic_anchor) ->
+              {:external_dynamic, schema.dynamic_anchor}
+
+            true ->
+              :external
+          end
+
+        nil when uri == fallback_base and document_root? ->
+          fallback_raw
+
+        _ ->
+          nil
+      end
+    end
+
+    {lookup, outer}
   end
 
   # Crossing an $id may enter a registered child or an unscanned instance.

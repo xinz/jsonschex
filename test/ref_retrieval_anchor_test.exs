@@ -2323,6 +2323,417 @@ defmodule JSONSchex.Test.RefRetrievalAnchor do
     end
   end
 
+  describe "pointer-selected resource root dynamic overrides" do
+    test "named, anonymous, empty-base, and embedded callers suppress shadowed fallback discovery" do
+      decoy = %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+
+      sub_root = %{
+        "$id" => "sub.json",
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "$dynamicRef" => "#slot",
+        "examples" => [decoy]
+      }
+
+      remote = %{"$id" => @retrieval, "default" => sub_root}
+      named_caller = %{"$id" => "https://e.test/caller", "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}}}
+      anon_caller = Map.delete(named_caller, "$id")
+
+      remote_loader = fn
+        @retrieval -> {:ok, remote}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert_pointer_link(named_caller, @retrieval <> "#/default", remote_loader)
+      assert_pointer_link(anon_caller, @retrieval <> "#/default", remote_loader)
+
+      empty_remote_loader = fn
+        @retrieval -> {:ok, %{document: Map.delete(remote, "$id"), base_uri: ""}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      # Empty-base remote (`base_uri: ""`) with named and anonymous callers (Direct compile/compile_fragment/JIT).
+      for caller <- [named_caller, anon_caller],
+          rule <- [%{"$ref" => @retrieval <> "#/default"}, %{"not" => %{"$ref" => @retrieval <> "#/default"}}] do
+        schema = Map.merge(caller, rule)
+        opts = [draft: "draft2020_12", loader: empty_remote_loader]
+        assert {:ok, compiled} = JSONSchex.compile(schema, opts)
+        assert {:ok, direct} = JSONSchex.compile_fragment(schema, [entry: "#"] ++ opts)
+
+        for candidate <- [compiled, direct, %{direct | local_refs: %{}}] do
+          if Map.has_key?(rule, "$ref") do
+            assert_pointer_values(candidate)
+          else
+            assert {:error, [%{rule: :not}]} = validate_local(candidate, 1)
+            assert :ok = validate_local(candidate, 2)
+          end
+        end
+      end
+
+      # Embedded resource root in the same document (covers both eager and forced-JIT paths).
+      embedded_loader = fn uri -> flunk("Unexpected loader URI: #{uri}") end
+      assert_pointer_link(Map.put(named_caller, "default", sub_root), "#/default", embedded_loader)
+
+      # An empty-base intermediate remote supplies the winning dynamic override (Direct compile/compile_fragment/JIT).
+      mid_remote = %{
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => @retrieval <> "#/default"
+      }
+
+      mid_loader = fn
+        @canonical -> {:ok, %{document: mid_remote, base_uri: ""}}
+        @retrieval -> {:ok, remote}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      for rule <- [%{"$ref" => @canonical}, %{"not" => %{"$ref" => @canonical}}] do
+        schema = Map.merge(%{"$id" => "https://e.test/caller"}, rule)
+        opts = [draft: "draft2020_12", loader: mid_loader]
+        assert {:ok, compiled} = JSONSchex.compile(schema, opts)
+        assert {:ok, direct} = JSONSchex.compile_fragment(schema, [entry: "#"] ++ opts)
+
+        for candidate <- [compiled, direct, %{direct | local_refs: %{}}] do
+          if Map.has_key?(rule, "$ref") do
+            assert_pointer_values(candidate)
+          else
+            assert {:error, [%{rule: :not}]} = validate_local(candidate, 1)
+            assert :ok = validate_local(candidate, 2)
+          end
+        end
+      end
+    end
+
+    test "activates local fallback without an outer override and preserves plain $anchor semantics" do
+      fallback_sub = %{
+        "$id" => "sub.json",
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "allOf" => [%{"$dynamicRef" => "#slot"}, %{"$ref" => "#hit"}],
+        "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}]
+      }
+
+      remote_with_lexical_slot = %{
+        "$id" => @retrieval,
+        "$defs" => %{"lexical_only" => %{"$dynamicAnchor" => "slot", "const" => 2}},
+        "default" => fallback_sub
+      }
+
+      loader = fn
+        @retrieval -> {:ok, remote_with_lexical_slot}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      # No caller override, and jumping to r#/default does not dynamically enter r.
+      assert_pointer_link(%{"$id" => "https://e.test/caller"}, @retrieval <> "#/default", loader)
+
+      # An ordinary $anchor on the caller does not shadow a dynamic fallback.
+      plain_caller = %{
+        "$id" => "https://e.test/caller",
+        "$defs" => %{"plain" => %{"$anchor" => "slot", "const" => 2}}
+      }
+
+      assert_pointer_link(plain_caller, @retrieval <> "#/default", loader)
+
+      # An ordinary $anchor inside the JIT root is never shadowed by a caller $dynamicAnchor.
+      plain_target = %{
+        "$id" => "sub.json",
+        "$defs" => %{"plain" => %{"$anchor" => "slot", "$ref" => "#/examples/0"}},
+        "allOf" => [%{"$dynamicRef" => "#slot"}, %{"$ref" => "#hit"}],
+        "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}]
+      }
+
+      plain_loader = fn
+        @retrieval -> {:ok, %{"$id" => @retrieval, "default" => plain_target}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      override_caller = %{
+        "$id" => "https://e.test/caller",
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 2}}
+      }
+
+      assert_pointer_link(override_caller, @retrieval <> "#/default", plain_loader)
+    end
+
+    test "preserves relative $id, child resources, root # recursion, local_refs cache, and dialect inheritance" do
+      decoy = %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+
+      sub_root = %{
+        "$id" => "dir/sub.json",
+        "$defs" => %{
+          "fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"},
+          "child" => %{
+            "$id" => "child.json",
+            "$defs" => %{"child_fb" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+            "properties" => %{
+              "v" => %{"$dynamicRef" => "sub.json#slot"},
+              "w" => %{"$dynamicRef" => "#slot"}
+            },
+            "examples" => [decoy]
+          }
+        },
+        "allOf" => [%{"$ref" => "child.json"}, %{"$ref" => "#/ext_rule"}],
+        "properties" => %{"next" => %{"$ref" => "#"}},
+        "ext_rule" => %{"type" => "object"},
+        "examples" => [decoy]
+      }
+
+      remote = %{"$id" => @retrieval, "default" => sub_root}
+      caller = %{
+        "$id" => "https://e.test/caller",
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+        "$ref" => @retrieval <> "#/default"
+      }
+
+      loader = fn
+        @retrieval -> {:ok, remote}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert {:ok, compiled} = JSONSchex.compile(caller, draft: "draft2020_12", loader: loader)
+      assert :ok = validate_local(compiled, %{"v" => 1, "w" => 1, "next" => %{"v" => 1, "w" => 1}})
+      assert {:error, [%{rule: :const, path: ["v", "next"]}]} =
+               validate_local(compiled, %{"v" => 1, "w" => 1, "next" => %{"v" => 2}})
+      assert {:error, [%{rule: :const, path: ["w"]}]} = validate_local(compiled, %{"v" => 1, "w" => 2})
+      assert {:error, [%{rule: :type, path: []}]} = validate_local(compiled, 1)
+
+      ctx = JSONSchex.Types.ValidationContext.from_root_schema(compiled)
+      assert {:ok, target, _} = JSONSchex.Validator.Reference.resolve_ref(@retrieval <> "#/default", @retrieval <> "#/default", ctx)
+      assert target.source_id == "https://fetch.example/dir/sub.json"
+      assert target.raw === sub_root
+      assert Map.has_key?(target.local_refs, "#/ext_rule")
+      refute Map.has_key?(target.local_refs, "#/examples/0")
+      assert Map.has_key?(target.defs, "https://fetch.example/dir/child.json")
+      refute Map.has_key?(target.defs, "https://e.test/caller")
+      refute Map.has_key?(target.defs, "https://e.test/caller#slot")
+
+      # Inherited custom document dialect from remote applies to sub.json while caller override keeps standard dialect.
+      custom_meta = %{
+        "$id" => "https://e.test/no-val-meta",
+        "$schema" => "https://json-schema.org/draft/2020-12/schema",
+        "$vocabulary" => %{
+          "https://json-schema.org/draft/2020-12/vocab/core" => true,
+          "https://json-schema.org/draft/2020-12/vocab/applicator" => true
+        }
+      }
+
+      dialect_sub = %{
+        "$id" => "sub.json",
+        "type" => "string",
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "$dynamicRef" => "#slot",
+        "examples" => [decoy]
+      }
+
+      dialect_remote = %{"$id" => @retrieval, "$schema" => "https://e.test/no-val-meta", "default" => dialect_sub}
+
+      dialect_loader = fn
+        @retrieval -> {:ok, dialect_remote}
+        "https://e.test/no-val-meta" -> {:ok, custom_meta}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert {:ok, dialect_compiled} = JSONSchex.compile(caller, draft: "draft2020_12", loader: dialect_loader)
+      assert :ok = validate_local(dialect_compiled, 1)
+      assert {:error, [%{rule: :const, context: %{contrast: 1}}]} = validate_local(dialect_compiled, "abc")
+
+      dialect_ctx = JSONSchex.Types.ValidationContext.from_root_schema(dialect_compiled)
+      assert {:ok, dialect_target, _} =
+               JSONSchex.Validator.Reference.resolve_ref(@retrieval <> "#/default", @retrieval <> "#/default", dialect_ctx)
+      assert dialect_target.document_dialect == "https://e.test/no-val-meta"
+      assert dialect_target.raw === dialect_sub
+      refute Map.has_key?(dialect_target.raw, "$schema")
+    end
+
+    test "handles anonymous containing-document root back-references with and without overrides" do
+      decoy = %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+      loader = fn uri -> flunk("Unexpected loader URI: #{uri}") end
+
+      overridden_doc = %{
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "$dynamicRef" => "#slot",
+        "examples" => [decoy],
+        "entry" => %{
+          "$id" => "sub.json",
+          "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}},
+          "$ref" => "doc.json#"
+        }
+      }
+
+      for rule <- [%{"$ref" => "doc.json#"}, %{"not" => %{"$ref" => "doc.json#"}}] do
+        doc = put_in(overridden_doc, ["entry"], Map.merge(Map.delete(overridden_doc["entry"], "$ref"), rule))
+        opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", draft: "draft2020_12", loader: loader]
+        assert {:ok, compiled} = JSONSchex.compile_fragment(doc, opts)
+
+        if Map.has_key?(rule, "$ref") do
+          assert_pointer_values(compiled)
+        else
+          assert {:error, [%{rule: :not}]} = validate_local(compiled, 1)
+          assert :ok = validate_local(compiled, 2)
+        end
+      end
+
+      # Re-entering the containing document without an outer override still activates its own fallback.
+      self_fallback_doc = %{
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "allOf" => [%{"$dynamicRef" => "#slot"}, %{"$ref" => "#hit"}],
+        "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}],
+        "entry" => %{"$ref" => "doc.json#"}
+      }
+
+      for rule <- [%{"$ref" => "doc.json#"}, %{"not" => %{"$ref" => "doc.json#"}}] do
+        doc = Map.put(self_fallback_doc, "entry", rule)
+        opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", draft: "draft2020_12", loader: loader]
+        assert {:ok, compiled} = JSONSchex.compile_fragment(doc, opts)
+
+        if Map.has_key?(rule, "$ref") do
+          assert_pointer_values(compiled)
+        else
+          assert {:error, [%{rule: :not}]} = validate_local(compiled, 1)
+          assert :ok = validate_local(compiled, 2)
+        end
+      end
+    end
+
+    test "preserves internal dynamic precedence inside a JIT root when no caller override exists" do
+      decoy = %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+
+      sub_root = %{
+        "$id" => "dir/sub.json",
+        "$defs" => %{
+          "outer_slot" => %{"$dynamicAnchor" => "slot", "const" => 1},
+          "child" => %{
+            "$id" => "child.json",
+            "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+            "$dynamicRef" => "#slot",
+            "examples" => [decoy]
+          }
+        },
+        "$ref" => "child.json"
+      }
+
+      loader = fn
+        @retrieval -> {:ok, %{"$id" => @retrieval, "default" => sub_root}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert_pointer_link(%{"$id" => "https://e.test/caller"}, @retrieval <> "#/default", loader)
+    end
+
+    test "resolves $dynamicRef targeting parent or caller-registered $dynamicAnchor from a JIT root" do
+      base_uri = "https://e.test/base"
+      base_def = %{"$id" => base_uri, "$dynamicAnchor" => "slot", "const" => 2}
+      decoy = %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+
+      # 1. No outer override on dynamic stack: JIT root's own local `slot` overrides `base#slot` and exposes `#hit`.
+      local_override_sub = %{
+        "$id" => "sub.json",
+        "$defs" => %{"local_slot" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "allOf" => [%{"$dynamicRef" => base_uri <> "#slot"}, %{"$ref" => "#hit"}],
+        "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "hit", "const" => 1}}}]
+      }
+
+      parent_base_loader = fn
+        @retrieval -> {:ok, %{"$id" => @retrieval, "$defs" => %{"base" => base_def}, "default" => local_override_sub}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert_pointer_link(%{"$id" => "https://e.test/caller"}, @retrieval <> "#/default", parent_base_loader)
+
+      caller_base_loader = fn
+        @retrieval -> {:ok, %{"$id" => @retrieval, "default" => local_override_sub}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      caller_with_base_subresource = %{
+        "$id" => "https://e.test/caller",
+        "$defs" => %{"base" => base_def}
+      }
+
+      assert_pointer_link(caller_with_base_subresource, @retrieval <> "#/default", caller_base_loader)
+
+      # 2. Outer caller override on dynamic stack wins over JIT root's local `slot` without loading decoy.
+      shadowed_sub = %{
+        "$id" => "sub.json",
+        "$defs" => %{"local_slot" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "$dynamicRef" => base_uri <> "#slot",
+        "examples" => [decoy]
+      }
+
+      shadowed_loader = fn
+        @retrieval -> {:ok, %{"$id" => @retrieval, "$defs" => %{"base" => base_def}, "default" => shadowed_sub}}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      outer_caller = %{
+        "$id" => "https://e.test/caller",
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "const" => 1}}
+      }
+
+      assert_pointer_link(outer_caller, @retrieval <> "#/default", shadowed_loader)
+    end
+
+    test "follows same-document static and dynamic bridges from a JIT resource root without copying parent defs" do
+      decoy = %{"$anchor" => "bad", "$schema" => "https://unused.test/meta"}
+
+      # 1. Static bridge (`r#bridge -> r#/examples/0 -> r#r_hit`).
+      static_sub = %{
+        "$id" => "sub.json",
+        "allOf" => [%{"$ref" => @retrieval <> "#bridge"}, %{"$ref" => @retrieval <> "#r_hit"}]
+      }
+
+      static_remote = %{
+        "$id" => @retrieval,
+        "$defs" => %{"bridge" => %{"$anchor" => "bridge", "$ref" => "#/examples/0"}},
+        "examples" => [%{"$defs" => %{"v" => %{"$anchor" => "r_hit", "const" => 1}}}],
+        "default" => static_sub
+      }
+
+      static_loader = fn
+        @retrieval -> {:ok, static_remote}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert_pointer_link(%{"$id" => "https://e.test/caller"}, @retrieval <> "#/default", static_loader)
+
+      {:ok, static_compiled} =
+        JSONSchex.compile(%{"$ref" => @retrieval <> "#/default"}, draft: "draft2020_12", loader: static_loader)
+      ctx = JSONSchex.Types.ValidationContext.from_root_schema(static_compiled)
+      assert {:ok, target, _} =
+               JSONSchex.Validator.Reference.resolve_ref(@retrieval <> "#/default", @retrieval <> "#/default", ctx)
+      refute Map.has_key?(target.defs, @retrieval)
+      refute Map.has_key?(target.defs, @retrieval <> "#bridge")
+
+      # 2. Multi-hop same-document dynamic bridge (`r#/examples/0 -> other -> r#/default`).
+      dyn_sub = %{
+        "$id" => "sub.json",
+        "$defs" => %{"fallback" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/0"}},
+        "allOf" => [%{"$dynamicRef" => "#slot"}, %{"$ref" => @retrieval <> "#r_hit"}],
+        "examples" => [decoy]
+      }
+
+      dyn_remote = %{
+        "$id" => @retrieval,
+        "examples" => [
+          %{
+            "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "#/examples/1"}},
+            "$ref" => @canonical
+          },
+          %{"$defs" => %{"v" => %{"$anchor" => "r_hit", "const" => 1}}}
+        ],
+        "default" => dyn_sub
+      }
+
+      other = %{"$id" => @canonical, "$ref" => @retrieval <> "#/default"}
+
+      dyn_loader = fn
+        @retrieval -> {:ok, dyn_remote}
+        @canonical -> {:ok, other}
+        uri -> flunk("Unexpected loader URI: #{uri}")
+      end
+
+      assert_pointer_link(%{"$id" => "https://e.test/caller"}, @retrieval <> "#/examples/0", dyn_loader)
+    end
+  end
+
   defp redirect_opts(entry \\ "#") do
     loader = fn @remote -> {:ok, %{document: %{"const" => 1}, base_uri: @redirect}} end
     [entry: entry, draft: "draft2020_12", loader: loader]
