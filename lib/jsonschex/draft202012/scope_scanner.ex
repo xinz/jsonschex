@@ -15,6 +15,14 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     |> finish(schema, base_uri, :schema, scope)
   end
 
+  # Bundle layout also needs the order in which pointers exposed resources:
+  # a later pointer can start at an owner introduced by an earlier selection.
+  def scan_bundle(schema) do
+    schema
+    |> do_scan_schema(nil, nil, {%{}, MapSet.new(), []})
+    |> finish(schema, nil, :bundle)
+  end
+
   # A JIT leaf contributes scopes, not pointer aliases. Follow active references
   # from the leaf, but resolve them against its already-entered resource root.
   def scan_reference_target(target, base_uri, resource, {lookup, _outer} = scope) do
@@ -23,7 +31,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     anchors = Enum.reduce(scope_map(selected), %{}, &index_dynamic_anchor/2)
     pending = active_refs(target, base_uri, {anchors, [], nil}, [])
     root = {URIUtil.resource_base(base_uri), owner, scope}
-    {{scopes, contexts}, _} = discover(pending, {selected, anchors}, root, %ScopeDependencies{})
+    {{scopes, contexts}, _} = discover(pending, {selected, anchors}, root)
 
     # Only inspect the delta. Existing declarations are bridges, not additional
     # compilation targets, even when selected again through a pointer.
@@ -205,6 +213,8 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp finish(acc, document, base_uri, path, scope \\ nil)
 
+  defp finish({registry, _, []}, _document, _base, :bundle, nil), do: {registry, []}
+
   defp finish({registry, refs, []}, _document, _base, _path, nil),
     do: to_scan_result(registry, refs)
 
@@ -216,9 +226,17 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
     anchors = Enum.reduce(initial_scopes, %{}, &index_dynamic_anchor/2)
     pending = entry_refs(document, base_uri, path, candidates, anchors)
-    {registry, seen} = discover(pending, {registry, anchors}, root, %ScopeDependencies{})
-    registry = drop_known_external_scopes(registry, initial_scopes, scope)
+    if path == :bundle do
+      {registry, state} = discover(pending, {registry, anchors}, root, %{pointers: [], seen: %{}, deps: %ScopeDependencies{}})
+      {registry, Enum.reverse(state.pointers)}
+    else
+      {registry, state} = discover(pending, {registry, anchors}, root)
+      registry = drop_known_external_scopes(registry, initial_scopes, scope)
+      finish_refs(registry, refs, candidates, state.seen, root_base, path)
+    end
+  end
 
+  defp finish_refs(registry, refs, candidates, seen, root_base, path) do
     # Cached pointers bypass JIT discovery. Schema scans skip extensions as
     # well as literals; document scans already traverse ordinary extensions.
     refs =
@@ -250,7 +268,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     for {base, ref, _} <- candidates, do: {base, ref, "$ref", Map.get(anchors, base, %{}), nil}
   end
 
-  defp entry_refs(document, base, path, _candidates, anchors) when path in [:schema, []],
+  defp entry_refs(document, base, path, _candidates, anchors) when path in [:schema, :bundle, []],
     do: active_refs(document, base, {anchors, %{}, nil}, [])
 
   defp entry_refs(document, base, path, _candidates, anchors) do
@@ -325,12 +343,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   # Start with one visit per target. A dynamic read can distinguish paths to
   # its caller and that caller's predecessors, but not unrelated branches.
   # Replay from the original registry only if a merged path might differ.
-  defp discover(pending, index, root, deps) do
-    {registry, state} = walk(pending, index, root, %{seen: %{}, deps: deps}, %{})
+  defp discover(pending, index, root, initial \\ %{seen: %{}, deps: %ScopeDependencies{}}) do
+    {registry, state} = walk(pending, index, root, initial, %{})
 
     case ScopeDependencies.refine(state.deps) do
-      {:retry, expanded} -> discover(pending, index, root, expanded)
-      :done -> {registry, state.seen}
+      {:retry, expanded} -> discover(pending, index, root, %{initial | deps: expanded})
+      :done -> {registry, state}
     end
   end
 
@@ -361,6 +379,13 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
       owner = pointer_owner(uri, root, registry) ->
         {extra, target, target_base} = scan_target(owner, base, fragment, registry, root)
         scopes = scope_map(registry)
+        state =
+          if is_map_key(state, :pointers) and map_size(visits) == 0 and map_size(extra) > 0 and
+               URIUtil.pointer_fragment?(fragment) do
+            %{state | pointers: [key | state.pointers]}
+          else
+            state
+          end
 
         {pending, waiting, anchors} =
           Enum.reduce(scope_map(extra), {pending, waiting, anchors}, fn {id, _} = entry, {queue, blocked, anchors} ->

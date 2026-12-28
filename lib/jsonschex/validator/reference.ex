@@ -954,8 +954,8 @@ defmodule JSONSchex.Validator.Reference do
          "#" <> _ = ref,
          %ValidationContext{root_schema: %Schema{draft: "draft7"}} = context
        ) do
-    # Match Draft 7's fallback only when URI resolution leaves a fragment ID
-    # unmerged under a relative base. An absolute base must not reuse bare entries.
+    # Only reuse a bare Draft 7 fragment when resolution leaves it unqualified.
+    # Even a relative resource ID can distinguish two otherwise identical names.
     if URIUtil.resolve(context.source_id, ref) == ref, do: lookup_ref(ref, context)
   end
   defp lookup_unmerged_fragment(_ref, _context), do: nil

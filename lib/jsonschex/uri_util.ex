@@ -7,8 +7,10 @@ defmodule JSONSchex.URIUtil do
   Resolves a relative URI against a base URI.
   Safely handles cases where URIs are invalid or nil.
 
-  If merging fails (e.g. invalid URI format), it falls back to returning the child URI
-  (or the base if child is nil).
+  Empty and fragment-only references replace the base's fragment without
+  normalizing the resource identifier, even when the base is relative.
+  A nil child leaves the base unchanged. If URI merging fails for other
+  references, the child URI is returned unchanged.
 
   ## Examples
 
@@ -18,6 +20,9 @@ defmodule JSONSchex.URIUtil do
       iex> JSONSchex.URIUtil.resolve("https://example.com/schemas/", "#/definitions/user")
       "https://example.com/schemas/#/definitions/user"
 
+      iex> JSONSchex.URIUtil.resolve("dir/schema.json#old", "#hit")
+      "dir/schema.json#hit"
+
       iex> JSONSchex.URIUtil.resolve(nil, "https://example.com/schema.json")
       "https://example.com/schema.json"
 
@@ -25,6 +30,12 @@ defmodule JSONSchex.URIUtil do
   @spec resolve(String.t() | nil, String.t() | nil) :: String.t() | nil
   def resolve(nil, uri), do: uri
   def resolve(base, nil), do: base
+
+  # URI.merge requires an absolute base and can normalize away an explicit
+  # default port. Local references must keep the registry's exact resource key.
+  def resolve(base, "") when is_binary(base), do: base(base)
+  def resolve(base, "#" <> _ = ref) when is_binary(base), do: base(base) <> ref
+
   def resolve(base, uri) when is_binary(base) and is_binary(uri) do
     cond do
       filesystem_path_uri?(base) ->
@@ -256,11 +267,6 @@ defmodule JSONSchex.URIUtil do
 
   defp filesystem_path_uri?(uri) when is_binary(uri) do
     String.starts_with?(uri, "/") and URI.parse(uri).scheme == nil
-  end
-
-  defp resolve_filesystem_path(base, "#" <> _ = fragment_ref) do
-    base_without_fragment = base(base)
-    base_without_fragment <> fragment_ref
   end
 
   defp resolve_filesystem_path(base, uri) do

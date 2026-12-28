@@ -1,39 +1,86 @@
 defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   @moduledoc false
 
-  alias JSONSchex.Compiler.Fragment.{PointerRoutes, ReferenceAddress}
+  alias JSONSchex.Compiler.Fragment.{PointerRoutes, ReferenceAddress, Storage}
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   require SchemaTraversal
 
   # Rewriting runs only after discovery. It never loads or registers resources.
   defstruct [:draft, :redirects, :relocations, :context_slot,
+             missing_rewrites: %{}, prepared_resources: %{},
              pointer_roots: %{}, anchors: %{}, pointers: %{}, route: %{}, targets: %{}]
 
-  @type relocations :: %{optional(String.t()) => %{slot: [String.t()], keys: [String.t()], root?: boolean()}}
+  @type relocations :: %{
+    optional(String.t()) => %{optional(:anchor) => String.t(), slot: [String.t()], keys: [String.t()], root?: boolean()}
+  }
 
-  @spec new(map(), relocations(), map()) :: %__MODULE__{}
-  def new(graph, relocations, entry) do
+  @spec new(map(), relocations(), map(), map(), map()) :: %__MODULE__{}
+  def new(graph, relocations, entry, missing_rewrites \\ %{}, reserved_targets \\ %{}) do
     redirects = Map.reject(graph.base_aliases, fn {base, target} -> base == target end)
-    plan = %__MODULE__{draft: graph.draft, redirects: redirects, relocations: relocations}
 
-    if map_size(redirects) > 0 or map_size(relocations) > 0 do
-      {routes, targets} =
-        PointerRoutes.build(graph, redirects, entry, fn base, fragment ->
-          relocate_pointer(fragment, Map.get(relocations, base)) != fragment
-        end)
+    plan = %__MODULE__{
+      draft: graph.draft,
+      redirects: redirects,
+      relocations: relocations,
+      missing_rewrites: missing_rewrites
+    }
 
-      %{plan | pointer_roots: graph.pointer_roots, anchors: graph.anchors, pointers: routes, targets: targets}
+    if map_size(redirects) > 0 or map_size(relocations) > 0 or map_size(missing_rewrites) > 0 do
+      relocated? = fn base, fragment ->
+        transform_pointer(fragment, base, relocations, missing_rewrites) != fragment
+      end
+
+      {routes, targets} = PointerRoutes.build(graph, redirects, entry, relocated?, reserved_targets)
+
+      plan = %{plan | pointer_roots: graph.pointer_roots, anchors: graph.anchors, pointers: routes, targets: targets}
+      prepare_nested_resources(plan, graph)
     else
       plan
     end
   end
 
+  # A mounted extension can expose a whole chain of nested $id resources.
+  # Prepare the deeper owners first, before an outer anchor copies the same
+  # suffix. At a resource boundary enter_resource/3 applies its own routes.
+  defp prepare_nested_resources(%{draft: "draft2020_12"} = plan, %{reachable_anchors: anchors} = graph)
+       when map_size(anchors) > 1 do
+    depths = Enum.reduce(anchors, %{}, fn
+      {_, %{base: base, depth: depth}}, acc when is_integer(depth) ->
+        Map.update(acc, base, depth, &min(&1, depth))
+      _, acc -> acc
+    end)
+
+    shallowest = Enum.min(Map.values(depths), fn -> nil end)
+    depths
+    |> Enum.reject(fn {_, depth} -> depth == shallowest end)
+    |> Enum.sort_by(&elem(&1, 1), :desc)
+    |> Enum.reduce(plan, fn {base, _}, acc ->
+      case graph.resource_roots[base] do
+        {%{"$id" => id} = raw, parent} when is_binary(id) ->
+          schema = rewrite(raw, parent, acc, :schema)
+          document = if different_child_roles?(raw), do: rewrite(raw, parent, acc, :document), else: schema
+          prepared = Map.put(acc.prepared_resources, {parent, id}, {raw, schema, document})
+          %{acc | prepared_resources: prepared}
+        _ -> acc
+      end
+    end)
+  end
+
+  defp prepare_nested_resources(plan, _graph), do: plan
+
+  # A string $id makes either role schema-shaped. OpenAPI slots such as
+  # components.schemas can still give their children different roles.
+  defp different_child_roles?(raw) do
+    Enum.any?(raw, fn {key, value} ->
+      SchemaTraversal.document_child_role(:document, true, key, value) !=
+        SchemaTraversal.document_child_role(:schema, true, key, value)
+    end)
+  end
+
   # A second copy of the entry resource in the context must expose the same
   # targets. Draft 7 can omit its raw slot when no pointer uses a displaced key.
   def entry_slot(%{relocations: moves}, _entry_base) when map_size(moves) == 0, do: nil
-  def entry_slot(plan, entry_base) do
-    base = URIUtil.resource_base(entry_base)
-
+  def entry_slot(plan, base) do
     case Map.get(plan.relocations, base) do
       %{slot: slot} when plan.draft == "draft2020_12" -> slot
       %{root?: true, slot: slot} -> slot
@@ -45,8 +92,8 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   end
 
   def resource(value, base, plan, role, path \\ nil)
-  def resource(value, _base, %{redirects: redirects, relocations: moves}, _role, _path)
-      when map_size(redirects) == 0 and map_size(moves) == 0, do: value
+  def resource(value, _base, %{redirects: redirects, relocations: moves, missing_rewrites: missing}, _role, _path)
+      when map_size(redirects) == 0 and map_size(moves) == 0 and map_size(missing) == 0, do: value
 
   def resource(schema, base, plan, role, path) when is_map(schema) do
     object(schema, base, plan, role, path, true)
@@ -54,25 +101,13 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   def resource(value, base, plan, role, path), do: rewrite(value, base, plan, role, path)
 
-  # The same slot must be free in both the bundle and its context copy.
-  def storage_key(owner, entry, index \\ 0) do
-    key = "jsonschex_raw_#{index}"
-    if (is_map(owner) and Map.has_key?(owner, key)) or (is_map(entry) and Map.has_key?(entry, key)),
-      do: storage_key(owner, entry, index + 1),
-      else: key
-  end
-
-  def put_slot(schema, [key], target), do: Map.put(schema, key, target)
-  def put_slot(schema, [defs, key], target) do
-    Map.update(schema, defs, %{key => target}, &Map.put(&1, key, target))
-  end
 
   # A child can be addressed both through the parent document and by its own
   # URI. Neither path may erase selections made through the other one.
   defp enter_resource(%{pointers: pointers} = plan, _parent, _base) when map_size(pointers) == 0, do: plan
 
   defp enter_resource(plan, parent, base) do
-    if URIUtil.same_base?(parent, base) do
+    if ReferenceAddress.same_resource?(parent, base, plan.pointer_roots) do
       plan
     else
       # A qualified fragment is not the resource root. Keep its inherited
@@ -95,8 +130,8 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   def rewrite(value, base, plan, role, path \\ nil)
 
-  def rewrite(value, _base, %{redirects: redirects, relocations: moves}, _role, _path)
-      when map_size(redirects) == 0 and map_size(moves) == 0, do: value
+  def rewrite(value, _base, %{redirects: redirects, relocations: moves, missing_rewrites: missing}, _role, _path)
+      when map_size(redirects) == 0 and map_size(moves) == 0 and map_size(missing) == 0, do: value
 
   def rewrite(value, _base, %{route: route}, :instance, _) when map_size(route) == 0, do: value
 
@@ -121,7 +156,17 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # The context copy may register the same $id after the bundle root. Share its
   # relocated targets without removing keys addressed through the parent document.
   def rewrite(%{"$id" => _} = schema, base, %{context_slot: {path, slot, target}} = plan, role, path) do
-    schema |> object(base, plan, role, path, false) |> put_slot(slot, target)
+    schema |> object(base, plan, role, path, false) |> Storage.put_slot(slot, target)
+  end
+
+  # Only an off-path schema without inherited selections has the same
+  # rewrite context. Match the raw node but never hash its entire subtree.
+  def rewrite(%{"$id" => id} = raw, base, %{prepared_resources: cache, route: route} = plan, role, nil)
+      when map_size(cache) > 0 and map_size(route) == 0 and is_binary(id) and role in [:schema, :document] do
+    case Map.get(cache, {base, id}) do
+      {^raw, schema, document} -> if role == :schema, do: schema, else: document
+      _ -> object(raw, base, plan, role, nil, false)
+    end
   end
 
   def rewrite(schema, base, plan, role, path) when is_map(schema) do
@@ -180,7 +225,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
       cond do
         resource_root? ->
           # A promoted qualified owner must mount its own copies, not those of c.
-          owner = if Map.has_key?(plan.pointer_roots, base), do: base, else: URIUtil.resource_base(base)
+          owner = ReferenceAddress.resource_key(base, plan.pointer_roots)
           %{plan | route: Map.get(plan.pointers, owner, %{})}
         ref_object? ->
           plan
@@ -232,14 +277,44 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     pointer =
       fragment
       |> executable_pointer(target, plan.targets)
-      |> relocate_pointer(Map.get(plan.relocations, target))
+      |> transform_pointer(target, plan.relocations, plan.missing_rewrites)
 
     cond do
       target != base -> URIUtil.join_fragment(target, pointer)
+      # A private root's relocated slot is local, never a pointer into c.
+      pointer != fragment and not is_nil(URIUtil.fragment(base)) -> URIUtil.fragment_to_ref(pointer)
       pointer != fragment -> URIUtil.join_fragment(URIUtil.base(ref), pointer)
       true -> ref
     end
   end
+
+  defp transform_pointer(fragment, base, relocations, missing_rewrites) do
+    if map_size(relocations) > 0 and is_binary(fragment) and not URIUtil.pointer_fragment?(fragment) do
+      # Foreign references retain the original URI base. Only the name changes.
+      case Map.get(relocations, URIUtil.join_fragment(base, fragment)) do
+        %{anchor: name} -> name
+        _ -> fragment
+      end
+    else
+      fragment
+      |> relocate_pointer(Map.get(relocations, base))
+      |> rewrite_missing_pointer(base, missing_rewrites)
+    end
+  end
+
+  defp rewrite_missing_pointer(fragment, _base, missing) when map_size(missing) == 0, do: fragment
+
+  defp rewrite_missing_pointer(fragment, base, missing) when is_binary(fragment) do
+    with true <- URIUtil.pointer_fragment?(fragment),
+         {:ok, tokens} <- ExJSONPointer.decode_path("#" <> fragment),
+         {:ok, rewritten} <- Map.fetch(missing, {base, tokens}) do
+      rewritten
+    else
+      _ -> fragment
+    end
+  end
+
+  defp rewrite_missing_pointer(fragment, _base, _missing), do: fragment
 
   defp executable_pointer(fragment, _base, targets) when map_size(targets) == 0, do: fragment
   defp executable_pointer(fragment, base, targets) do

@@ -11,6 +11,12 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.bundle_fragment/2` in Draft 7 and Draft 2020-12 to preserve local reference targets when bundling schema fragments. Regenerate affected bundles from their original source documents.
+
+- **Anchor ownership:** Draft 2020-12 keeps `$anchor` and `$dynamicAnchor` targets from OpenAPI components and extension fields under their original resources, avoiding duplicate `$id` declarations and accidental self-references. Bundling checks candidate local owners before calling `:loader` and includes referenced sibling resources.
+- **Missing JSON Pointers:** Generated definitions, relocated roots, and executable copies avoid reserved paths so missing references stay unresolved. Draft 7 uses `definitions`, not `$defs`, for generated definitions.
+- **URI resolution:** `JSONSchex.URIUtil.resolve/2` preserves relative `$id` values and explicit default ports for empty and fragment-only references. An empty reference to a file resolves to the file, not its parent directory.
+
 Fix `JSONSchex.bundle_fragment/2` fallback anchor indexing in Draft 2020-12 to advance the resource base across embedded `$id` subschemas and recognize fallback `$dynamicAnchor` overrides during dynamic scope discovery. Same-name `$anchor` and `$dynamicAnchor` declarations in distinct `$id` resources within anonymous containing documents (such as OpenAPI documents) no longer fail with `ambiguous_anchor`, while genuine duplicate anchors within the same resource continue to be rejected. ([#80](https://github.com/xinz/jsonschex/pull/80))
 
 Respect active caller `$dynamicAnchor` overrides during Draft 2020-12 JIT scope discovery when a JSON Pointer selects a resource root declaring its own `$id` (such as a remote or embedded `#/default` subresource). Shadowed local fallbacks are no longer activated or loaded during root discovery, while unoverridden fallbacks, ordinary `$anchor` resolution, relative `$id` resolution, `#` root recursion, `local_refs` caching, and inherited document dialects remain preserved. ([#79](https://github.com/xinz/jsonschex/pull/79))

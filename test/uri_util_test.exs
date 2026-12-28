@@ -3,7 +3,7 @@ defmodule JSONSchex.Test.URIUtil do
 
   alias JSONSchex.URIUtil
 
-  doctest URIUtil, only: [base: 1, split_fragment: 1, fragment: 1, join_fragment: 2, fragment_to_ref: 1]
+  doctest URIUtil, only: [resolve: 2, base: 1, split_fragment: 1, fragment: 1, join_fragment: 2, fragment_to_ref: 1]
 
   test "base distinguishes a missing URI from empty and fragment-only references" do
     assert URIUtil.base(nil) == nil
@@ -101,8 +101,17 @@ defmodule JSONSchex.Test.URIUtil do
     end
   end
 
+  test "empty and fragment-only references preserve the exact resource identifier" do
+    for base <- ["", "dir/child.json", "/tmp/schema.json", "https://example.com:443/doc?q=%23", "urn:example:doc"],
+        ref <- ["", "#", "#hit", "#/x", "#%2Fx"] do
+      assert URIUtil.resolve(base <> "#old", ref) == base <> ref
+    end
+
+    assert URIUtil.resolve(nil, "#hit") == "#hit"
+    assert URIUtil.resolve("child.json#old", nil) == "child.json#old"
+  end
+
   test "filesystem resolution strips an existing base fragment" do
-    assert URIUtil.resolve("/tmp/schema.json#old", "#new") == "/tmp/schema.json#new"
     assert URIUtil.resolve("/tmp/schema.json#old", "child.json#value") == "/tmp/child.json#value"
   end
 

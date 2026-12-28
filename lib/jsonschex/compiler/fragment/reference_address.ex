@@ -5,6 +5,12 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceAddress do
 
   # Draft 7 can cross a qualified ID without exposing its fragment-free URI.
   # For local pointers the address keeps that full ID as the resource key.
+  def resource_key(uri, roots) when is_map_key(roots, uri), do: uri
+  def resource_key(uri, _roots), do: URIUtil.resource_base(uri)
+
+  def same_resource?(uri, uri, _roots), do: true
+  def same_resource?(left, right, roots), do: resource_key(left, roots) == resource_key(right, roots)
+
   def local_pointer?(base, "#" <> fragment, roots) when is_map_key(roots, base) do
     (fragment == "" or URIUtil.pointer_fragment?(fragment)) and not is_nil(URIUtil.fragment(base))
   end
@@ -14,9 +20,15 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceAddress do
   def visit_address({uri, _scope}), do: URIUtil.split_fragment(uri)
 
   def ref_address(base, ref, roots) do
-    if local_pointer?(base, ref, roots),
-      do: {base, URIUtil.fragment(ref)},
-      else: URIUtil.split_fragment(URIUtil.resolve(base, ref))
+    if local_pointer?(base, ref, roots) do
+      {base, URIUtil.fragment(ref)}
+    else
+      case URIUtil.resolve(base, ref) do
+        # A self-reference by qualified ID follows the same relocation as #.
+        ^base when is_map_key(roots, base) -> {base, nil}
+        uri -> URIUtil.split_fragment(uri)
+      end
+    end
   end
 
   # An exact Draft 7 anchor can be local even when its base URI redirects.
