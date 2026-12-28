@@ -11,7 +11,7 @@
 
 ### Bug Fixes and Improvements
 
-Fix `JSONSchex.bundle_fragment/2` in Draft 7 and Draft 2020-12 to preserve local reference targets when bundling schema fragments. Regenerate affected bundles from their original source documents.
+Fix `JSONSchex.bundle_fragment/2` in Draft 7 and Draft 2020-12 to preserve local reference targets when bundling schema fragments. Regenerate affected bundles from their original source documents. ([#81](https://github.com/xinz/jsonschex/pull/81))
 
 - **Anchor ownership:** Draft 2020-12 keeps `$anchor` and `$dynamicAnchor` targets from OpenAPI components and extension fields under their original resources, avoiding duplicate `$id` declarations and accidental self-references. Bundling checks candidate local owners before calling `:loader` and includes referenced sibling resources.
 - **Missing JSON Pointers:** Generated definitions, relocated roots, and executable copies avoid reserved paths so missing references stay unresolved. Draft 7 uses `definitions`, not `$defs`, for generated definitions.
