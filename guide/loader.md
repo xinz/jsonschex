@@ -145,6 +145,8 @@ Understanding how `:base_uri` and `$id` interact is crucial for correct referenc
 - Each `$id` in a nested schema updates the base URI for that subtree
 - Anchors like `$anchor` and `$dynamicAnchor` are registered under the current base URI
 
+Use an absolute URI or an absolute filesystem path when relative references should inherit a directory. With a relative base such as `dir/root.json`, an external reference like `../peer.json` is passed to the loader as `../peer.json`, without expanding it against the working directory. A local reference such as `#item` still identifies `dir/root.json#item`.
+
 ### Fragment Encoding
 
 - **JSON Pointer fragments** (leading `/` or `%2F`/`%2f`, such as `#/$defs/a%2Fb` or `#%2F$defs%2Ffoo`) are percent-decoded once per RFC 6901 during pointer resolution.

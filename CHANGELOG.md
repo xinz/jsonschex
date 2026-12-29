@@ -11,6 +11,8 @@
 
 ### Bug Fixes and Improvements
 
+Speed up `JSONSchex.URIUtil.resolve/2` by avoiding merge exceptions for empty or relative base URIs and skipping redundant parsing of absolute filesystem paths. External references still reach `:loader` unchanged when the base is empty or relative. ([#82](https://github.com/xinz/jsonschex/pull/82))
+
 Fix `JSONSchex.bundle_fragment/2` in Draft 7 and Draft 2020-12 to preserve local reference targets when bundling schema fragments. Regenerate affected bundles from their original source documents. ([#81](https://github.com/xinz/jsonschex/pull/81))
 
 - **Anchor ownership:** Draft 2020-12 keeps `$anchor` and `$dynamicAnchor` targets from OpenAPI components and extension fields under their original resources, avoiding duplicate `$id` declarations and accidental self-references. Bundling checks candidate local owners before calling `:loader` and includes referenced sibling resources.

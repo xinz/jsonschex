@@ -102,6 +102,43 @@ defmodule JSONSchex.Test.CompilerReuse do
     assert rule(other_registered, :ref).params.resolved_uri == "/api/other/leaf.json"
   end
 
+  test "a relative resource ID preserves the loader key and bundles a redirect only once" do
+    ref = %{"$ref" => "../peer.json"}
+    doc = %{"$id" => "dir/child.json", "entry" => %{"properties" => %{"x" => ref, "y" => ref}}}
+    canonical = "https://cdn.test/real.json"
+    parent = self()
+    loader = fn "../peer.json" ->
+      send(parent, :loaded_peer)
+      {:ok, %{document: %{"type" => "integer"}, base_uri: canonical}}
+    end
+
+    for draft <- ["draft7", "draft2020_12"] do
+      opts = [draft: draft, entry: "#/entry", base_uri: "pkg/root.json", loader: loader]
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      assert direct.source_id == "dir/child.json"
+      assert rule(property(direct, "x"), :ref).params.resolved_uri == "../peer.json"
+      refute_received :loaded_peer
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert_received :loaded_peer
+      refute_received :loaded_peer
+      assert bundle["properties"]["x"]["$ref"] == canonical
+      assert {:ok, standalone} = JSONSchex.compile(bundle, draft: draft)
+
+      for schema <- [direct, standalone] do
+        assert :ok = JSONSchex.validate(schema, %{"x" => 1})
+        assert JSONSchex.valid?(schema, %{"x" => 1})
+        assert {:error, [%{rule: :type, path: ["y"], context: %{contrast: "integer"}}]} =
+                 JSONSchex.validate(schema, %{"y" => "bad"})
+        refute JSONSchex.valid?(schema, %{"y" => "bad"})
+      end
+
+      # Each direct validation starts a new traversal; the standalone bundle needs no loader.
+      for _ <- 1..4, do: assert_received(:loaded_peer)
+      refute_received :loaded_peer
+    end
+  end
+
   test "explicit defs pointers use the lexical resource base when root $id differs from retrieval base" do
     root_base = URIUtil.resolve("/api/document.json", "nested/root.json")
 

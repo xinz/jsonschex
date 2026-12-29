@@ -9,8 +9,12 @@ defmodule JSONSchex.URIUtil do
 
   Empty and fragment-only references replace the base's fragment without
   normalizing the resource identifier, even when the base is relative.
-  A nil child leaves the base unchanged. If URI merging fails for other
-  references, the child URI is returned unchanged.
+  A nil child leaves the base unchanged.
+
+  For other references, a base starting with `/` uses filesystem path
+  resolution. An empty or relative base leaves the child unchanged; its
+  directory is not prepended. Bases with a scheme use `URI.merge/2` and
+  return the original child if the standard library rejects the merge.
 
   ## Examples
 
@@ -36,18 +40,17 @@ defmodule JSONSchex.URIUtil do
   def resolve(base, "") when is_binary(base), do: base(base)
   def resolve(base, "#" <> _ = ref) when is_binary(base), do: base(base) <> ref
 
-  def resolve(base, uri) when is_binary(base) and is_binary(uri) do
-    cond do
-      filesystem_path_uri?(base) ->
-        resolve_filesystem_path(base, uri)
+  def resolve("", uri) when is_binary(uri), do: uri
+  def resolve("/" <> _ = base, uri) when is_binary(uri), do: resolve_filesystem_path(base, uri)
 
-      true ->
-        try do
-          base |> URI.merge(uri) |> URI.to_string()
-        rescue
-          _ -> uri
-        end
+  def resolve(base, uri) when is_binary(base) and is_binary(uri) do
+    case URI.parse(base) do
+      %URI{scheme: nil} -> uri
+      parsed -> parsed |> URI.merge(uri) |> URI.to_string()
     end
+  rescue
+    # Before Elixir 1.19 even a base with a scheme could be rejected without a host.
+    ArgumentError -> uri
   end
 
   @doc """
@@ -264,10 +267,6 @@ defmodule JSONSchex.URIUtil do
   @spec fragment_to_ref(String.t() | nil) :: String.t()
   def fragment_to_ref(nil), do: "#"
   def fragment_to_ref(fragment) when is_binary(fragment), do: "#" <> fragment
-
-  defp filesystem_path_uri?(uri) when is_binary(uri) do
-    String.starts_with?(uri, "/") and URI.parse(uri).scheme == nil
-  end
 
   defp resolve_filesystem_path(base, uri) do
     case URI.parse(uri) do

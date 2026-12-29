@@ -424,6 +424,22 @@ defmodule JSONSchex.Test.RefResolveSelected do
     refute Map.has_key?(schema, "type")
   end
 
+  test "a relative loader base qualifies local fragments but leaves external paths unchanged" do
+    root = %{"item" => %{"$ref" => "peer.json"}}
+    peer = %{"local" => %{"$ref" => "#/value"}, "external" => %{"$ref" => "../other.json"}}
+    loader = fn "peer.json" -> {:ok, %{document: peer, base_uri: "mirror/peer.json"}} end
+
+    assert {:ok, resolved} =
+             Ref.resolve_selected(root,
+               base_uri: "dir/root.json",
+               loader: loader,
+               select: fn path, _node -> path == ["item"] end
+             )
+
+    assert resolved["item"]["local"]["$ref"] == "mirror/peer.json#/value"
+    assert resolved["item"]["external"]["$ref"] == "../other.json"
+  end
+
   test "nested unselected refs are rebased against loader wrapper base_uri" do
     root = %{
       "parameter" => %{"$ref" => "https://example.test/common#/components/parameters/UserId"}
