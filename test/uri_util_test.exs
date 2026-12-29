@@ -111,8 +111,40 @@ defmodule JSONSchex.Test.URIUtil do
     assert URIUtil.resolve("child.json#old", nil) == "child.json#old"
   end
 
-  test "filesystem resolution strips an existing base fragment" do
-    assert URIUtil.resolve("/tmp/schema.json#old", "child.json#value") == "/tmp/child.json#value"
+  test "relative and absent bases leave external references exactly as supplied" do
+    for base <- [nil, "", "dir/", "dir/child.json?v=1#old", "dir/name:part", "1:invalid"],
+        ref <- ["peer.json", "../peer.json", "./", ".", "..", "?v=2", "//cdn.test/doc",
+                "https://e.test:443/./peer.json?q=%23#%2Fx"] do
+      assert URIUtil.resolve(base, ref) === ref
+    end
+  end
+
+  test "external references retain the distinct URI and filesystem resolution rules" do
+    cases = [
+      {"https://e.test/dir/child.json", "peer.json", "https://e.test/dir/peer.json"},
+      {"https://e.test:443/doc", "peer.json", "https://e.test/peer.json"},
+      {"https://e.test/dir/", "../a%2Fb?q=%23#%2Fx", "https://e.test/a%2Fb?q=%23#%2Fx"},
+      {"https://e.test/doc?v=1#old", "?v=2", "https://e.test/doc?v=2"},
+      {"https://e.test/doc", "//cdn.test/doc", "https://cdn.test/doc"},
+      {"https://e.test/doc", "%zz", "https://e.test/%zz"},
+
+      {"/tmp/schema.json#old", "child.json#value", "/tmp/child.json#value"},
+      {"/tmp/dir/child.json", "?v=2", "/tmp/dir/?v=2"},
+      {"/tmp/dir/child.json", "//cdn.test/doc", "//cdn.test/doc"},
+      {"/tmp/dir/child.json", "../other/", "/tmp/other/"},
+      {"/tmp/dir/child.json", "https://e.test:443/doc", "https://e.test:443/doc"},
+      {"//cdn.test/dir/doc", "peer.json", "/cdn.test/dir/peer.json"}
+    ]
+
+    for {base, ref, expected} <- cases do
+      assert URIUtil.resolve(base, ref) === expected
+    end
+  end
+
+  test "hostless URIs follow the runtime's merge support" do
+    # Elixir 1.19 switched URI.merge/2 from requiring a host to requiring a scheme.
+    expected = if Version.match?(System.version(), ">= 1.19.0"), do: "urn:peer.json", else: "peer.json"
+    assert URIUtil.resolve("urn:example:doc", "peer.json") == expected
   end
 
   test "pointer_fragment? recognizes literal and percent-encoded leading slashes only" do
