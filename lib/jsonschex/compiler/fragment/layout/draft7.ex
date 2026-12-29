@@ -3,7 +3,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   alias JSONSchex.Compiler.Fragment
   alias JSONSchex.Compiler.Fragment.Layout.Draft7.ResourceIndex
-  alias JSONSchex.Compiler.Fragment.ReferenceRewrite
+  alias JSONSchex.Compiler.Fragment.{ReferenceAddress, ReferenceRewrite, Storage}
   alias JSONSchex.Draft7.{Dialect, ScopeRules, ScopeScanner}
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
 
@@ -18,10 +18,10 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   # Plan all moves before emitting any refs: pointers may address a resource
   # mounted later in the bundle, including through a loader redirect.
-  def plan(document, base, context, entry, %{external_resources: external}, reached) do
+  def plan(document, base, context, entry, graph, reached) do
     moves =
-      Enum.reduce(external, %{}, fn {uri, raw}, acc ->
-        add_resource(acc, uri, raw, %{}, :resource)
+      Enum.reduce(graph.external_resources, %{}, fn {uri, raw}, acc ->
+        add_resource(acc, uri, raw, %{}, :resource, context.storage)
       end)
 
     moves =
@@ -29,30 +29,47 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
         moves
       else
         uri = ResourceContext.effective_base(document, base, "draft7")
-        add_resource(moves, uri, document, %{}, :resource)
+        key = ReferenceAddress.resource_key(uri, graph.pointer_roots)
+        add_resource(moves, key, document, %{}, :resource, context.storage)
       end
 
     mode =
       cond do
         context.path_in_resource == [] -> :resource
-        reached[URIUtil.resource_base(context.entry_base)] == :root -> :nested_with_root
+        reached[context.entry_key] == :root -> :nested_with_root
         true -> :nested
       end
 
-    moves = add_resource(moves, context.entry_base, context.resource, entry, mode)
+    key = context.entry_key
+    moves = add_resource(moves, key, context.resource, entry, mode, context.storage)
+    moves =
+      if mode == :nested_with_root and is_map_key(graph.foreign_root_refs, key) do
+        put_in(moves, [key, :anchor], root_anchor(graph, key, 0))
+      else
+        moves
+      end
     {moves, displaced_resources(context, entry, moves, reached)}
   end
 
-  defp add_resource(moves, _uri, raw, _entry, _mode) when is_boolean(raw), do: moves
+  # Anchor names and definitions keys are independent namespaces.
+  defp root_anchor(graph, key, index) do
+    name = "jsonschex_root_#{index}"
+    uri = URIUtil.resolve(key, "#" <> name)
+    if is_map_key(graph.anchors, uri) or is_map_key(graph.fallback_anchors, uri),
+      do: root_anchor(graph, key, index + 1),
+      else: name
+  end
 
-  defp add_resource(moves, uri, raw, entry, mode) do
+  defp add_resource(moves, _uri, raw, _entry, _mode, _storage) when is_boolean(raw), do: moves
+
+  defp add_resource(moves, base, raw, entry, mode, storage) do
     # Even an unconstrained root needs a distinct target to avoid re-entering the entry.
     case displaced_keys(raw, entry, mode) do
       [] when mode != :nested_with_root ->
         moves
       keys ->
-        move = %{slot: [ReferenceRewrite.storage_key(raw, entry)], keys: keys, root?: mode == :nested_with_root}
-        Map.put(moves, URIUtil.resource_base(uri), move)
+        slot = Storage.root_slot(storage, base, raw, entry)
+        Map.put(moves, base, %{slot: slot, keys: keys, root?: mode == :nested_with_root})
     end
   end
 
@@ -79,7 +96,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
   # Only the selected resource can lose schema children. A moved $ref sibling
   # was never in scope, and a child still visible through the entry needs no copy.
   defp displaced_resources(%{path_in_resource: [key | _]} = context, entry, moves, reached) do
-    base = URIUtil.resource_base(context.entry_base)
+    base = context.entry_key
     reached = Map.delete(reached, base)
 
     with %{keys: keys} <- Map.get(moves, base),
@@ -121,7 +138,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   def build_root(document, entry, context, rewrite) do
     role = if context.resource === document, do: :document, else: :schema
-    base = URIUtil.resource_base(context.entry_base)
+    base = context.entry_key
 
     resource =
       context.resource
@@ -133,9 +150,19 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     else
       entry = ReferenceRewrite.rewrite(entry, context.inherited_base, rewrite, :schema)
       # In :nested_with_root, relocate/2 already moved the original $ref into its slot.
-      resource |> Map.delete("$ref") |> Map.merge(entry) |> wrap()
+      bundle = resource |> Map.delete("$ref") |> Map.merge(entry) |> wrap()
+      expose_root(bundle, base, rewrite.relocations[base], context.storage)
     end
   end
+
+  # Another resource cannot address c#tag's private slot as c#/slot. A bare
+  # fragment inherits the bundle's pointer root; allOf prevents Draft 7 from
+  # ignoring $id as a sibling of $ref.
+  defp expose_root(bundle, base, %{anchor: name, slot: [slot]}, storage) do
+    bridge = %{"$id" => "#" <> name, "allOf" => [%{"$ref" => "#/" <> slot}]}
+    Storage.put_defs(storage, bundle, [base], %{name => bridge})
+  end
+  defp expose_root(bundle, _base, _move, _storage), do: bundle
 
   def mount_resource(document, base, relocations) when is_map(document) do
     document |> relocate(Map.get(relocations, base)) |> wrap()
@@ -145,7 +172,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     %{"$id" => base, "allOf" => [document]}
   end
 
-  def anchor_groups(bundle, anchors) do
+  def anchor_groups(bundle, anchors, _allow_promote?, _required_children) do
     index = ResourceIndex.build(bundle)
 
     Enum.reduce_while(anchors, {:ok, %{}}, fn {uri, anchor}, {:ok, groups} = acc ->
@@ -171,14 +198,14 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   # A local fragment now lives inside its owner. A qualified relative ID must
   # not apply the owner's directory a second time at the new location.
-  def mount_anchor(%{"$id" => "#" <> _} = target, _base, _bundle_base, _uri), do: target
-  def mount_anchor(target, _base, _bundle_base, uri), do: Map.put(target, "$id", uri)
+  def mount_anchor(%{"$id" => "#" <> _} = target, _uri), do: target
+  def mount_anchor(target, uri), do: Map.put(target, "$id", uri)
 
   defp relocate(schema, nil), do: schema
 
   defp relocate(schema, %{slot: slot, keys: keys}) do
     {data, visible} = Map.split(schema, keys)
-    ReferenceRewrite.put_slot(visible, slot, data)
+    Storage.put_slot(visible, slot, data)
   end
 
   # Only the reference is executable. Metadata and generated definitions

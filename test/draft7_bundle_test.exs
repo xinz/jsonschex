@@ -74,6 +74,55 @@ defmodule JSONSchex.Test.Draft7Bundle do
       end
     end
 
+    test "a missing pointer cannot select the relocated root or turn it into a self-reference" do
+      missing = %{"$ref" => "#/jsonschex_raw_0"}
+      docs = [
+        %{"type" => "object", "entry" => missing},
+        %{"$id" => "child.json", "type" => "object", "entry" => missing},
+        %{"$id" => "dir/child.json#pick", "type" => "object", "entry" => missing},
+        Map.put(missing, "entry", %{"$ref" => "#"})
+      ]
+
+      for doc <- docs, opts <- [@opts, Keyword.delete(@opts, :base_uri)] do
+        bounded_validation(fn ->
+          for compiled <- compile_both(doc, opts) do
+            assert {:error, [%{rule: :ref, path: [], context: %{contrast: "ref_not_found"}}]} =
+                     JSONSchex.validate(compiled, %{})
+            refute JSONSchex.valid?(compiled, %{})
+          end
+        end)
+      end
+    end
+
+    test "context and redirected roots reserve consecutive missing slots before moving ref siblings" do
+      raw = %{"$ref" => "#/definitions/x", "definitions" => %{"x" => %{"const" => 1}}}
+      loader = fn "https://e.test/other" -> {:ok, %{document: raw, base_uri: "https://cdn.test/other"}} end
+
+      for {resource, prefix, opts} <- [{raw, "doc", @opts}, {%{}, "other", Keyword.put(@opts, :loader, loader)}] do
+        entry = %{
+          "$id" => "sub.json",
+          "properties" => %{
+            "missing" => %{"$ref" => prefix <> "#/jsonschex_raw_0"},
+            "child" => %{"$ref" => prefix <> "#/jsonschex_raw_%31/definitions/x"},
+            "original" => %{"$ref" => prefix <> "#/definitions/x"}
+          }
+        }
+
+        for compiled <- compile_both(Map.put(resource, "entry", entry), opts) do
+          for key <- ["missing", "child"] do
+            assert {:error, [%{rule: :ref, path: [^key], context: %{contrast: "ref_not_found"}}]} =
+                     JSONSchex.validate(compiled, %{key => 1})
+            refute JSONSchex.valid?(compiled, %{key => 1})
+          end
+
+          assert :ok = JSONSchex.validate(compiled, %{"original" => 1})
+          assert JSONSchex.valid?(compiled, %{"original" => 1})
+          assert {:error, [%{rule: :const, path: ["original"]}]} = JSONSchex.validate(compiled, %{"original" => 2})
+          refute JSONSchex.valid?(compiled, %{"original" => 2})
+        end
+      end
+    end
+
     test "a resource can refer back to the original root without changing its own local refs" do
       other = %{
         "$id" => "other.json",
@@ -284,6 +333,72 @@ defmodule JSONSchex.Test.Draft7Bundle do
       end
     end
 
+    test "a qualified document ID does not hide a distinct resource's dependencies" do
+      uri = "https://e.test/child.json"
+      leaf = "https://e.test/leaf"
+      doc = %{
+        "$id" => uri <> "#pick",
+        "definitions" => %{
+          "other" => %{"$id" => uri, "allOf" => [%{"$ref" => leaf}]},
+          "entry" => %{"$id" => "https://e.test/entry.json", "allOf" => [%{"$ref" => uri}]}
+        }
+      }
+
+      for {id, base_opts} <- [{doc["$id"], []}, {doc["$id"], [base_uri: uri]}, {"#pick", [base_uri: uri]}] do
+        tag = make_ref()
+        loader = fn ^leaf ->
+          send(self(), tag)
+          {:ok, %{"const" => 1}}
+        end
+
+        raw = Map.put(doc, "$id", id)
+        opts = [entry: "#/definitions/entry", draft: "draft7", loader: loader] ++ base_opts
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(raw, opts)
+        assert_received ^tag
+        refute_received ^tag
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft7")
+        assert {:ok, direct} = JSONSchex.compile_fragment(raw, opts)
+        for compiled <- [direct, standalone], do: assert_values(compiled)
+      end
+    end
+
+    test "a qualified document keeps local pointers separate from an explicit root reference" do
+      uri = "https://e.test/child.json"
+      doc = %{
+        "$id" => uri <> "#pick",
+        "const" => 1,
+        "x" => %{"const" => 1},
+        "definitions" => %{"other" => %{"$id" => uri, "allOf" => [%{"$ref" => "leaf"}]}},
+        "entry" => %{
+          "properties" => %{
+            "local" => %{"$ref" => "#"},
+            "pointer" => %{"$ref" => "#/x"},
+            "other" => %{"$ref" => uri},
+            "empty" => %{"$ref" => ""},
+            "missing" => %{"$ref" => "#/definitions/jsonschex_external_1"}
+          }
+        }
+      }
+
+      loader = fn "https://e.test/leaf" -> {:ok, %{"const" => 2}} end
+      for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7", loader: loader) do
+        valid = %{"local" => 1, "pointer" => 1, "other" => 2, "empty" => 2}
+        assert :ok = JSONSchex.validate(compiled, valid)
+        assert JSONSchex.valid?(compiled, valid)
+        missing = %{"missing" => 2}
+        assert {:error, [%{rule: :ref, path: ["missing"], context: %{contrast: "ref_not_found"}}]} =
+                 JSONSchex.validate(compiled, missing)
+        refute JSONSchex.valid?(compiled, missing)
+
+        for {key, expected} <- valid do
+          invalid = Map.put(valid, key, 0)
+          assert {:error, [%{rule: :const, path: [^key], context: %{contrast: ^expected}}]} =
+                   JSONSchex.validate(compiled, invalid)
+          refute JSONSchex.valid?(compiled, invalid)
+        end
+      end
+    end
+
     test "a nested fragment entry in an anonymous resource keeps its fragment ID" do
       doc = %{
         "required" => ["tag"],
@@ -484,6 +599,162 @@ defmodule JSONSchex.Test.Draft7Bundle do
           "allOf" => [%{"$ref" => "#/default/x"}]
         }
         assert_parity(doc, entry: "#", draft: "draft7")
+      end
+    end
+
+    test "a qualified document and a fragment-free child each mount their executable literal" do
+      literal = %{"$ref" => "https://e.test/alias"}
+      child = %{"$id" => "https://e.test/c", "default" => literal}
+      loader = fn "https://e.test/alias" ->
+        {:ok, %{document: %{"type" => "integer"}, base_uri: "https://e.test/real"}}
+      end
+      opts = [entry: "#/entry", draft: "draft7", loader: loader]
+      refs = [%{"$ref" => "#/default"}, %{"$ref" => "https://e.test/c#/default"}]
+
+      for order <- [refs, Enum.reverse(refs)],
+          {id, extra} <- [{"https://e.test/c#tag", []}, {"#tag", [base_uri: "https://e.test/c"]}] do
+        opts = opts ++ extra
+        doc = %{
+          "$id" => id, "default" => literal,
+          "definitions" => %{"real_c" => child}, "entry" => %{"allOf" => order}
+        }
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft7")
+        for compiled <- [direct, standalone] do
+          assert :ok = JSONSchex.validate(compiled, 1)
+          assert JSONSchex.valid?(compiled, 1)
+          refute JSONSchex.valid?(compiled, "1")
+        end
+
+        assert bundle["jsonschex_raw_0"]["default"] === literal
+        assert bundle["definitions"]["real_c"]["default"] === literal
+        for owner <- [bundle, bundle["definitions"]["real_c"]] do
+          assert Enum.any?(owner, fn
+            {"jsonschex_target_" <> _, %{"$ref" => "https://e.test/real"}} -> true
+            _ -> false
+          end)
+        end
+      end
+    end
+
+    test "an explicit pointer selects the fragment-free child even at the document retrieval URI" do
+      uri = "https://e.test/c"
+      for id <- [uri <> "#tag", "#tag"] do
+        doc = %{
+          "$id" => id, "foo" => %{"const" => 1},
+          "definitions" => %{"child" => %{"$id" => uri, "foo" => %{"const" => 2}}},
+          "entry" => %{"properties" => %{
+            "local" => %{"$ref" => "#/foo"}, "other" => %{"$ref" => uri <> "#/foo"}
+          }}
+        }
+        for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7", base_uri: uri) do
+          assert :ok = JSONSchex.validate(compiled, %{"local" => 1, "other" => 2})
+          refute JSONSchex.valid?(compiled, %{"local" => 1, "other" => 1})
+        end
+      end
+    end
+
+    test "a qualified parent and a fragment-free child share reservations for the same child slot" do
+      child = %{"$id" => "https://e.test/c", "default" => %{"$ref" => "v"}}
+      parent_path = "#/definitions/child/"
+      child_path = "https://e.test/c#/"
+      for {copy, missing} <- [{parent_path, child_path}, {child_path, parent_path}] do
+        doc = %{
+          "$id" => "https://e.test/c#tag", "definitions" => %{"child" => child},
+          "allOf" => [%{"$ref" => copy <> "default"}, %{"$ref" => missing <> "jsonschex_target_0"}]
+        }
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, nested_redirect_opts())
+        owner = bundle["definitions"]["child"]
+        refute Map.has_key?(owner, "jsonschex_target_0")
+        assert owner["jsonschex_target_1"] == %{"$ref" => "https://cdn.test/v"}
+        assert_missing_pointer(doc, nested_redirect_opts(), bundle)
+      end
+    end
+
+    test "crossing a qualified owner reserves missing raw slots before relocation" do
+      missing = @base <> "#/x/jsonschex_raw_0"
+      for {fields, refs} <- [
+            {%{"additionalProperties" => true}, ["#/additionalProperties", missing]},
+            {%{"allOf" => [%{"$ref" => missing}]}, ["#/allOf/0"]}
+          ] do
+        links = Enum.map([@base <> "#/x/leaf" | refs], &%{"$ref" => &1})
+        inner = Map.merge(fields, %{"$id" => "c#tag", "leaf" => true, "entry" => %{"allOf" => links}})
+        doc = %{"$id" => @base, "x" => inner}
+        opts = [entry: "#/x/entry", draft: "draft7"]
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert_missing_pointer(doc, opts, bundle)
+      end
+    end
+
+    test "a crossed qualified owner reserves local missing keys for executable copies" do
+      literal = %{"$ref" => "v"}
+      inner = %{"$id" => "c#tag", "default" => literal, "check" => %{"$ref" => "#/jsonschex_target_0"}}
+      refs = [%{"$ref" => "#/x/default"}, %{"$ref" => "#/x/check"}]
+      doc = %{"$id" => @base, "x" => inner, "allOf" => refs}
+      opts = nested_redirect_opts()
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      refute Map.has_key?(bundle["x"], "jsonschex_target_0")
+      assert bundle["x"]["default"] === literal
+      assert_missing_pointer(doc, opts, bundle)
+    end
+
+    test "a nested entry can address the original qualified root by name" do
+      leaf = %{"$ref" => @base <> "#/x/leaf"}
+      named = %{"$ref" => "https://e.test/c#tag"}
+      for order <- [[leaf, named], [named, leaf], [named], [%{"$ref" => "#tag"}], [%{"$ref" => "#/default"}]] do
+        inner = %{"$id" => "c#tag", "const" => 1, "leaf" => true, "default" => named, "entry" => %{"allOf" => order}}
+        doc = %{"$id" => @base, "x" => inner}
+        for compiled <- compile_both(doc, entry: "#/x/entry", draft: "draft7") do
+          bounded_validation(fn -> assert_values(compiled) end)
+        end
+      end
+    end
+
+    test "a fragment-free child can call the qualified document's original rules" do
+      uri = "https://e.test/c"
+      name = uri <> "#tag"
+      child = %{"$id" => uri, "allOf" => [%{"$ref" => name}]}
+      doc = %{
+        "$id" => name, "type" => "integer", "entry" => %{"$ref" => uri},
+        "definitions" => %{
+          "real_c" => child,
+          "taken" => %{"$id" => "#jsonschex_root_0", "const" => 0},
+          "jsonschex_root_1" => false
+        }
+      }
+      opts = [entry: "#/entry", draft: "draft7"]
+      for compiled <- compile_both(doc, opts) do
+        bounded_validation(fn ->
+          assert :ok = JSONSchex.validate(compiled, 1)
+          assert JSONSchex.valid?(compiled, 1)
+          assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, "bad")
+          refute JSONSchex.valid?(compiled, "bad")
+        end)
+      end
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["$id"] == name
+      assert bundle["definitions"]["jsonschex_root_1"] == false
+      assert bundle["definitions"]["taken"] === doc["definitions"]["taken"]
+      assert bundle["definitions"]["jsonschex_root_1_2"]["$id"] == "#jsonschex_root_1"
+    end
+
+    test "a containing document can call a nested qualified owner through a bridge" do
+      named = %{"$ref" => "c#tag"}
+      for key <- ["bridge", "default"] do
+        owner = %{
+          "$id" => "c#tag", "leaf" => %{"const" => 1}, "allOf" => [%{"$ref" => "#/leaf"}],
+          "entry" => %{"$ref" => @base <> "#/" <> key}
+        }
+        doc = %{"$id" => @base, key => named, "x" => owner}
+        opts = [entry: "#/x/entry", draft: "draft7"]
+        assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        if key == "default", do: assert(bundle["definitions"]["jsonschex_context_document"][key] === named)
+        assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft7")
+        for compiled <- [direct, standalone] do
+          bounded_validation(fn -> assert_values(compiled) end)
+        end
       end
     end
 
@@ -935,7 +1206,12 @@ defmodule JSONSchex.Test.Draft7Bundle do
 
   test "another resource's fragment ID is not a fallback in the entry resource" do
     other = %{"$id" => "other.json", "definitions" => %{"fake" => @fake}}
-    assert_isolated(%{"entry" => %{"$ref" => "#hit"}, "other" => other}, @opts)
+    doc = %{"entry" => %{"$ref" => "#hit"}, "other" => other}
+    assert_isolated(doc, @opts)
+
+    for id <- ["dir/child.json", "https://e.test:443/doc"] do
+      assert_isolated(Map.put(doc, "$id", id), Keyword.delete(@opts, :base_uri))
+    end
   end
 
   test "a qualified fragment ID can explicitly reach another resource without loading it" do
@@ -1417,6 +1693,33 @@ defmodule JSONSchex.Test.Draft7Bundle do
     end
   end
 
+  for ref <- ["#hit", "other"] do
+    test "a missing #/definitions does not hide #{ref} in the unknown $defs keyword" do
+      entry = %{
+        "allOf" => [%{"$ref" => unquote(ref)}],
+        "properties" => %{"a" => %{"$ref" => "#/definitions"}}
+      }
+      doc = %{"$id" => @base, "x" => %{"$id" => "#hit", "type" => "object"}, "entry" => entry}
+      opts = Keyword.put(@opts, :loader, fn "https://e.test/other" -> {:ok, %{"type" => "object"}} end)
+
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      refute Map.has_key?(bundle, "$defs")
+      assert map_size(bundle["definitions"]) == 1
+      assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft7")
+
+      for schema <- [direct, standalone] do
+        assert :ok = JSONSchex.validate(schema, %{})
+        assert JSONSchex.valid?(schema, %{})
+        assert {:error, [%{rule: :type}]} = JSONSchex.validate(schema, 1)
+        refute JSONSchex.valid?(schema, 1)
+        assert {:error, [%{rule: :ref, path: ["a"], context: %{contrast: "ref_not_found"}}]} =
+                 JSONSchex.validate(schema, %{"a" => 1})
+        refute JSONSchex.valid?(schema, %{"a" => 1})
+      end
+    end
+  end
+
   test "validate the actual definitions destination before loading anything" do
     entry = %{"$ref" => "#hit", "definitions" => 2}
     assert_parity(%{"entry" => entry, "target" => @target}, @opts)
@@ -1570,6 +1873,17 @@ defmodule JSONSchex.Test.Draft7Bundle do
     for compiled <- compile_both(doc, opts) do
       assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found"}}]} = JSONSchex.validate(compiled, 2)
       refute JSONSchex.valid?(compiled, 2)
+    end
+  end
+
+  defp assert_missing_pointer(doc, opts, bundle) do
+    assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+    assert {:ok, standalone} = JSONSchex.compile(bundle, draft: "draft7")
+    for compiled <- [direct, standalone] do
+      bounded_validation(fn ->
+        assert {:error, [%{rule: :ref, context: %{contrast: "ref_not_found"}}]} = JSONSchex.validate(compiled, 1)
+        refute JSONSchex.valid?(compiled, 1)
+      end)
     end
   end
 

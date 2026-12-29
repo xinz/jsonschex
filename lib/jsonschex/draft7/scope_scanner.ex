@@ -133,14 +133,20 @@ defmodule JSONSchex.Draft7.ScopeScanner do
   defp update_resource_owner(raw_schema, id, base_uri, uri, owner) do
     id_base = URIUtil.base(id)
     base = URIUtil.base(uri)
-    owner_base = URIUtil.resource_base(resource_uri(owner))
+    owner_uri = resource_uri(owner)
 
     # Fragment IDs stay within the raw resource, even when URI resolution falls
     # back to the child ID for a relative parent base.
-    if id_base == "" or base == owner_base,
-      do: owner,
-      else: %{owner | key: {:id, uri}, raw: raw_schema, base_uri: base_uri,
-                     resource: %{raw: raw_schema, source_id: base}}
+    cond do
+      # The retrieval URI may equal c even when the document names itself #tag.
+      owner.key == :document and owner.raw === raw_schema and not is_nil(URIUtil.fragment(uri)) ->
+        %{owner | key: {:id, uri}, resource: %{raw: raw_schema, source_id: base}}
+      id_base == "" or ResourceContext.same_pointer_root?(owner_uri, uri, "draft7") ->
+        owner
+      true ->
+        %{owner | key: {:id, uri}, raw: raw_schema, base_uri: base_uri,
+                  resource: %{raw: raw_schema, source_id: base}}
+    end
   end
 
   defp resource_uri(%{key: {:id, uri}}), do: uri
@@ -255,7 +261,9 @@ defmodule JSONSchex.Draft7.ScopeScanner do
         resource_base = URIUtil.base(uri)
         {ref_base, pointer} = URIUtil.split_fragment(URIUtil.resolve(uri, ref))
 
-        if ref_base == resource_base,
+        # A registered c takes explicit c#/... references from c#tag. Bare
+        # pointers above remain local to the qualified owner.
+        if ref_base == resource_base and (uri == ref_base or not is_map_key(state.resources, ref_base)),
           do: {:ok, owner, pointer},
           else: lookup_pointer_owner(ref_base, pointer, owner.priority, state, doc_owner)
     end

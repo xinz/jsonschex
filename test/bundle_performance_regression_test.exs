@@ -775,6 +775,186 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
     end
   end
 
+  test "owner-scoped mounting of sibling non-$defs anchors scales approximately linearly" do
+    opts = [entry: "#/entry", base_uri: "https://e.test/doc.json", loader: &flunk/1]
+    work = fn count ->
+      schemas = Map.new(1..count, fn i -> {"S#{i}", %{"$anchor" => "a#{i}", "type" => "integer"}} end)
+      refs = Enum.map(1..count, &%{"$ref" => "doc.json#a#{&1}"})
+      doc = %{"components" => %{"schemas" => schemas}, "entry" => %{"$id" => "sub.json", "allOf" => refs}}
+      {bundle, cost} = measure_bundle(doc, opts)
+      [context] = Map.values(bundle["$defs"])
+      assert Enum.sort(Map.values(context["$defs"])) == Enum.sort(Map.values(schemas))
+      cost
+    end
+
+    work.(1)
+    small_work = work.(100)
+    large_work = work.(400)
+
+    assert large_work < small_work * 6,
+           "quadrupling non-$defs anchors used #{large_work} vs #{small_work} reductions"
+  end
+
+  test "releasing inactive fallback owners does not rescan the pending queue for each load" do
+    opts = [entry: "#/components/schemas/Entry", base_uri: "https://e.test/doc.json", loader: fn _ -> {:ok, true} end]
+    work = fn count ->
+      schemas = Map.new(1..count, fn i ->
+        {"S#{i}", %{"$id" => "r#{i}", "x" => %{"$anchor" => "unused"}}}
+      end)
+      entry = %{"allOf" => Enum.map(1..count, &%{"$ref" => "r#{&1}"})}
+      doc = %{"components" => %{"schemas" => Map.put(schemas, "Entry", entry)}}
+      {bundle, cost} = measure_bundle(doc, opts)
+      assert map_size(bundle["$defs"]) == count
+      assert Enum.all?(Map.values(bundle["$defs"]), &match?(%{"$defs" => %{"value" => true}}, &1))
+      cost
+    end
+
+    work.(1)
+    small = work.(100)
+    large = work.(400)
+    assert large < small * 6, "quadrupling pending owners used #{large} vs #{small} reductions"
+  end
+
+  for mode <- [:unchanged, :relocated, :pointer_copy, :pointer_visible] do
+    test "mounting extension anchors shares nested work (#{mode})" do
+      assert_depth_scaling(&owner_chain_work(&1, &2, unquote(mode)))
+    end
+  end
+
+  defp owner_chain_work(count, order, mode) do
+    opts = [entry: "#/components/schemas/Entry", base_uri: "https://e.test/doc.json", loader: &flunk/1]
+    {extra, fragments} = case mode do
+      :unchanged -> {%{}, ["#hit"]}
+      :pointer_visible -> {%{}, ["#hit", "#/x"]}
+      :relocated -> {%{"$ref" => "doc.json"}, ["#hit"]}
+      :pointer_copy -> {%{"default" => %{"$ref" => "doc.json"}}, ["#hit", "#/x/default"]}
+    end
+
+    # Each anchor structurally exposes just the next owner, not its extension.
+    outer = Enum.reduce(count..1//-1, true, fn i, child ->
+      anchor = Map.merge(extra, %{"$anchor" => "hit", "$defs" => %{"N" => child}})
+      %{"$id" => "r#{i}", "x" => anchor}
+    end)
+    # Leave only the last extension hidden so it needs an actual mount.
+    refs = for i <- order.(1..count), fragment <- fragments,
+               not (i == count and fragment == "#/x"), do: %{"$ref" => "r#{i}#{fragment}"}
+    schemas = %{"Outer" => outer, "Entry" => %{"allOf" => refs}}
+    doc = %{"type" => "integer", "components" => %{"schemas" => schemas}}
+    {bundle, cost} = measure_bundle(doc, opts)
+    {raw, defs} = Map.pop(bundle["$defs"], "jsonschex_raw_0")
+    assert raw == if(mode in [:unchanged, :pointer_visible], do: nil, else: %{"type" => "integer"})
+    assert [root] = Map.values(defs)
+    assert true == Enum.reduce(1..count, root, fn i, owner ->
+      assert owner["$id"] == if(i == 1, do: "https://e.test/r1", else: "r#{i}")
+      anchor =
+        if mode == :pointer_visible and i < count do
+          refute Map.has_key?(owner, "$defs")
+          owner["x"]
+        else
+          owner["$defs"]["jsonschex_anchor_1"]
+        end
+
+      case mode do
+        mode when mode in [:unchanged, :pointer_visible] -> :ok
+        :relocated ->
+          assert owner["x"]["$ref"] == "doc.json#/$defs/jsonschex_raw_0"
+          assert anchor["$ref"] == owner["x"]["$ref"]
+        :pointer_copy ->
+          assert owner["x"]["default"] == extra["default"]
+          assert anchor["default"] == extra["default"]
+          assert [copy] = Map.values(Map.drop(owner["x"], ["$anchor", "$defs", "default"]))
+          assert copy == %{"$ref" => "doc.json#/$defs/jsonschex_raw_0"}
+      end
+      anchor["$defs"]["N"]
+    end)
+    cost
+  end
+
+  test "promoting multiple owners scans covered anchor suffixes only once" do
+    opts = [entry: "#/components/schemas/Entry", base_uri: "https://e.test/doc.json", loader: &flunk/1]
+    work = fn count, order ->
+      # Only the deepest definition exposes child.json. It must not be
+      # promoted alongside the two independent owners or lose its own anchor.
+      child = %{"$id" => "child.json", "x" => %{"$dynamicAnchor" => "leaf", "const" => 42}}
+      tree = Enum.reduce(count..1//-1, child, fn i, nested ->
+        %{"$anchor" => "a#{i}", "$defs" => %{"N" => nested}}
+      end)
+      names = for i <- 1..count, do: "one.json#a#{i}"
+      refs = Enum.map(order.(["two.json#b", "child.json#leaf" | names]), &%{"$ref" => &1})
+      schemas = %{
+        "One" => %{"$id" => "one.json", "x" => tree},
+        "Two" => %{"$id" => "two.json", "x" => %{"$anchor" => "b", "type" => "integer"}},
+        "Entry" => %{"allOf" => refs}
+      }
+      doc = %{"components" => %{"schemas" => schemas}}
+      {bundle, cost} = measure_bundle(doc, opts)
+      assert [one, two] = Enum.sort_by(Map.values(bundle["$defs"]), & &1["$id"])
+      assert one["$id"] == "https://e.test/one.json"
+      assert two["$id"] == "https://e.test/two.json"
+      assert [two["x"]] == Map.values(two["$defs"])
+      assert [outer] = Map.values(one["$defs"])
+      mounted = Enum.reduce(1..count, outer, fn i, node ->
+        assert node["$anchor"] == "a#{i}"
+        node["$defs"]["N"]
+      end)
+      assert mounted["$id"] == "child.json"
+      assert [child["x"]] == Map.values(mounted["$defs"])
+      cost
+    end
+
+    assert_depth_scaling(work)
+  end
+
+  for waiter <- [:none, :missing, :retry] do
+    test "nested anchors reuse structural suffixes in either order (waiter: #{waiter})" do
+      waiter = unquote(waiter)
+      work = fn count, order ->
+        tree = Enum.reduce(count..1//-1, true, fn i, child ->
+          %{"$anchor" => "a#{i}", "$defs" => %{"N" => child}}
+        end)
+        refs = for i <- order.(1..count), do: %{"$ref" => "doc.json#a#{i}"}
+        {doc, opts} = nested_anchor_document(tree, refs, waiter)
+        {bundle, cost} = measure_bundle(doc, opts)
+        owner = Map.get(bundle["$defs"], "jsonschex_context_document", bundle)
+        assert [^tree] = for {"jsonschex_anchor_" <> _, node} <- owner["$defs"], do: node
+        cost
+      end
+
+      assert_depth_scaling(work)
+    end
+  end
+
+  defp assert_depth_scaling(work) do
+    # Warm the same code path without rebuilding either measured fixture.
+    work.(2, &Function.identity/1)
+
+    for {direction, order} <- [forward: &Function.identity/1, reverse: &Enum.reverse/1] do
+      small = work.(40, order)
+      large = work.(160, order)
+      assert large < small * 6, "quadrupling depth (#{direction}) used #{large} vs #{small} reductions"
+    end
+  end
+
+  defp nested_anchor_document(tree, refs, :retry) do
+    # Keep #hit waiting throughout the chain on both passes. Only the later
+    # pointer exposes it, and the back edge forces a dynamic scope retry.
+    doc = retry_with_late_anchor(%{"$ref" => "#/examples/0"}, :walk)
+    [hit | rest] = doc["allOf"]
+    doc = doc
+      |> Map.put("$id", "https://e.test/doc.json")
+      |> Map.put("x", tree)
+      |> Map.put("examples", [%{"$id" => "nested", "type" => "integer"}])
+      |> Map.put("allOf", [hit | refs ++ rest])
+
+    {doc, [entry: "#", loader: &flunk/1]}
+  end
+
+  defp nested_anchor_document(tree, refs, waiter) do
+    refs = if waiter == :missing, do: [%{"$ref" => "doc.json#missing"} | refs], else: refs
+    doc = %{"x" => tree, "entry" => %{"$id" => "sub.json", "allOf" => refs}}
+    {doc, [entry: "#/entry", base_uri: "https://e.test/doc.json"]}
+  end
+
   defp late_anchor("draft7"), do: {"definitions", %{"$id" => "#hit"}}
   defp late_anchor("draft2020_12"), do: {"$defs", %{"$anchor" => "hit"}}
 
@@ -825,11 +1005,15 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
     }
   end
 
-  defp reductions(fun) do
+  defp reductions(fun), do: elem(measure(fun), 1)
+
+  defp measure_bundle(doc, opts), do: measure(fn -> JSONSchex.bundle_fragment(doc, opts) end)
+
+  defp measure(fun) do
     {:reductions, before_count} = Process.info(self(), :reductions)
-    {:ok, _} = fun.()
+    {:ok, result} = fun.()
     {:reductions, after_count} = Process.info(self(), :reductions)
-    after_count - before_count
+    {result, after_count - before_count}
   end
 
   defp fallback_document(count) do
@@ -842,10 +1026,5 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
     end)
   end
 
-  defp bundle_reductions(schema) do
-    {:reductions, before_count} = Process.info(self(), :reductions)
-    {:ok, _} = JSONSchex.bundle_fragment(schema, entry: "#")
-    {:reductions, after_count} = Process.info(self(), :reductions)
-    after_count - before_count
-  end
+  defp bundle_reductions(schema), do: elem(measure_bundle(schema, entry: "#"), 1)
 end

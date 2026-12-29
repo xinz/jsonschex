@@ -2,17 +2,17 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   @moduledoc false
 
   alias JSONSchex.Compiler.Fragment
-  alias JSONSchex.Compiler.Fragment.{Layout, ReferenceAddress, ReferenceRewrite}
+  alias JSONSchex.Compiler.Fragment.{Layout, ReferenceAddress, ReferenceRewrite, Storage}
   alias JSONSchex.Draft7.ScopeRules, as: Draft7ScopeRules
   alias JSONSchex.Draft202012.ScopeDependencies
+  alias JSONSchex.Draft202012.ScopeScanner, as: Draft202012ScopeScanner
   alias JSONSchex.{ResourceContext, SchemaTraversal, URIUtil}
   alias JSONSchex.Types.{Error, ErrorContext}
   require SchemaTraversal
 
   # Generated definition keys are storage slots, not reference identities. Resources
-  # retain their identity through `$id` and anchors, and no generated reference
-  # points at these keys. `put_generated_defs/3` may therefore suffix a key to
-  # avoid replacing a caller-owned definition without rewriting any references.
+  # retain their identity through `$id` and anchors, so Storage can suffix a
+  # generated name without rewriting any references.
   @context_definition_key "jsonschex_context_document"
   @external_definition_prefix "jsonschex_external"
   @anchor_definition_prefix "jsonschex_anchor"
@@ -26,17 +26,26 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
               base_aliases: %{},
               resource_roots: %{},
               pointer_roots: %{},
+              foreign_root_refs: %{},
+              crossed_roots: %{},
+              embedded_children: %{},
+              pointer_anchors: %{},
               anchors: %{},
               dynamic_anchors: %{},
               fallback_anchors: %{},
+              fallback_anchor_bases: %{},
               fallback_roots: %{},
               reachable_anchors: %{},
               waiting_anchors: %{},
               # Empty queues keyed by previously awakened URIs, never by caller scope.
               late_anchors: %{},
+              unreplayed_anchors: %{},
               ready_anchors: [],
               # nil during normal DFS; a list while local work takes priority over I/O.
               deferred_loads: nil,
+              pending_owners: %{},
+              owner_order: :gb_sets.empty(),
+              replaying_owner: nil,
               scope_deps: nil,
               visited_refs: %{}
   end
@@ -57,15 +66,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp build(document, entry_schema, base_uri, path, draft, opts) when is_map(entry_schema) do
     layout = layout_for(draft)
+    document = expand_document_fragment(document, base_uri, draft)
     context = entry_resource_context(document, base_uri, path, draft)
-    entry = layout.effective_entry(entry_schema)
+    entry = layout.effective_entry(if path == [], do: document, else: entry_schema)
     defs_owner = layout.definitions_owner(entry, context.resource)
     entry_base = ResourceContext.effective_base(entry, context.inherited_base, draft)
     context = Map.put(context, :entry_base, entry_base)
 
     # Validate the final storage destination before I/O, but discover references
     # against the original document, before any keywords are moved or merged.
-    with :ok <- validate_generated_defs(defs_owner, layout.defs_key()),
+    with :ok <- Storage.validate_defs(defs_owner, layout.defs_key()),
          {:ok, graph} <- discover(document, entry_schema, context, base_uri, path, draft, opts) do
       assemble(document, entry, context, base_uri, path, layout, graph)
     end
@@ -73,19 +83,32 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp assemble(document, entry, context, base_uri, path, layout, graph) do
     reached = reached_bases(graph, context)
+    entry_key = ReferenceAddress.resource_key(context.entry_base, graph.pointer_roots)
+    storage = Storage.index(graph, layout)
+    context = Map.merge(context, %{entry_key: entry_key, storage: storage})
     {relocations, hidden} = layout.plan(document, base_uri, context, entry, graph, reached)
-
-    rewrite = ReferenceRewrite.new(graph, relocations, entry)
-    assembly = %{layout: layout, rewrite: rewrite, entry_slot: ReferenceRewrite.entry_slot(rewrite, context.entry_base)}
     resources = promote_resources(graph, hidden)
+    root_defs? = document != context.resource or map_size(resources) > 0 or map_size(graph.reachable_anchors) > 0
+    storage = Storage.finalize(storage, graph, context, entry, relocations, root_defs?)
+    rewrite = ReferenceRewrite.new(graph, relocations, entry, storage.rewrites, storage.targets)
+
+    assembly = %{
+      layout: layout,
+      rewrite: rewrite,
+      entry_slot: ReferenceRewrite.entry_slot(rewrite, entry_key),
+      graph: graph,
+      storage: storage,
+      required_children: required_children(graph),
+      next_external_index: map_size(resources) + 1
+    }
 
     # Only the assembled tree knows the actual definition keys after collisions
     # and the locations of nested resources inside the context and loaded roots.
     document
-    |> layout.build_root(entry, context, rewrite)
+    |> layout.build_root(entry, %{context | storage: storage}, rewrite)
     |> put_entry_base_uri(context, reached)
     |> put_context_document(document, context, base_uri, assembly, path)
-    |> put_external_resources(resources, assembly)
+    |> put_external_resources(resources, assembly, :initial)
     |> put_reachable_anchors(graph.reachable_anchors, assembly)
   end
 
@@ -97,32 +120,14 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   # A nested entry shares its owner's URI even when the pointer target stayed in place.
   # A standalone qualified fragment must not claim a distinct resource's base.
-  defp put_entry_base_uri(bundle, %{path_in_resource: [_ | _], entry_base: uri}, reached)
+  defp put_entry_base_uri(bundle, %{path_in_resource: [_ | _], entry_base: uri, entry_key: base}, reached)
        when is_binary(uri) and map_size(reached) > 0 do
-    base = URIUtil.base(uri)
     id = if base != "" and reached[base] in [:root, :pointer], do: base, else: uri
     Map.put(bundle, "$id", id)
   end
 
   defp put_entry_base_uri(bundle, %{entry_base: uri}, _reached) when is_binary(uri), do: Map.put(bundle, "$id", uri)
   defp put_entry_base_uri(bundle, _context, _reached), do: Map.delete(bundle, "$id")
-
-  defp validate_generated_defs(bundle, defs_key) when is_map(bundle) do
-    case Map.fetch(bundle, defs_key) do
-      {:ok, defs} when not is_map(defs) ->
-        {:error,
-         Fragment.error(
-           "invalid_defs",
-           defs,
-           "The selected entry resource must contain a map at #{defs_key} when bundling requires generated resources"
-         )}
-
-      _ ->
-        :ok
-    end
-  end
-
-  defp validate_generated_defs(_bundle, _defs_key), do: :ok
 
   defp put_context_document(bundle, document, %{resource: entry_resource}, _base_uri, _assembly, _path)
        when document == entry_resource do
@@ -143,9 +148,10 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       |> ReferenceRewrite.resource(base_uri, rewrite, :document, path)
       |> put_effective_base_uri(base_uri, rewrite.draft)
 
-    base = document_resource_base(context_document, "")
+    base = storage_key(context_document, assembly)
     mounted = layout.mount_resource(context_document, base, rewrite.relocations)
-    put_generated_defs(bundle, %{@context_definition_key => mounted}, layout.defs_key())
+    bundle_base = storage_key(bundle, assembly)
+    Storage.put_defs(assembly.storage, bundle, [bundle_base], %{@context_definition_key => mounted})
   end
 
   defp put_effective_base_uri(document, retrieval_base, draft) when is_map(document) do
@@ -161,10 +167,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp discover(document, entry_schema, context, base_uri, path, draft, opts) do
     state = %State{loader: Keyword.get(opts, :loader), draft: draft}
 
-    state = put_resource_root(state, base_uri, document, base_uri)
+    qualified = qualified_document_id(document, base_uri, draft)
+
+    # When the retrieval URI is also the fragment-free ID, defer that key
+    # until structural declarations have had a chance to claim it.
+    state =
+      if qualified && URIUtil.same_base?(qualified, base_uri),
+        do: state,
+        else: put_resource_root(state, base_uri, document, base_uri)
 
     # Without a root $id, ResourceContext only records named descendants.
-    # Index schema slots, not arbitrary document data or inactive references.
     state =
       if draft == "draft7" and path != [] and not is_binary(document["$id"]) and
            Draft7ScopeRules.schema_candidate?(document) do
@@ -178,14 +190,53 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         index_schema_tree(acc, resource, resource_base)
       end)
 
-    state = index_fallback_anchors(state, document, base_uri, path)
+    state = index_fallback_anchors(state, document, base_uri, :local, path)
 
     if draft == "draft7" do
+      state = index_draft7_document(state, qualified, document, base_uri)
+      state = index_draft7_entry_owner(state, context, document)
       discover_pass(entry_schema, context.inherited_base, nil, state)
     else
       discover_scoped(entry_schema, context.inherited_base, %{state | scope_deps: %ScopeDependencies{}})
     end
   end
+
+  # Only the document's own #name qualifies its retrieval URI. Nested bare
+  # IDs still inherit their enclosing pointer root during discovery and rewrite.
+  defp expand_document_fragment(%{"$id" => "#" <> name} = document, base, "draft7")
+       when name != "" and is_binary(base) and base != "" and not is_map_key(document, "$ref"),
+       do: put_effective_base_uri(document, base, "draft7")
+  defp expand_document_fragment(document, _base, _draft), do: document
+
+  defp qualified_document_id(%{"$id" => id} = doc, parent, "draft7")
+       when is_binary(id) and not is_map_key(doc, "$ref") do
+    if URIUtil.fragment(id), do: ResourceContext.effective_base(doc, parent, "draft7")
+  end
+  defp qualified_document_id(_, _, _), do: nil
+
+  # A qualified document can supply its fragment-free root only if no actual
+  # schema owns that URI. Its local pointers still start at the document.
+  defp index_draft7_document(state, nil, _document, _parent), do: state
+  defp index_draft7_document(state, uri, document, parent) do
+    base = URIUtil.resource_base(uri)
+    if Map.has_key?(state.resource_roots, base) or match?({:schema, _, _}, state.fallback_roots[base]) do
+      put_qualified_root(state, uri, document, parent, nil)
+    else
+      put_resource_root(state, base, document, parent)
+    end
+  end
+
+  # The entry path itself can cross a qualified owner before any $ref does.
+  # The bundle root will expose it, so it needs no separate promotion.
+  defp index_draft7_entry_owner(state, %{path_in_resource: [_ | _], resource: raw} = context, document)
+       when raw !== document do
+    %{entry_base: uri, resource_base: parent} = context
+    case state.anchors[uri] do
+      {^raw, ^parent} -> put_qualified_root(state, uri, raw, parent, nil)
+      _ -> state
+    end
+  end
+  defp index_draft7_entry_owner(state, _context, _document), do: state
 
   defp discover_pass(entry, base, scope, state) do
     late_anchors = state.late_anchors
@@ -204,7 +255,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         graph = %{
           graph
           | visited_refs: %{}, waiting_anchors: graph.late_anchors,
-            ready_anchors: [], deferred_loads: nil
+            unreplayed_anchors: if(map_size(graph.late_anchors) == 0, do: %{}, else: graph.anchors),
+            ready_anchors: [], deferred_loads: nil,
+            pending_owners: %{}, owner_order: :gb_sets.empty(), replaying_owner: nil
         }
         discover_scoped(entry, base, graph)
       {:ok, graph} -> {:ok, %{graph | scope_deps: nil}}
@@ -237,30 +290,45 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp index_schema_tree(state, schema, current_base, source) when is_map(schema) do
     new_base = ResourceContext.effective_base(schema, current_base, state.draft)
+    anchor = anchor_uri(new_base, schema["$anchor"])
+    dynamic = anchor_uri(new_base, schema["$dynamicAnchor"])
 
-    state =
-      case Map.get(schema, "$id") do
-        id when is_binary(id) -> put_resource_root(state, new_base, schema, current_base, source)
-        _ -> state
-      end
-
-    state =
-      ["$anchor", "$dynamicAnchor"]
-      |> Enum.reduce(state, fn keyword, acc ->
-        case Map.get(schema, keyword) do
-          anchor when is_binary(anchor) ->
-            acc
-            |> put_anchor(new_base, anchor, schema, current_base)
-            |> maybe_put_dynamic_anchor(keyword, new_base, anchor)
-
-          _ ->
-            acc
+    # Indexing wakes every name in the subtree, so a new waiter cannot be
+    # waiting on a name already indexed this pass. A retry can mask cached
+    # descendants again; revisit their ancestors once. Pointers always mark roots.
+    if source != :pointer and (anchor != nil or dynamic != nil) and
+         not is_map_key(state.unreplayed_anchors, anchor) and not is_map_key(state.unreplayed_anchors, dynamic) and
+         (anchor == nil or state.anchors[anchor] === {schema, current_base}) and
+         (dynamic == nil or state.anchors[dynamic] === {schema, current_base}) do
+      state
+    else
+      state =
+        case Map.get(schema, "$id") do
+          id when is_binary(id) -> put_resource_root(state, new_base, schema, current_base, source)
+          _ -> state
         end
-      end)
 
-    schema
-    |> SchemaTraversal.metadata_subschemas()
-    |> Enum.reduce(state, fn subschema, acc -> index_schema_tree(acc, subschema, new_base, source) end)
+      state =
+        if source == :pointer and (anchor != nil or dynamic != nil) do
+          names = for uri <- [anchor, dynamic], uri != nil, into: state.pointer_anchors, do: {uri, true}
+          %{state | pointer_anchors: names}
+        else
+          state
+        end
+
+      state = put_anchor(state, anchor, schema, current_base)
+      state =
+        if dynamic do
+          state = put_anchor(state, dynamic, schema, current_base)
+          %{state | dynamic_anchors: Map.put(state.dynamic_anchors, dynamic, schema["$dynamicAnchor"])}
+        else
+          state
+        end
+
+      SchemaTraversal.reduce_scope_subschemas(schema, state, fn child, acc ->
+        index_schema_tree(acc, child, new_base, source)
+      end)
+    end
   end
 
   defp index_schema_tree(state, _schema, _current_base, _source), do: state
@@ -287,54 +355,66 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   # Document candidates never override indexed schema metadata. In Draft 7,
   # an explicit schema slot can supply a missing resource on demand; ordinary
   # document data can only supply a matching named anchor.
-  defp index_fallback_anchors(state, value, base_uri, entry_path \\ nil) do
-    do_index_fallback_anchors(state, value, base_uri, [], :document, entry_path)
+  defp index_fallback_anchors(state, value, base_uri, origin, entry_path \\ nil) do
+    context = %{owner: {value, base_uri}, origin: origin, schema_owner?: false, structural_base: nil}
+    {state, links} = do_index_fallback_anchors({state, []}, value, base_uri, [], :document, entry_path, context)
+
+    # An anchor may occur after its owner's other schema branches. Propagate
+    # hints parent-first only once the whole document's names are known.
+    Enum.reduce(Enum.reverse(links), state, fn {parent, child, evidence}, acc ->
+      if Map.has_key?(acc.fallback_anchor_bases, parent),
+        do: hint_owner(acc, child, evidence),
+        else: acc
+    end)
   end
 
-  defp do_index_fallback_anchors(state, entries, base_uri, path, role, entry_path)
+  defp do_index_fallback_anchors(index, entries, base_uri, path, role, entry_path, context)
        when SchemaTraversal.is_named_map(role, entries, entry_path) do
     child_role = SchemaTraversal.named_child_role(role)
 
-    Enum.reduce(entries, state, fn
+    Enum.reduce(entries, index, fn
       {key, child}, acc when SchemaTraversal.is_traversable_entry(role, child) ->
         rest = SchemaTraversal.child_path(entry_path, key)
-        do_index_fallback_anchors(acc, child, base_uri, [key | path], child_role, rest)
+        do_index_fallback_anchors(acc, child, base_uri, [key | path], child_role, rest, context)
 
       _entry, acc ->
         acc
     end)
   end
 
-  defp do_index_fallback_anchors(state, value, base_uri, path, role, entry_path) when is_map(value) do
+  defp do_index_fallback_anchors({state, _} = index, value, base_uri, path, role, entry_path, context) when is_map(value) do
     role = if entry_path == [], do: :schema, else: role
     {children, base, schema_context?} = fallback_scope(value, role, base_uri, state.draft)
-    state = collect_fallback_anchors(state, value, base_uri, base, path, role)
+    {index, context} = index_fallback_node(index, value, base_uri, base, path, role, context)
 
     # An explicitly selected subtree is indexed independently by walk_reachable/4.
     # The fallback must never open ignored siblings just to reach that entry.
-    Enum.reduce(children, state, fn {key, child}, acc ->
+    Enum.reduce(children, index, fn {key, child}, acc ->
       if schema_context? and SchemaTraversal.instance_annotation?(key, child) do
         acc
       else
         child_role = SchemaTraversal.document_child_role(role, schema_context?, key, child)
         rest = SchemaTraversal.child_path(entry_path, key)
-        do_index_fallback_anchors(acc, child, base, [key | path], child_role, rest)
+        structural? = child_role in [:schema, :schema_map, :dependencies_map] and key != "additionalItems"
+        child_context =
+          if structural? or is_nil(context.structural_base), do: context, else: %{context | structural_base: nil}
+        do_index_fallback_anchors(acc, child, base, [key | path], child_role, rest, child_context)
       end
     end)
   end
 
-  defp do_index_fallback_anchors(state, value, base_uri, path, role, entry_path) when is_list(value) do
+  defp do_index_fallback_anchors(index, value, base_uri, path, role, entry_path, context) when is_list(value) do
     entry_path = SchemaTraversal.list_path(value, entry_path)
 
     value
     |> Enum.with_index()
-    |> Enum.reduce(state, fn {child, index}, acc ->
-      rest = SchemaTraversal.child_path(entry_path, index)
-      do_index_fallback_anchors(acc, child, base_uri, [index | path], role, rest)
+    |> Enum.reduce(index, fn {child, position}, acc ->
+      rest = SchemaTraversal.child_path(entry_path, position)
+      do_index_fallback_anchors(acc, child, base_uri, [position | path], role, rest, context)
     end)
   end
 
-  defp do_index_fallback_anchors(state, _value, _base_uri, _path, _role, _entry_path), do: state
+  defp do_index_fallback_anchors(index, _value, _base_uri, _path, _role, _entry_path, _context), do: index
 
   defp fallback_scope(value, role, base, "draft7") do
     schema? = SchemaTraversal.schema_context?(value, role, "draft7")
@@ -348,17 +428,68 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     {value, next_base, schema?}
   end
 
+  defp index_fallback_node({%State{draft: "draft7"} = state, links}, value, parent, _base, path, role, context) do
+    {{collect_draft7_fallback(state, value, parent, path, role), links}, context}
+  end
+
+  defp index_fallback_node({state, links} = index, value, parent, base, path, role, context) do
+    id = Map.get(value, "$id")
+    anchor = Map.get(value, "$anchor")
+    dynamic = Map.get(value, "$dynamicAnchor")
+    named? = is_binary(anchor) or is_binary(dynamic)
+    resource? =
+      is_binary(id) and URIUtil.base(id) != "" and
+        URIUtil.resource_base(base) != URIUtil.resource_base(parent)
+
+    if named? or resource? do
+      # The declaration site belongs to the owner, not its extension anchor.
+      context =
+        if resource?,
+          do: %{context | owner: {value, parent}, schema_owner?: role == :schema},
+          else: context
+
+      uri = URIUtil.resource_base(base)
+      evidence = {context.origin == :local, context.schema_owner?}
+      context_for_children = %{context | structural_base: uri}
+
+      # Selecting a fallback registers the complete owner, not just the anchor.
+      # Structural children can delay I/O but cannot supply a target by themselves.
+      cond do
+        named? ->
+          state = hint_owner(state, uri, evidence)
+          state = put_fallback_anchor(state, base, anchor, value, path, parent, context.owner)
+          state = put_fallback_anchor(state, base, dynamic, value, path, parent, context.owner)
+          {{state, links}, context_for_children}
+
+        context.structural_base != nil and not is_map_key(state.resource_roots, uri) ->
+          link = {context.structural_base, uri, evidence}
+          {{state, [link | links]}, context_for_children}
+
+        true ->
+          {index, context_for_children}
+      end
+    else
+      {index, context}
+    end
+  end
+
+  defp hint_owner(state, uri, evidence) do
+    # Weaker hints go to the loader first, so a bridge can activate a schema slot.
+    bases = Map.update(state.fallback_anchor_bases, uri, evidence, &max(&1, evidence))
+    %{state | fallback_anchor_bases: bases}
+  end
+
   defp index_fragment_id(state, id, parent, raw, source) do
     {base, fragment} = URIUtil.split_fragment(URIUtil.resolve(parent, id))
 
     cond do
       is_nil(fragment) or URIUtil.pointer_fragment?(fragment) -> state
-      source == :authoritative -> put_anchor(state, base, fragment, raw, parent)
-      true -> put_fallback_anchor(state, base, fragment, raw, source, parent)
+      source == :authoritative -> put_anchor(state, anchor_uri(base, fragment), raw, parent)
+      true -> put_fallback_anchor(state, base, fragment, raw, source, parent, nil)
     end
   end
 
-  defp collect_fallback_anchors(%State{draft: "draft7"} = state, value, base_uri, _base, path, role) do
+  defp collect_draft7_fallback(state, value, base_uri, path, role) do
     case value do
       %{"$ref" => _} -> state
       %{"$id" => id} when is_binary(id) ->
@@ -381,26 +512,18 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
-  defp collect_fallback_anchors(state, value, base_uri, base, path, _role) do
-    ["$anchor", "$dynamicAnchor"]
-    |> Enum.reduce(state, fn keyword, acc ->
-      case Map.get(value, keyword) do
-        anchor when is_binary(anchor) -> put_fallback_anchor(acc, base, anchor, value, path, base_uri)
-        _ -> acc
-      end
-    end)
-  end
 
-  defp put_fallback_anchor(state, base_uri, anchor, schema, path, parent) do
+  defp put_fallback_anchor(state, _base, name, _schema, _path, _parent, _owner) when not is_binary(name), do: state
+
+  defp put_fallback_anchor(state, base_uri, anchor, schema, path, parent, owner) do
     anchor_uri = URIUtil.resolve(base_uri, "#" <> anchor)
-    candidate_path = Enum.reverse(path)
-    candidate = {schema, parent}
+    candidate = {schema, parent, owner}
 
     # A location with both anchor keywords is one candidate; equal schemas at
-    # different locations remain distinct. Keys hash paths, never schema trees.
+    # different locations remain distinct. Reversed paths share ancestor tails.
     candidates =
-      Map.update(state.fallback_anchors, anchor_uri, %{candidate_path => candidate}, fn existing ->
-        Map.put_new(existing, candidate_path, candidate)
+      Map.update(state.fallback_anchors, anchor_uri, %{path => candidate}, fn existing ->
+        Map.put_new(existing, path, candidate)
       end)
 
     wake_anchor(%{state | fallback_anchors: candidates}, anchor_uri)
@@ -412,27 +535,44 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     base = URIUtil.resource_base(uri)
     roots = Map.put_new(state.resource_roots, base, {document, inherited_base})
 
+    # A local declaration makes all pending references to this owner runnable.
+    # Its ordering entry can be skipped later, without rescanning other owners.
+    state =
+      case Map.pop(state.pending_owners, base) do
+        {nil, _} -> state
+        {refs, pending} -> %{state | pending_owners: pending, ready_anchors: refs ++ state.ready_anchors}
+      end
+
     # An explicit 2020-12 pointer exposes the resource even if it was already
     # indexed structurally before its enclosing keyword was displaced.
-    if source == :pointer do
-      %{state | resource_roots: roots, pointer_roots: Map.put(state.pointer_roots, base, base)}
-    else
-      %{state | resource_roots: roots}
+    crossed =
+      cond do
+        source != :crossed -> Map.delete(state.crossed_roots, base)
+        is_map_key(state.resource_roots, base) -> state.crossed_roots
+        true -> Map.put(state.crossed_roots, base, true)
+      end
+
+    state = %{state | resource_roots: roots, crossed_roots: crossed}
+    case source do
+      source when source in [:pointer, :crossed] ->
+        %{state | pointer_roots: Map.put(state.pointer_roots, base, base)}
+
+      {:embedded, owner} when owner != base ->
+        %{state | embedded_children: Map.put_new(state.embedded_children, base, owner)}
+
+      _ -> state
     end
   end
 
-  defp put_anchor(state, base_uri, anchor, schema, inherited_base) do
-    anchor_uri = URIUtil.resolve(base_uri, "#" <> anchor)
-    anchors = Map.put(state.anchors, anchor_uri, {schema, inherited_base})
-    wake_anchor(%{state | anchors: anchors}, anchor_uri)
-  end
+  defp anchor_uri(base, name) when is_binary(name), do: URIUtil.resolve(base, "#" <> name)
+  defp anchor_uri(_base, _name), do: nil
 
-  defp maybe_put_dynamic_anchor(state, "$dynamicAnchor", base_uri, anchor) do
-    anchor_uri = URIUtil.resolve(base_uri, "#" <> anchor)
-    %{state | dynamic_anchors: Map.put(state.dynamic_anchors, anchor_uri, anchor)}
+  defp put_anchor(state, nil, _schema, _inherited_base), do: state
+  defp put_anchor(state, uri, schema, inherited_base) do
+    anchors = Map.put(state.anchors, uri, {schema, inherited_base})
+    unreplayed = Map.delete(state.unreplayed_anchors, uri)
+    wake_anchor(%{state | anchors: anchors, unreplayed_anchors: unreplayed}, uri)
   end
-
-  defp maybe_put_dynamic_anchor(state, _keyword, _base_uri, _anchor), do: state
 
   # Cached ancestors may never be walked again. Resume the original edge, not
   # its caller, and reselect dynamic overrides in the scope that made the read.
@@ -459,7 +599,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp wake_anchor(state, _uri), do: state
 
-  defp resume_anchors(%{ready_anchors: [], deferred_loads: nil} = state, late) when map_size(late) == 0,
+  defp resume_anchors(%{ready_anchors: [], deferred_loads: nil, pending_owners: pending} = state, late)
+       when map_size(late) == 0 and map_size(pending) == 0,
     do: {:ok, state}
 
   # Replay can expose the next anchor in a chain. Drain each wave before
@@ -483,8 +624,45 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
+  # A bridge loaded during discovery can activate a local owner by name. Only
+  # fall back to I/O after exhausting those bridges and their anchor waiters.
+  defp resume_anchors(%{pending_owners: pending} = state, _late) when map_size(pending) > 0 do
+    {base, order} = next_pending_owner(state.owner_order, state.fallback_anchor_bases)
+    {batch, pending} = Map.pop(pending, base, [])
+    state = %{state | pending_owners: pending, owner_order: order, replaying_owner: base}
+
+    with {:ok, state} <- replay_refs(batch, state) do
+      resume_anchors(%{state | replaying_owner: nil}, %{})
+    end
+  end
+
+  # Break ties by resolved URI, never by sibling order. Evidence can only
+  # increase: a later document may declare an already queued ID in a schema
+  # slot. Refresh that key before releasing it, without scanning other owners.
+  defp next_pending_owner(order, bases) do
+    {{queued, base}, rest} = :gb_sets.take_smallest(order)
+    case Map.fetch!(bases, base) do
+      ^queued -> {base, rest}
+      stronger -> next_pending_owner(:gb_sets.add({stronger, base}, rest), bases)
+    end
+  end
+
   defp defer_load(state, kind, uri, scope) do
-    {:ok, %{state | deferred_loads: [{kind, uri, scope} | state.deferred_loads]}}
+    item = {kind, uri, scope}
+    base = URIUtil.resource_base(uri)
+    case Map.fetch(state.fallback_anchor_bases, base) do
+      {:ok, evidence} ->
+        order =
+          if Map.has_key?(state.pending_owners, base),
+            do: state.owner_order,
+            else: :gb_sets.add({evidence, base}, state.owner_order)
+
+        pending = Map.update(state.pending_owners, base, [item], &[item | &1])
+        {:ok, %{state | pending_owners: pending, owner_order: order}}
+
+      :error ->
+        {:ok, %{state | deferred_loads: [item | state.deferred_loads]}}
+    end
   end
 
   defp replay_refs(refs, state) do
@@ -625,7 +803,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       true ->
         case Map.get(state.fallback_anchors, uri) do
           candidates when is_map(candidates) and map_size(candidates) > 0 ->
-            Enum.any?(candidates, fn {_path, {target, _}} ->
+            Enum.any?(candidates, fn {_path, {target, _, _}} ->
               dynamic_anchor_target?(target, anchor)
             end)
 
@@ -645,7 +823,17 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         nil -> visit_target(key, nil, nil, nil, read, state)
       end
     else
-      follow_resolved_ref(URIUtil.resolve(current_base, ref), dynamic_scope, state, read)
+      uri = URIUtil.resolve(current_base, ref)
+      # Record the caller boundary before visit deduplication: a local read of
+      # the same name may already have visited the qualified root.
+      state =
+        if state.draft == "draft7" and uri != current_base and is_map_key(state.pointer_roots, uri) and
+             not is_nil(URIUtil.fragment(uri)) do
+          %{state | foreign_root_refs: Map.put(state.foreign_root_refs, uri, true)}
+        else
+          state
+        end
+      follow_resolved_ref(uri, dynamic_scope, state, read)
     end
   end
 
@@ -736,77 +924,100 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     canonical_uri = canonical_ref_uri(resolved, state)
     {base, fragment} = URIUtil.split_fragment(canonical_uri)
 
-    cond do
-      Map.has_key?(state.external_resources, base) and state.draft != "draft7" ->
-        state
+    if is_nil(fragment) or URIUtil.pointer_fragment?(fragment) do
+      state
+    else
+      # A bare fragment nested under c#tag must be mounted inside that
+      # qualified owner so its local pointers do not start at c.
+      owner =
+        if state.draft == "draft7" and match?(%{"$id" => "#" <> _}, target) and
+             Map.has_key?(state.pointer_roots, target_base),
+          do: target_base,
+          else: base
 
-      is_nil(fragment) or URIUtil.pointer_fragment?(fragment) ->
-        state
+      anchor = %{
+        base: owner,
+        parent: target_base,
+        target: target,
+        depth: fallback_anchor_depth(state.fallback_anchors, canonical_uri)
+      }
 
-      true ->
-        # A bare fragment nested under c#tag must be mounted inside that
-        # qualified owner so its local pointers do not start at c.
-        owner =
-          if state.draft == "draft7" and match?(%{"$id" => "#" <> _}, target) and
-               Map.has_key?(state.pointer_roots, target_base),
-            do: target_base,
-            else: base
-        anchor = %{base: owner, parent: target_base, target: target}
-        %{state | reachable_anchors: Map.put_new(state.reachable_anchors, canonical_uri, anchor)}
+      %{state | reachable_anchors: Map.put_new(state.reachable_anchors, canonical_uri, anchor)}
     end
   end
 
   defp put_reachable_anchor(state, _resolved, _target, _target_base), do: state
 
-  defp reachable_target(resolved, state) do
+  defp fallback_anchor_depth(fallback_anchors, uri) do
+    case Map.get(fallback_anchors, uri) do
+      candidates when is_map(candidates) and map_size(candidates) == 1 ->
+        [{path, _}] = Map.to_list(candidates)
+        length(path)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp reachable_target(resolved, state, lookup \\ :initial) do
     case find_target(resolved, state) do
       {:ok, _, _, _} = found ->
         found
 
-      {:embedded_anchor, base, target, target_base} ->
-        {:ok, target, target_base, register_embedded_owner(state, base)}
-
       {:ambiguous_anchor, anchor_uri, candidate_count} ->
         ambiguous_anchor_error(anchor_uri, candidate_count)
 
-      {nil, base} ->
+      {:embedded_anchor, base, target, target_base, owner} when lookup == :initial ->
+        {:ok, target, target_base, register_embedded_owner(state, base, owner)}
+
+      {nil, base} when lookup == :initial ->
+        # A redirect can change the canonical lookup, but a second miss must
+        # not trigger another load or activate an unrelated fallback owner.
         with {:ok, state} <- resolve_unindexed_resource(base, state) do
-          case find_target(resolved, state) do
-            {:ok, _, _, _} = found ->
-              found
-            {:ambiguous_anchor, anchor_uri, candidate_count} ->
-              ambiguous_anchor_error(anchor_uri, candidate_count)
-            _ ->
-              {:ok, nil, nil, state}
-          end
+          reachable_target(resolved, state, :after_load)
         end
 
-      nil ->
+      _ ->
         {:ok, nil, nil, state}
     end
   end
 
   defp resolve_unindexed_resource(base, state) do
     case Map.get(state.fallback_roots, base) do
-      {:schema, _, _} -> {:ok, register_embedded_owner(state, base)}
-      _ when is_list(state.deferred_loads) -> :defer
-      _ -> load_external_resource(base, state)
+      {:schema, raw, parent} ->
+        {:ok, register_embedded_owner(state, base, {raw, parent})}
+
+      _ when is_list(state.deferred_loads) or
+               (is_map_key(state.fallback_anchor_bases, base) and state.replaying_owner != base) ->
+        :defer
+
+      _ ->
+        load_external_resource(base, state)
     end
   end
 
-  defp register_embedded_owner(state, base) do
+  defp register_embedded_owner(%State{draft: "draft7"} = state, base, nil) do
     case Map.fetch(state.fallback_roots, base) do
-      {:ok, {_kind, raw, parent}} ->
-        # Keep the entire owner so local pointers in the anchor still start
-        # at the resource root, never at a detached copy of the anchor.
-        state = state |> put_resource_root(base, raw, parent) |> index_schema_tree(raw, parent)
-        owner = put_effective_base_uri(raw, parent, "draft7")
-
-        %{state | external_resources: Map.put(state.external_resources, base, owner)}
-
+      {:ok, {_kind, raw, parent}} -> register_embedded_owner(state, base, {raw, parent})
       :error -> state
     end
   end
+
+  defp register_embedded_owner(state, base, {raw, parent}) when is_map(raw) do
+    # Local pointers always start at the complete owner. Only Draft 7 mounts
+    # it immediately; 2020-12 can expose it through a parent anchor instead.
+    source = if state.draft == "draft7", do: :structural, else: {:embedded, base}
+    state = state |> put_resource_root(base, raw, parent) |> index_schema_tree(raw, parent, source)
+
+    if state.draft == "draft7" do
+      owner = put_effective_base_uri(raw, parent, "draft7")
+      %{state | external_resources: Map.put(state.external_resources, base, owner)}
+    else
+      state
+    end
+  end
+
+  defp register_embedded_owner(state, _base, _owner), do: state
 
   defp ambiguous_anchor_error(anchor_uri, candidate_count) do
     {:error,
@@ -825,17 +1036,18 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     effective_base = ReferenceAddress.redirected_base(base, fragment, state.base_aliases, state)
 
     case Map.get(state.resource_roots, effective_base) do
-      nil when state.draft == "draft7" and is_binary(fragment) ->
-        # An opaque document can declare a qualified fragment ID without
-        # declaring a separately loadable resource for the fragment-free URI.
-        case find_anchor(URIUtil.join_fragment(effective_base, fragment), state) do
-          {:ok, target, parent} -> {:embedded_anchor, effective_base, target, parent}
-          nil -> {nil, base}
-          ambiguous -> ambiguous
-        end
-
       nil ->
-        {nil, base}
+        # Draft 7 also checks qualified fragment IDs. In 2020-12 only a named
+        # anchor can activate an owner that is not yet a known resource.
+        if is_binary(fragment) and (state.draft == "draft7" or not URIUtil.pointer_fragment?(fragment)) do
+          case find_anchor(URIUtil.join_fragment(effective_base, fragment), state) do
+            {:ok, target, parent, owner} -> {:embedded_anchor, effective_base, target, parent, owner}
+            nil -> {nil, base}
+            ambiguous -> ambiguous
+          end
+        else
+          {nil, base}
+        end
 
       {resource, inherited_base} ->
         find_resource_target(resource, inherited_base, effective_base, fragment, state)
@@ -855,12 +1067,29 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         :error -> nil
       end
     else
-      case find_anchor(URIUtil.join_fragment(effective_base, fragment), state) do
-        {:ok, target, parent} -> {:ok, target, parent, state}
+      uri = URIUtil.join_fragment(effective_base, fragment)
+      case find_anchor(uri, state) do
+        {:ok, target, parent, _owner} ->
+          state = activate_crossed_owner(state, effective_base, uri, target, parent)
+          {:ok, target, parent, state}
+
         other -> other
       end
     end
   end
+
+  # Selecting a named anchor can complete a crossed owner, even if a pointer
+  # already indexed the anchor itself. Never adopt another document's namesake.
+  defp activate_crossed_owner(%{crossed_roots: crossed} = state, base, uri, target, parent)
+       when is_map_key(crossed, base) do
+    owner = state.resource_roots[base]
+    case find_fallback_anchor(uri, state) do
+      {:ok, ^target, ^parent, ^owner} -> register_embedded_owner(state, base, owner)
+      _ -> state
+    end
+  end
+
+  defp activate_crossed_owner(state, _base, _uri, _target, _parent), do: state
 
   # A pointer may cross an otherwise hidden resource before selecting a leaf.
   # Remember its identity for subsequent references, without indexing siblings.
@@ -886,31 +1115,35 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         else: state
 
     cond do
-      URIUtil.base(id) == "" or URIUtil.same_base?(uri, parent) ->
+      URIUtil.base(id) == "" or ReferenceAddress.same_resource?(uri, parent, state.pointer_roots) ->
         state
       is_nil(fragment) ->
         {state, _} = index_draft7_root(state, id, uri, raw, parent, :pointer)
         state
       true ->
-        # A qualified ID owns local pointers, not the fragment-free URI.
-        %{
-          state
-          | resource_roots: Map.put_new(state.resource_roots, uri, {raw, parent}),
-            pointer_roots: Map.put_new(state.pointer_roots, uri, uri)
-        }
+        put_qualified_root(state, uri, raw, parent, uri)
     end
   end
 
   defp index_crossed_resource(state, raw, parent) do
     base = ResourceContext.effective_base(raw, parent, state.draft)
-    put_resource_root(state, base, raw, parent, :pointer)
+    put_resource_root(state, base, raw, parent, :crossed)
+  end
+
+  # Only crossed owners need promotion; the document already has a slot.
+  defp put_qualified_root(state, uri, raw, parent, promote) do
+    %{
+      state
+      | resource_roots: Map.put_new(state.resource_roots, uri, {raw, parent}),
+        pointer_roots: Map.put_new(state.pointer_roots, uri, promote)
+    }
   end
 
   defp find_anchor(uri, %{waiting_anchors: waiting}) when is_map_key(waiting, uri), do: nil
   defp find_anchor(anchor_uri, state) do
     case Map.get(state.anchors, anchor_uri) do
       nil -> find_fallback_anchor(anchor_uri, state)
-      {target, inherited_base} -> {:ok, target, inherited_base}
+      {target, inherited_base} -> {:ok, target, inherited_base, nil}
     end
   end
 
@@ -920,8 +1153,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         nil
 
       candidates when map_size(candidates) == 1 ->
-        [{target, inherited_base}] = Map.values(candidates)
-        {:ok, target, inherited_base}
+        [{target, inherited_base, owner}] = Map.values(candidates)
+        {:ok, target, inherited_base, owner}
 
       candidates ->
         {:ambiguous_anchor, anchor_uri, map_size(candidates)}
@@ -951,12 +1184,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
           state
           |> put_resource_root(loaded_base, document, loaded_base)
           |> index_schema_tree(document, loaded_base)
-          |> index_fallback_anchors(document, loaded_base)
+          |> index_fallback_anchors(document, loaded_base, :remote)
 
         {:ok, state}
       end
     end
   end
+
+  defp storage_key(%{"$id" => id}, assembly) when is_binary(id),
+    do: ReferenceAddress.resource_key(id, assembly.graph.pointer_roots)
+  defp storage_key(_, _assembly), do: ""
 
   defp document_resource_base(%{"$id" => id}, _fallback_base) when is_binary(id), do: URIUtil.resource_base(id)
   defp document_resource_base(_document, fallback_base), do: URIUtil.resource_base(fallback_base)
@@ -1007,8 +1244,18 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   # Keep the strongest requirement per resource regardless of traversal order:
   # roots need the original rules, pointers need the owner, anchors need only their name.
-  defp reached_bases(graph, _context) do
-    Enum.reduce(graph.visited_refs, %{}, fn {key, _}, acc ->
+  defp reached_bases(graph, context) do
+    # A qualified entry owner can be reached by its exact name as well as #.
+    # A different schema declaring the same anchor must not relocate this root.
+    uri = context.entry_base
+    initial =
+      case graph.reachable_anchors[uri] do
+        %{target: target} when graph.draft == "draft7" and is_map_key(graph.pointer_roots, uri) and
+                              target === context.resource -> %{uri => :root}
+        _ -> %{}
+      end
+
+    Enum.reduce(graph.visited_refs, initial, fn {key, _}, acc ->
       {base, fragment} = ReferenceAddress.visit_address(key)
       base = ReferenceAddress.redirected_base(base, fragment, graph.base_aliases, graph)
 
@@ -1025,6 +1272,22 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
           Map.put_new(acc, base, :anchor)
       end
     end)
+  end
+
+  # A pointer can expose an extension anchor without the siblings discovered
+  # when its owner was activated. Only actual root/pointer reads need a copy;
+  # named references already participate in the anchor promotion plan.
+  defp required_children(%{embedded_children: children, pointer_anchors: anchors})
+       when map_size(children) == 0 or map_size(anchors) == 0, do: %{}
+
+  defp required_children(graph) do
+    for {key, status} <- graph.visited_refs,
+        status != :missing_pointer,
+        {base, fragment} = ReferenceAddress.visit_address(key),
+        owner = graph.embedded_children[base],
+        is_map_key(graph.pointer_roots, owner),
+        is_nil(fragment) or URIUtil.pointer_fragment?(fragment),
+        into: %{}, do: {base, owner}
   end
 
   # Draft 7 cannot discover anchor owners through ignored reference siblings.
@@ -1046,51 +1309,192 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end)
   end
 
-  defp put_external_resources(bundle, resources, _assembly) when map_size(resources) == 0 do
-    bundle
-  end
+  defp put_external_resources(bundle, resources, _assembly, _phase) when map_size(resources) == 0,
+    do: bundle
 
-  defp put_external_resources(bundle, resources, %{layout: layout, rewrite: rewrite}) do
+  defp put_external_resources(bundle, resources, assembly, phase) do
+    # Only late promotions can reintroduce a copy of the relocated entry.
+    {start_index, slot} = case phase do
+      :initial -> {1, nil}
+      :promoted -> {assembly.next_external_index, assembly.entry_slot}
+    end
+
+    bundle_base = storage_key(bundle, assembly)
     external_defs =
       resources
-      |> Enum.sort_by(fn {base, _document} -> base end)
-      |> Enum.with_index(1)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.with_index(start_index)
       |> Map.new(fn {{base, document}, index} ->
-        document =
+        mounted =
           document
-          |> ReferenceRewrite.resource(base, rewrite, :document)
-          |> put_bundle_base_uri(base)
-          |> layout.mount_resource(base, rewrite.relocations)
+          |> mount_external_document(base, assembly)
+          |> share_entry_slot(bundle, bundle_base, slot)
 
-        {"#{@external_definition_prefix}_#{index}", document}
+        {"#{@external_definition_prefix}_#{index}", mounted}
       end)
-
-    put_generated_defs(bundle, external_defs, layout.defs_key())
+    Storage.put_defs(assembly.storage, bundle, [bundle_base], external_defs)
   end
 
-  defp put_reachable_anchors(bundle, anchors, _assembly) when map_size(anchors) == 0, do: {:ok, bundle}
+  defp mount_external_document(document, base, %{layout: layout, rewrite: rewrite}) do
+    document
+    |> ReferenceRewrite.resource(base, rewrite, :document)
+    |> put_bundle_base_uri(base)
+    |> layout.mount_resource(base, rewrite.relocations)
+  end
 
-  defp put_reachable_anchors(bundle, anchors, %{layout: layout} = assembly) do
-    bundle_base = document_resource_base(bundle, "")
-    defs_key = layout.defs_key()
+  defp put_reachable_anchors(bundle, anchors, assembly, allow_promote? \\ true)
+  defp put_reachable_anchors(bundle, anchors, %{required_children: required}, _allow_promote?)
+       when map_size(anchors) == 0 and map_size(required) == 0, do: {:ok, bundle}
 
-    with {:ok, groups} <- layout.anchor_groups(bundle, anchors) do
-      Enum.reduce_while(groups, {:ok, bundle}, fn {path, group}, {:ok, acc} ->
-        route = owner_route(path)
-        owner = if route == [], do: acc, else: get_in(acc, route)
+  defp put_reachable_anchors(bundle, anchors, assembly, allow_promote?) do
+    case assembly.layout.anchor_groups(bundle, anchors, allow_promote?, assembly.required_children) do
+      {:ok, groups} ->
+        with {:ok, bundle, _} <- mount_anchor_groups(bundle, groups, assembly, %{}), do: {:ok, bundle}
 
-        case validate_generated_defs(owner, defs_key) do
-          :ok ->
-            defs = anchor_definitions(group, bundle_base, assembly)
-            mounted = put_generated_defs(owner, defs, defs_key)
-            updated = if route == [], do: mounted, else: put_in(acc, route, mounted)
-            {:cont, {:ok, updated}}
-
-          {:error, _} = error -> {:halt, error}
+      {:mount_then_retry, ready, pending} ->
+        with {:ok, bundle, pending} <- mount_anchor_groups(bundle, ready, assembly, pending) do
+          remaining = for {_, group} <- pending, {uri, anchor} <- group, into: %{}, do: {uri, anchor}
+          put_reachable_anchors(bundle, remaining, assembly, allow_promote?)
         end
-      end)
+
+      {:promote, pending, remaining} ->
+        {bundle, plans} = promote_anchor_owners(bundle, pending, assembly)
+        assembly = Map.put(%{assembly | required_children: %{}}, :anchor_plans, plans)
+        put_reachable_anchors(bundle, remaining, assembly, false)
+
+      {:error, _} = error ->
+        error
     end
   end
+
+
+  defp mount_anchor_groups(bundle, groups, _assembly, pending) when map_size(groups) == 0,
+    do: {:ok, bundle, pending}
+
+  defp mount_anchor_groups(bundle, groups, %{storage: storage} = assembly, pending) do
+    bundle_base = storage_key(bundle, assembly)
+
+    Enum.reduce_while(groups, {:ok, bundle, pending}, fn {path, group}, {:ok, acc, pending} ->
+      route = owner_route(path)
+      owner = if route == [], do: acc, else: get_in(acc, route)
+      bases = group |> Map.values() |> Enum.map(& &1.base)
+      bases = if route == [], do: Enum.uniq([bundle_base | bases]), else: Enum.uniq(bases)
+      base = hd(bases)
+      container = Storage.defs_key(storage, owner, bases)
+
+      with :ok <- Storage.validate_defs(owner, container),
+           defs = anchor_definitions(group, base, assembly),
+           {:ok, defs, pending} <- mount_nested_anchors(defs, base, assembly, pending) do
+        mounted = Storage.put_defs(storage, owner, bases, defs, container)
+        updated = if route == [], do: mounted, else: put_in(acc, route, mounted)
+        {:cont, {:ok, updated, pending}}
+      else
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp mount_nested_anchors(defs, _base, _assembly, pending) when map_size(pending) == 0,
+    do: {:ok, defs, pending}
+
+  # Complete newly exposed owners before inserting their parent, so a deep
+  # chain neither rescans the bundle nor copies the path from its root per link.
+  defp mount_nested_anchors(defs, base, assembly, pending) do
+    fragment = %{"$defs" => defs}
+    {groups, pending} = Layout.Draft202012.nested_anchor_groups(
+      fragment, base, pending, assembly.graph.pointer_anchors
+    )
+
+    with {:ok, mounted, pending} <- mount_anchor_groups(fragment, groups, assembly, pending) do
+      {:ok, mounted["$defs"], pending}
+    end
+  end
+
+  defp promote_anchor_owners(bundle, pending, %{graph: graph} = assembly) do
+    candidates =
+      Enum.reduce(pending, %{}, fn {base, _group}, acc ->
+        case Map.fetch(graph.resource_roots, base) do
+          {:ok, {raw, parent}} when is_map(raw) ->
+            Map.put(acc, base, put_effective_base_uri(raw, parent, graph.draft))
+
+          _ ->
+            acc
+        end
+      end)
+
+    {owners, plans} = plan_anchor_owners(candidates, pending)
+    {put_external_resources(bundle, owners, assembly, :promoted), plans}
+  end
+
+  defp plan_anchor_owners(candidates, _groups) when map_size(candidates) <= 1,
+    do: {candidates, %{}}
+
+  defp plan_anchor_owners(candidates, groups) do
+
+    {edges, plans} =
+      Enum.reduce(candidates, {%{}, %{}}, fn {base, doc}, {edges, plans} ->
+        group = Map.fetch!(groups, base)
+        {scopes, plans} =
+          if map_size(group) == 1 do
+            [anchor] = Map.values(group)
+            {anchor_scope_keys(anchor), plans}
+          else
+            {kept, seen} = anchor_group_plan(group, candidates)
+            {MapSet.to_list(seen), Map.put(plans, base, {map_size(group), kept})}
+          end
+
+        nested = Map.keys(Layout.Draft202012.index_resources(doc))
+        children = for uri <- scopes ++ nested, uri != base, Map.has_key?(candidates, uri), uniq: true, do: uri
+        {Map.put(edges, base, children), plans}
+      end)
+
+    {select_outermost_owners(candidates, edges), plans}
+  end
+
+  defp select_outermost_owners(candidates, edges) do
+    # Reverse finishing order visits each source component before its children,
+    # even when a cycle exposes a lexicographically earlier leaf. Sorted starts
+    # make the representative of each source cycle deterministic.
+    {_, order} = Enum.reduce(Enum.sort(Map.keys(edges)), {edges, []}, &order_owner/2)
+    {roots, _} = Enum.reduce(order, {%{}, edges}, fn base, {roots, unseen} ->
+      if Map.has_key?(unseen, base) do
+        {Map.put(roots, base, candidates[base]), drop_reachable_owners([base], unseen)}
+      else
+        {roots, unseen}
+      end
+    end)
+    roots
+  end
+
+  defp order_owner(base, {edges, order} = acc) do
+    case Map.pop(edges, base) do
+      {nil, _} -> acc
+      {children, edges} ->
+        {edges, order} = Enum.reduce(children, {edges, order}, &order_owner/2)
+        {edges, [base | order]}
+    end
+  end
+
+  defp drop_reachable_owners([], edges), do: edges
+  defp drop_reachable_owners([base | rest], edges) do
+    {children, edges} = Map.pop(edges, base, [])
+    drop_reachable_owners(children ++ rest, edges)
+  end
+
+  defp share_entry_slot(doc, bundle, bundle_base, slot)
+       when is_list(slot) and bundle_base != "" do
+    case Map.get(Layout.Draft202012.index_resources(doc), bundle_base) do
+      [_ | _] = path ->
+        route = owner_route(path)
+        target = get_in(bundle, slot)
+        update_in(doc, route, &Storage.put_slot(&1, slot, target))
+
+      _ ->
+        doc
+    end
+  end
+
+  defp share_entry_slot(doc, _bundle, _bundle_base, _slot), do: doc
 
   defp owner_route(reversed) do
     Enum.reduce(reversed, [], fn
@@ -1099,39 +1503,70 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end)
   end
 
-  defp anchor_definitions(group, bundle_base, %{layout: layout, rewrite: rewrite}) do
+  defp anchor_definitions(group, base, %{layout: layout, rewrite: rewrite} = assembly) do
     group
-    |> Enum.sort_by(fn {uri, _} -> uri end)
+    |> anchors_to_mount(base, assembly)
     |> Enum.with_index(1)
     |> Map.new(fn {{uri, anchor}, index} ->
       target = ReferenceRewrite.rewrite(anchor.target, anchor.parent, rewrite, :schema)
-      {"#{@anchor_definition_prefix}_#{index}", layout.mount_anchor(target, anchor.base, bundle_base, uri)}
+      {"#{@anchor_definition_prefix}_#{index}", layout.mount_anchor(target, uri)}
     end)
   end
 
-  defp put_generated_defs(bundle, generated_defs, defs_key) do
-    Map.update(bundle, defs_key, generated_defs, fn defs ->
-      Enum.reduce(generated_defs, defs, fn {key, schema}, acc ->
-        Map.put(acc, available_generated_key(acc, key), schema)
+  defp anchors_to_mount(group, base, %{layout: Layout.Draft202012} = assembly) when map_size(group) > 1 do
+    # Visibility checks can only remove members of this owner's original group.
+    # If a pointer exposed some of them, plan again for the actual subset.
+    case assembly[:anchor_plans][base] do
+      {size, kept} when size == map_size(group) -> kept
+      _ -> elem(anchor_group_plan(group, %{}), 0)
+    end
+  end
+
+  defp anchors_to_mount(group, _base, _assembly), do: Enum.sort_by(group, fn {uri, _anchor} -> uri end)
+
+  # An outer anchor's structural scan also finds the owners exposed by all
+  # covered descendants. Keep their bases alongside the covered anchor URIs.
+  defp anchor_group_plan(group, candidates) do
+    {with_depth, without_depth} =
+      Enum.split_with(group, fn {_uri, anchor} -> is_integer(anchor.depth) end)
+
+    ordered_without_depth =
+      without_depth
+      |> Enum.map(fn {uri, anchor} ->
+        {uri, anchor, anchor_coverage(uri, anchor, group, candidates)}
       end)
-    end)
+      |> Enum.sort_by(fn {uri, _anchor, scopes} ->
+        {-Enum.count(scopes, &Map.has_key?(group, &1)), uri}
+      end)
+
+    ordered_with_depth =
+      with_depth
+      |> Enum.sort_by(fn {uri, anchor} -> {anchor.depth, uri} end)
+      |> Enum.map(fn {uri, anchor} -> {uri, anchor, nil} end)
+
+    {kept, seen} =
+      Enum.reduce(ordered_with_depth ++ ordered_without_depth, {[], MapSet.new()}, fn
+        {uri, anchor, precomputed}, {kept, seen} = acc ->
+          if MapSet.member?(seen, uri) do
+            acc
+          else
+            scopes = precomputed || anchor_coverage(uri, anchor, group, candidates)
+            {[{uri, anchor} | kept], MapSet.union(seen, scopes)}
+          end
+      end)
+
+    {Enum.reverse(kept), seen}
   end
 
-  defp available_generated_key(defs, key) do
-    if Map.has_key?(defs, key) do
-      available_generated_key(defs, key, 2)
-    else
-      key
-    end
+  defp anchor_coverage(uri, anchor, group, candidates) do
+    anchor
+    |> anchor_scope_keys()
+    |> Enum.filter(&(Map.has_key?(group, &1) or Map.has_key?(candidates, &1)))
+    |> MapSet.new()
+    |> MapSet.put(uri)
   end
 
-  defp available_generated_key(defs, key, suffix) do
-    candidate = "#{key}_#{suffix}"
-
-    if Map.has_key?(defs, candidate) do
-      available_generated_key(defs, key, suffix + 1)
-    else
-      candidate
-    end
+  defp anchor_scope_keys(anchor) do
+    Map.keys(Draft202012ScopeScanner.structural_scopes(anchor.target, anchor.parent))
   end
 end
