@@ -44,13 +44,16 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   # suffix. At a resource boundary enter_resource/3 applies its own routes.
   defp prepare_nested_resources(%{draft: "draft2020_12"} = plan, %{reachable_anchors: anchors} = graph)
        when map_size(anchors) > 1 do
-    depths = Enum.reduce(anchors, %{}, fn
-      {_, %{base: base, depth: depth}}, acc when is_integer(depth) ->
-        Map.update(acc, base, depth, &min(&1, depth))
-      _, acc -> acc
-    end)
+    {depths, shallowest} =
+      Enum.reduce(anchors, {%{}, nil}, fn
+        {_, %{base: base, depth: depth}}, {depths, shallowest} when is_integer(depth) ->
+          depths = Map.update(depths, base, depth, &min(&1, depth))
+          shallowest = if is_nil(shallowest), do: depth, else: min(shallowest, depth)
+          {depths, shallowest}
 
-    shallowest = Enum.min(Map.values(depths), fn -> nil end)
+        _, acc -> acc
+      end)
+
     depths
     |> Enum.reject(fn {_, depth} -> depth == shallowest end)
     |> Enum.sort_by(&elem(&1, 1), :desc)

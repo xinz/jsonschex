@@ -325,9 +325,9 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
           state
         end
 
-      schema
-      |> SchemaTraversal.metadata_subschemas()
-      |> Enum.reduce(state, fn subschema, acc -> index_schema_tree(acc, subschema, new_base, source) end)
+      SchemaTraversal.reduce_scope_subschemas(schema, state, fn child, acc ->
+        index_schema_tree(acc, child, new_base, source)
+      end)
     end
   end
 

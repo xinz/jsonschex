@@ -195,16 +195,6 @@ defmodule JSONSchex.SchemaTraversal do
   def active_subschemas(_schema), do: []
 
   @doc false
-  def metadata_subschemas(schema), do: scope_subschemas(schema)
-
-  @doc false
-  def scope_subschemas(schema) do
-    schema
-    |> reduce_scope_subschemas([], fn subschema, acc -> [subschema | acc] end)
-    |> Enum.reverse()
-  end
-
-  @doc false
   # A three-argument reducer receives (child, relative_path, acc). Keep the
   # ordinary two-argument traversal free of path and array-index allocation.
   def reduce_scope_subschemas(schema, acc, reducer, draft \\ "draft2020_12")

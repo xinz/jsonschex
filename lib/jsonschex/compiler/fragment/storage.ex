@@ -93,7 +93,8 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
 
   defp reserve(storage, field, key, value) do
     Map.update!(storage, field, fn table ->
-      Map.update(table, key, MapSet.new([value]), &MapSet.put(&1, value))
+      set = Map.get(table, key, MapSet.new())
+      Map.put(table, key, MapSet.put(set, value))
     end)
   end
 

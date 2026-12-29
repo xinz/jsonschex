@@ -553,7 +553,8 @@ defmodule JSONSchex.Test.SchemaTraversal do
          }}
       end)
 
-    expected = properties |> Map.values() |> List.last()
+    expected_order = Map.values(properties)
+    expected = List.last(expected_order)
     schema = %{"properties" => properties, "$ref" => target_uri}
 
     reduced =
@@ -564,7 +565,7 @@ defmodule JSONSchex.Test.SchemaTraversal do
         end)
       |> Enum.reverse()
 
-    assert reduced === SchemaTraversal.scope_subschemas(schema)
+    assert reduced === expected_order
 
     {registry, _refs} = ScopeScanner.scan_schema(schema)
     assert Map.fetch!(registry, target_uri) === expected
