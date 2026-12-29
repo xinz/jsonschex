@@ -1383,7 +1383,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       container = Storage.defs_key(storage, owner, bases)
 
       with :ok <- Storage.validate_defs(owner, container),
-           defs = anchor_definitions(group, base, bundle_base, assembly),
+           defs = anchor_definitions(group, base, assembly),
            {:ok, defs, pending} <- mount_nested_anchors(defs, base, assembly, pending) do
         mounted = Storage.put_defs(storage, owner, bases, defs, container)
         updated = if route == [], do: mounted, else: put_in(acc, route, mounted)
@@ -1503,13 +1503,13 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end)
   end
 
-  defp anchor_definitions(group, base, bundle_base, %{layout: layout, rewrite: rewrite} = assembly) do
+  defp anchor_definitions(group, base, %{layout: layout, rewrite: rewrite} = assembly) do
     group
     |> anchors_to_mount(base, assembly)
     |> Enum.with_index(1)
     |> Map.new(fn {{uri, anchor}, index} ->
       target = ReferenceRewrite.rewrite(anchor.target, anchor.parent, rewrite, :schema)
-      {"#{@anchor_definition_prefix}_#{index}", layout.mount_anchor(target, anchor.base, bundle_base, uri)}
+      {"#{@anchor_definition_prefix}_#{index}", layout.mount_anchor(target, uri)}
     end)
   end
 

@@ -15,7 +15,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   }
 
   @spec new(map(), relocations(), map(), map(), map()) :: %__MODULE__{}
-  def new(graph, relocations, entry, missing_rewrites \\ %{}, reserved_targets \\ %{}) do
+  def new(graph, relocations, entry, missing_rewrites, reserved_targets) do
     redirects = Map.reject(graph.base_aliases, fn {base, target} -> base == target end)
 
     plan = %__MODULE__{
@@ -279,7 +279,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     target = ReferenceAddress.redirected_base(base, fragment, plan.redirects, plan)
     pointer =
       fragment
-      |> executable_pointer(target, plan.targets)
+      |> mapped_pointer(target, plan.targets)
       |> transform_pointer(target, plan.relocations, plan.missing_rewrites)
 
     cond do
@@ -301,29 +301,16 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     else
       fragment
       |> relocate_pointer(Map.get(relocations, base))
-      |> rewrite_missing_pointer(base, missing_rewrites)
+      |> mapped_pointer(base, missing_rewrites)
     end
   end
 
-  defp rewrite_missing_pointer(fragment, _base, missing) when map_size(missing) == 0, do: fragment
+  defp mapped_pointer(fragment, _base, mappings) when map_size(mappings) == 0, do: fragment
 
-  defp rewrite_missing_pointer(fragment, base, missing) when is_binary(fragment) do
-    with true <- URIUtil.pointer_fragment?(fragment),
-         {:ok, tokens} <- ExJSONPointer.decode_path("#" <> fragment),
-         {:ok, rewritten} <- Map.fetch(missing, {base, tokens}) do
-      rewritten
-    else
-      _ -> fragment
-    end
-  end
-
-  defp rewrite_missing_pointer(fragment, _base, _missing), do: fragment
-
-  defp executable_pointer(fragment, _base, targets) when map_size(targets) == 0, do: fragment
-  defp executable_pointer(fragment, base, targets) do
+  defp mapped_pointer(fragment, base, mappings) do
     with true <- URIUtil.pointer_fragment?(fragment),
          {:ok, tokens} <- ExJSONPointer.decode_path("#" <> fragment) do
-      Map.get(targets, {base, tokens}, fragment)
+      Map.get(mappings, {base, tokens}, fragment)
     else
       _ -> fragment
     end

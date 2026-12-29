@@ -18,7 +18,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
   def plan(_document, _base, _context, _entry, _graph, reached) when map_size(reached) == 0, do: {%{}, []}
 
   def plan(_document, _base, context, entry, graph, reached) do
-    base = URIUtil.resource_base(context.entry_base)
+    base = context.entry_key
     root? = reached[base] == :root
     keys = displaced_keys(context.resource, entry)
 
@@ -117,7 +117,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
     resource = ReferenceRewrite.resource(context.resource, context.resource_base, rewrite, role, context.path_in_resource)
     entry = ReferenceRewrite.rewrite(entry, context.inherited_base, rewrite, :schema)
 
-    case Map.get(rewrite.relocations, URIUtil.resource_base(context.entry_base)) do
+    case Map.get(rewrite.relocations, context.entry_key) do
       nil ->
         # Without local targets, do not turn inactive document data into a schema.
         resource |> Map.drop(displaced_keys(resource, entry)) |> Map.merge(entry)
@@ -137,7 +137,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
 
   # Never remount a visible anchor. A relocated owner is visible under $defs;
   # embedded resources may also require pointer discovery.
-  def anchor_groups(bundle, anchors, allow_promote? \\ true, required_children \\ %{}) do
+  def anchor_groups(bundle, anchors, allow_promote?, required_children) do
     {visible, pointers} = visible_anchors(bundle, anchors, required_children)
     remaining = Map.reject(anchors, fn {uri, _} -> Map.has_key?(visible, uri) end)
 
@@ -162,7 +162,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
 
   # Anchors are mounted inside their owning resource's $defs, so they inherit
   # its $id and JSON Pointer root without duplicating resource declarations.
-  def mount_anchor(target, _base, _bundle_base, _uri), do: target
+  def mount_anchor(target, _uri), do: target
 
   def index_resources(bundle) do
     base = ResourceContext.effective_base(bundle, nil, "draft2020_12")

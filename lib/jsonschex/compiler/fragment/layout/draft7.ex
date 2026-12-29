@@ -172,7 +172,7 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     %{"$id" => base, "allOf" => [document]}
   end
 
-  def anchor_groups(bundle, anchors, _allow_promote? \\ true, _required_children \\ %{}) do
+  def anchor_groups(bundle, anchors, _allow_promote?, _required_children) do
     index = ResourceIndex.build(bundle)
 
     Enum.reduce_while(anchors, {:ok, %{}}, fn {uri, anchor}, {:ok, groups} = acc ->
@@ -198,8 +198,8 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
 
   # A local fragment now lives inside its owner. A qualified relative ID must
   # not apply the owner's directory a second time at the new location.
-  def mount_anchor(%{"$id" => "#" <> _} = target, _base, _bundle_base, _uri), do: target
-  def mount_anchor(target, _base, _bundle_base, uri), do: Map.put(target, "$id", uri)
+  def mount_anchor(%{"$id" => "#" <> _} = target, _uri), do: target
+  def mount_anchor(target, uri), do: Map.put(target, "$id", uri)
 
   defp relocate(schema, nil), do: schema
 

@@ -14,7 +14,7 @@ defmodule JSONSchex.Compiler.Fragment.PointerRoutes do
 
   # Plan before emitting any caller: a pointer can target a later resource or
   # reach the same instance data through both parent and child resource URIs.
-  def build(graph, redirects, entry, relocated?, reserved_targets \\ %{}) do
+  def build(graph, redirects, entry, relocated?, reserved_targets) do
     initial = %{
       routes: %{}, candidates: %{}, dependents: %{}, changed: [], next: 0,
       entry: entry, draft: graph.draft, redirects: redirects, relocated?: relocated?,

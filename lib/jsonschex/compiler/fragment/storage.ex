@@ -136,11 +136,6 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
           acc
         else
           existing = Map.merge(map_or_empty(owner[container]), map_or_empty(added[container]))
-          existing = case move do
-            %{slot: [^container, slot_key]} -> Map.put(existing, slot_key, true)
-            _ -> existing
-          end
-
           missing_key = available_key(existing, acc.keys[key], "jsonschex_missing")
           rewrite_sources(acc, affected, key, missing_key, moves)
         end
