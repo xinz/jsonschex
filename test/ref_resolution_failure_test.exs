@@ -36,6 +36,43 @@ defmodule JSONSchex.Test.RefResolutionFailure do
         refute_received {:loaded, _}
       end
 
+      test "pointers below a remote boolean root are missing even under not", ctx do
+        rule = ctx.rule
+        data = %{"v" => 1}
+
+        for root <- [true, false],
+            response <- [root, %{document: root, base_uri: @other}],
+            pointer <- ["#/", "#/foo", "#/$defs", "#%2Ffoo", "#/allOf/0"] do
+          opts = [draft: ctx.draft, loader: fn @remote -> {:ok, response} end]
+          ref = %{ctx.keyword => @remote <> pointer}
+          for sub <- [ref, %{"not" => ref}] do
+            doc = %{"properties" => %{"v" => sub}}
+            assert {:ok, schema} = JSONSchex.compile(doc, opts)
+            assert {:error, [%Error{rule: ^rule, path: ["v"], value: 1, context: error}]} =
+                     JSONSchex.validate(schema, data)
+            assert %ErrorContext{contrast: "ref_not_found", input: ^pointer} = error
+            refute JSONSchex.valid?(schema, data)
+          end
+        end
+      end
+
+      test "whole remote boolean schemas and boolean leaves still apply their rules", ctx do
+        for root <- [true, false],
+            {fragment, document} <- [
+              {"", root}, {"#", root}, {"#/", %{"" => root}}, {"#/x-list/0", %{"x-list" => [root]}}
+            ] do
+          ref = %{ctx.keyword => @remote <> fragment}
+          opts = [draft: ctx.draft, loader: fn @remote -> {:ok, document} end]
+          assert {:ok, schema} = JSONSchex.compile(ref, opts)
+          assert JSONSchex.valid?(schema, 1) == root
+          if root do
+            assert :ok = JSONSchex.validate(schema, 1)
+          else
+            assert {:error, [%Error{rule: :boolean_schema}]} = JSONSchex.validate(schema, 1)
+          end
+        end
+      end
+
       test "not still inverts actual matches and mismatches", ctx do
         for target <- [false, %{"const" => 2}, true] do
           doc = %{"definitions" => %{"x" => target}, "not" => %{ctx.keyword => "#/definitions/x"}}

@@ -201,6 +201,31 @@ defmodule JSONSchex.Test.RefResolveSelected do
     assert error.uri == "#/missing"
   end
 
+  test "external boolean roots inline unchanged and missing pointers retain the effective URI" do
+    uri = "https://e.test/ext.json"
+    redirected = "https://e.test/canonical.json"
+
+    for root <- [true, false],
+        {response, base} <- [{root, uri}, {%{document: root, base_uri: redirected}, redirected}] do
+      opts = [select: &select_all_refs/2, loader: fn ^uri -> {:ok, response} end]
+
+      for suffix <- ["", "#"] do
+        assert {:ok, %{"a" => ^root}} = Ref.resolve_selected(%{"a" => %{"$ref" => uri <> suffix}}, opts)
+      end
+
+      for {pointer, reason} <- [
+            {"#/", "not found"}, {"#/foo", "not found"}, {"#%2Ffoo", "not found"},
+            {"#not-a-pointer", "invalid JSON pointer syntax"}
+          ] do
+        ref = uri <> pointer
+        assert {:error, %Ref.Error{kind: :missing_target, path: ["a"], ref: ^ref} = error} =
+                 Ref.resolve_selected(%{"a" => %{"$ref" => ref}}, opts)
+        assert error.uri == base <> pointer
+        assert error.reason == reason
+      end
+    end
+  end
+
   test "loader error returns missing external document error" do
     loader = fn "/api/common.yaml" -> {:error, :not_found} end
     document = %{"a" => %{"$ref" => "./common.yaml#/A"}}
