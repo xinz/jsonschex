@@ -11,7 +11,7 @@
 
 ### Bug Fixes and Improvements
 
-Fix Draft 2020-12 dynamic reference discovery when a JSON Pointer reveals an outer `$dynamicAnchor` after a fallback was selected. Reordering `allOf` could cause valid input to fail with `ref_not_found` or bundling to load the wrong dependency. Recompile affected schemas and regenerate bundles from their original documents.
+Fix Draft 2020-12 dynamic reference discovery when a JSON Pointer reveals an outer `$dynamicAnchor` after a fallback was selected. Reordering `allOf` could cause valid input to fail with `ref_not_found` or bundling to load the wrong dependency. Recompile affected schemas and regenerate bundles from their original documents. ([#88](https://github.com/xinz/jsonschex/pull/88))
 
 Fix Draft 7 `JSONSchex.bundle_fragment/2` so a missing JSON Pointer such as `#/allOf/0` cannot accidentally select a generated wrapper or a newly exposed entry constraint. Previously, standalone bundles could accept invalid input or recurse indefinitely. Regenerate affected bundles from their original documents. ([#87](https://github.com/xinz/jsonschex/pull/87))
 
