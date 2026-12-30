@@ -43,10 +43,13 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     key = context.entry_key
     moves = add_resource(moves, key, context.resource, entry, mode, context.storage)
     moves =
-      if mode == :nested_with_root and is_map_key(graph.foreign_root_refs, key) do
-        put_in(moves, [key, :anchor], root_anchor(graph, key, 0))
-      else
-        moves
+      cond do
+        context.root_alias != nil ->
+          put_in(moves, [key, :anchor], context.root_alias)
+        mode == :nested_with_root and is_map_key(graph.foreign_root_refs, key) ->
+          put_in(moves, [key, :anchor], root_anchor(graph, key, 0))
+        true ->
+          moves
       end
     {moves, displaced_resources(context, entry, moves, reached)}
   end
@@ -155,9 +158,9 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft7 do
     end
   end
 
-  # Another resource cannot address c#tag's private slot as c#/slot. A bare
-  # fragment inherits the bundle's pointer root; allOf prevents Draft 7 from
-  # ignoring $id as a sibling of $ref.
+  # Reuse the original root name when it aliases c, or a generated name
+  # for foreign calls to a private root. A bare fragment keeps the bundle's
+  # pointer root; allOf prevents Draft 7 from ignoring $id next to $ref.
   defp expose_root(bundle, base, %{anchor: name, slot: [slot]}, storage) do
     bridge = %{"$id" => "#" <> name, "allOf" => [%{"$ref" => "#/" <> slot}]}
     Storage.put_defs(storage, bundle, [base], %{name => bridge})
