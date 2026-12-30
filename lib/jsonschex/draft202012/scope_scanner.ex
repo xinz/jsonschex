@@ -29,7 +29,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     {owner, empty} = initial_registry(resource, base_uri, with_resource_contexts: true)
     {selected, _, _} = do_scan_schema(target, base_uri, owner, {empty, nil, []})
     anchors = Enum.reduce(scope_map(selected), %{}, &index_dynamic_anchor/2)
-    pending = active_refs(target, base_uri, {anchors, [], nil}, [])
+    pending = active_refs(target, base_uri, {[], nil}, [])
     root = {URIUtil.resource_base(base_uri), owner, scope}
     {{scopes, contexts}, _} = discover(pending, {selected, anchors}, root)
 
@@ -225,7 +225,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     initial_scopes = scope_map(registry)
 
     anchors = Enum.reduce(initial_scopes, %{}, &index_dynamic_anchor/2)
-    pending = entry_refs(document, base_uri, path, candidates, anchors)
+    pending = entry_refs(document, base_uri, path, candidates)
     if path == :bundle do
       {registry, state} = discover(pending, {registry, anchors}, root, %{pointers: [], seen: %{}, deps: %ScopeDependencies{}})
       {registry, Enum.reverse(state.pointers)}
@@ -264,16 +264,16 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   # A document scan without an entry includes all structural candidates. For
   # compilation only references reachable from the selected schema may opt in.
-  defp entry_refs(_document, _base, nil, candidates, anchors) do
-    for {base, ref, _} <- candidates, do: {base, ref, "$ref", Map.get(anchors, base, %{}), nil}
+  defp entry_refs(_document, _base, nil, candidates) do
+    for {base, ref, _} <- candidates, do: {base, ref, "$ref", [URIUtil.resource_base(base)], nil}
   end
 
-  defp entry_refs(document, base, path, _candidates, anchors) when path in [:schema, :bundle, []],
-    do: active_refs(document, base, {anchors, %{}, nil}, [])
+  defp entry_refs(document, base, path, _candidates) when path in [:schema, :bundle, []],
+    do: active_refs(document, base, {[], nil}, [])
 
-  defp entry_refs(document, base, path, _candidates, anchors) do
+  defp entry_refs(document, base, path, _candidates) do
     case ResourceContext.resolve_path(document, base, path) do
-      {:ok, entry} -> active_refs(entry.target, entry.inherited_base, {anchors, %{}, nil}, [])
+      {:ok, entry} -> active_refs(entry.target, entry.inherited_base, {[], nil}, [])
       :error -> []
     end
   end
@@ -297,8 +297,8 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   defp active_refs(_, _, _, pending), do: pending
 
-  defp active_refs_at_base(schema, base, {anchors, outer, caller}, pending) when is_map(schema) do
-    bindings = enter_bindings(outer, URIUtil.resource_base(base), anchors)
+  defp active_refs_at_base(schema, base, {outer, caller}, pending) when is_map(schema) do
+    bindings = enter_bindings(outer, URIUtil.resource_base(base))
 
     pending =
       for {keyword, ref} <- [{"$ref", schema["$ref"]}, {"$dynamicRef", schema["$dynamicRef"]}],
@@ -307,21 +307,20 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
         acc -> [{base, ref, keyword, bindings, caller} | acc]
       end
 
-    scope = {anchors, bindings, caller}
+    scope = {bindings, caller}
     Enum.reduce(SchemaTraversal.active_subschemas(schema), pending, &active_refs(&1, base, scope, &2))
   end
 
   defp active_refs_at_base(_, _, _, pending), do: pending
 
-  # Normal scans already have a complete anchor index. JIT keeps the resource
-  # path instead, resolving only names actually read against the live registry.
-  defp enter_bindings(bindings, base, anchors) when is_map(bindings),
-    do: Map.merge(Map.get(anchors, base, %{}), bindings)
-  defp enter_bindings([base | _] = path, base, _anchors), do: path
-  defp enter_bindings(path, base, _anchors), do: [base | path]
+  # A pointer can add a binding to an already entered resource. Keep its path,
+  # not an early snapshot of the winners, and project only downstream reads.
+  defp enter_bindings([base | _] = path, base), do: path
+  defp enter_bindings(path, base), do: [base | path]
 
-  defp project_bindings(bindings, names, _anchors, _root) when is_map(bindings), do: Map.take(bindings, names)
-  defp project_bindings(path, names, anchors, {_, _, {lookup, _}}) do
+  defp project_bindings(_path, [], _anchors, _root), do: %{}
+  defp project_bindings(path, names, anchors, {_, _, scope}) do
+    lookup = if scope, do: elem(scope, 0)
     Map.new(names, fn name -> {name, dynamic_base(path, name, anchors, lookup)} end)
   end
 
@@ -331,6 +330,7 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
       if dynamic_anchor?(base, name, anchors, lookup), do: base
   end
 
+  defp dynamic_anchor?(base, name, anchors, nil), do: match?(%{^base => %{^name => _}}, anchors)
   defp dynamic_anchor?(base, name, anchors, lookup) do
     case lookup.(base <> "#" <> name) do
       %{"$dynamicAnchor" => ^name} -> true
@@ -342,24 +342,90 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
 
   # Start with one visit per target. A dynamic read can distinguish paths to
   # its caller and that caller's predecessors, but not unrelated branches.
-  # Replay from the original registry only if a merged path might differ.
-  defp discover(pending, index, root, initial \\ %{seen: %{}, deps: %ScopeDependencies{}}) do
-    {registry, state} = walk(pending, index, root, initial, %{})
+  # Retry from the original registry: a superseded fallback must not publish
+  # its declarations or pointer aliases, even when it was reached first.
+  defp discover(pending, {_, original} = index, root,
+         initial \\ %{seen: %{}, deps: %ScopeDependencies{}}, delays \\ %{}) do
+    state = Map.merge(initial, %{choices: [], delays: delays})
+    {{registry, anchors}, state} = walk(pending, index, root, state, %{})
+    next = if anchors == original, do: delays, else: late_bindings(state.choices, anchors, root, delays)
 
     case ScopeDependencies.refine(state.deps) do
-      {:retry, expanded} -> discover(pending, index, root, %{initial | deps: expanded})
+      {:retry, expanded} -> discover(pending, index, root, %{initial | deps: expanded}, next)
+      :done when map_size(next) > map_size(delays) -> discover(pending, index, root, initial, next)
       :done -> {registry, state}
     end
   end
 
-  defp walk([], {registry, _anchors}, _root, state, _waiting), do: {registry, state}
+  # Only changed reads need a barrier. A caller outside the JIT leaf can
+  # also win, so reselect with the same outer-scope lookup as the first pass.
+  defp late_bindings(choices, anchors, {_, _, scope} = root, delays) do
+    Enum.reduce(choices, delays, fn
+      # A common override is already handled by the downstream read. Only
+      # split callers whose projections actually diverged after the cache hit.
+      {:merged, key, path, previous, projection}, acc ->
+        names = Map.keys(projection)
+        left = project_bindings(path, names, anchors, root)
+        right = project_bindings(previous, names, anchors, root)
+
+        for {name, old} <- projection,
+            left[name] != right[name],
+            {caller, base} <- [{path, left[name]}, {previous, right[name]}],
+            base != nil and base != old,
+            reduce: acc do
+          delays -> Map.put_new(delays, {:merged, key, caller, projection}, base <> "#" <> name)
+        end
+
+      {key, path, winner} = read, acc ->
+        case select_target(key, "$dynamicRef", path, anchors, scope) do
+          {{^winner, _}, _} -> acc
+          {{base, name}, _} -> Map.put_new(acc, read, base <> "#" <> name)
+          :external -> acc
+        end
+    end)
+  end
+
+  defp walk([], index, _root, %{delays: delays} = state, _waiting) when map_size(delays) == 0,
+    do: {index, state}
+
+  defp walk([], index, root, state, waiting) do
+    # A hint is not a declaration. If its source disappeared on replay, fall
+    # back to the live registry once rather than waiting on a dependency cycle.
+    keys = Enum.map(state.delays, fn {_, uri} -> {:late, uri} end)
+    {blocked, waiting} = Map.split(waiting, keys)
+    if map_size(blocked) == 0 do
+      {index, state}
+    else
+      # A blocked visit may itself expose the anchor. Release only the reads
+      # already waiting, not the same-name reads inside the target.
+      {reads, pending} = blocked |> Enum.flat_map(fn {_, items} -> items end) |> Enum.unzip()
+      walk(pending, index, root, %{state | delays: Map.drop(state.delays, reads)}, waiting)
+    end
+  end
 
   defp walk([item | pending], {_, anchors} = index, {_, _, scope} = root, state, waiting) do
     {parent, ref, keyword, bindings, _caller} = item
+    key = reference_key(parent, ref)
 
-    case select_target(reference_key(parent, ref), keyword, bindings, anchors, scope) do
-      :external -> walk(pending, index, root, state, waiting)
-      target -> walk_target(target, item, pending, index, root, state, waiting)
+    case select_target(key, keyword, bindings, anchors, scope) do
+      :external ->
+        walk(pending, index, root, state, waiting)
+
+      {{winner, name}, name} = target when is_binary(name) ->
+        read = {key, bindings, winner}
+
+        case state.delays do
+          %{^read => uri} ->
+            waiting = Map.update(waiting, {:late, uri}, [{read, item}], &[{read, item} | &1])
+            walk(pending, index, root, state, waiting)
+
+          _ ->
+            state = %{state | choices: [read | state.choices]}
+            walk_target(target, item, pending, index, root, state, waiting)
+        end
+
+      target ->
+        walk_target(target, item, pending, index, root, state, waiting)
     end
   end
 
@@ -370,11 +436,17 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     uri = if URIUtil.pointer_fragment?(fragment), do: base, else: URIUtil.join_fragment(base, fragment)
     visits = Map.get(state.seen, key, %{})
     scope = project_bindings(bindings, ScopeDependencies.names(state.deps, key), anchors, root)
+    merged = {:merged, key, bindings, scope}
+    delayed = if map_size(scope) > 0 and map_size(state.delays) > 0, do: Map.get(state.delays, merged)
 
     cond do
+      delayed ->
+        waiting = Map.update(waiting, {:late, delayed}, [{merged, item}], &[{merged, item} | &1])
+        walk(pending, index, root, state, waiting)
+
       previous = Map.get(visits, scope) ->
-        deps = if previous == bindings, do: state.deps, else: ScopeDependencies.merged(state.deps, key)
-        walk(pending, index, root, %{state | deps: deps}, waiting)
+        state = merge_visit(state, previous, merged)
+        walk(pending, index, root, state, waiting)
 
       owner = pointer_owner(uri, root, registry) ->
         {extra, target, target_base} = scan_target(owner, base, fragment, registry, root)
@@ -390,11 +462,12 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
         {pending, waiting, anchors} =
           Enum.reduce(scope_map(extra), {pending, waiting, anchors}, fn {id, _} = entry, {queue, blocked, anchors} ->
             {ready, blocked} = Map.pop(blocked, id, [])
+            {late, blocked} = Map.pop(blocked, {:late, id}, [])
             anchors = if Map.has_key?(scopes, id), do: anchors, else: index_dynamic_anchor(entry, anchors)
-            {ready ++ queue, blocked, anchors}
+            {Enum.map(late, &elem(&1, 1)) ++ ready ++ queue, blocked, anchors}
           end)
 
-        pending = active_refs_at_base(target, target_base, {anchors, bindings, key}, pending)
+        pending = active_refs_at_base(target, target_base, {bindings, key}, pending)
         seen = Map.put(state.seen, key, Map.put(visits, scope, bindings))
         walk(pending, {merge_scopes(registry, extra), anchors}, root, %{state | seen: seen}, waiting)
 
@@ -405,30 +478,30 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
     end
   end
 
+  defp merge_visit(state, path, {:merged, _, path, _}), do: state
+  defp merge_visit(state, previous, {:merged, key, path, scope}) do
+    # Either caller can acquire the late override. If the first one changes,
+    # it must not occupy the fallback's visit key while waiting on replay.
+    choices =
+      if map_size(scope) == 0,
+        do: state.choices,
+        else: [{:merged, key, path, previous, scope} | state.choices]
+
+    %{state | deps: ScopeDependencies.merged(state.deps, key), choices: choices}
+  end
+
   # A dynamic override is eligible only after its static target resolves to
   # the same dynamic anchor, never for a pointer or an ordinary $anchor.
-  defp select_target({base, name} = key, "$dynamicRef", bindings, anchors, {lookup, outer})
-       when is_binary(name) do
+  defp select_target({base, name} = key, "$dynamicRef", bindings, anchors, scope) when is_binary(name) do
+    {lookup, outer} = scope || {nil, nil}
+
     if dynamic_anchor?(base, name, anchors, lookup) do
-      case outer.(name, anchors) do
-        :external ->
-          :external
-
-        override when is_list(bindings) ->
-          {{override || dynamic_base(bindings, name, anchors, lookup) || base, name}, name}
-
-        override when is_map(bindings) ->
-          {{override || Map.get(bindings, name, base), name}, name}
+      case outer && outer.(name, anchors) do
+        :external -> :external
+        override -> {{override || dynamic_base(bindings, name, anchors, lookup) || base, name}, name}
       end
     else
       {key, nil}
-    end
-  end
-
-  defp select_target({base, name} = key, "$dynamicRef", bindings, anchors, nil) when is_binary(name) do
-    case anchors do
-      %{^base => %{^name => _}} -> {{Map.get(bindings, name, base), name}, name}
-      _ -> {key, nil}
     end
   end
 
