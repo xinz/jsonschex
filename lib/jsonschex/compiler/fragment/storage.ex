@@ -56,7 +56,7 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
         |> reserve_target_slot(owner, tail, missing)
         |> reserve(:keys, {owner, nil}, first)
 
-      if first in ["$defs", "definitions"] do
+      if may_expose_missing_target?(first, owner, graph) do
         # Remember the original address as well: an entry merge may expose a
         # previously missing descendant even if no generated key collides.
         storage = reserve(storage, :container_sources, {owner, first}, {base, tokens, suffix})
@@ -72,6 +72,13 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
       _ -> storage
     end
   end
+
+  # An existing allOf moves with its original targets, including JSON null.
+  # Only an absent allOf can be supplied by the entry or a Draft 7 wrapper.
+  defp may_expose_missing_target?("allOf", owner, %{draft: "draft7", resource_roots: roots}),
+    do: not match?({%{"allOf" => _}, _}, roots[owner])
+
+  defp may_expose_missing_target?(key, _owner, _graph), do: key in ["$defs", "definitions"]
 
   defp reserve_target_slot(storage, base, tail, {raw, ["jsonschex_target_" <> _ = key | _] = rest}) do
     # Match PointerRoutes.literal_target's array indices without normalizing
@@ -110,11 +117,15 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
 
     Enum.reduce(storage.container_sources, %{storage | container_sources: %{}}, fn
       {{base, container} = key, sources}, acc ->
-        # Only the entry and boolean wrappers can introduce user-addressable
-        # children. Generated slots already avoid every reserved first key.
+        # Probe the wrapper before rewriting references. For a nested entry
+        # it is the entry, not the displaced resource, that supplies allOf.
         {owner, added} =
           case owner_schema(base, entry_base, context, graph) do
             bool when is_boolean(bool) -> {%{}, storage.layout.mount_resource(bool, base, moves)}
+            raw when container == "allOf" ->
+              owner = map_or_empty(raw)
+              schema = if base == entry_base, do: entry, else: owner
+              {owner, storage.layout.mount_resource(schema, base, %{})}
             raw when base == entry_base -> {raw, entry}
             raw -> {map_or_empty(raw), %{}}
           end
@@ -122,7 +133,8 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
         visible = Map.merge(definitions(owner), definitions(added))
         move = Map.get(moves, base)
         exposed? =
-          Map.has_key?(visible, container) or match?(%{slot: [^container, _]}, move) or
+          Map.has_key?(added, container) or Map.has_key?(visible, container) or
+            match?(%{slot: [^container, _]}, move) or
             (MapSet.member?(owners, base) and defs_key(storage, visible, [base]) == container)
 
         affected = Enum.filter(sources, fn
@@ -135,6 +147,7 @@ defmodule JSONSchex.Compiler.Fragment.Storage do
         if affected == [] do
           acc
         else
+          # A non-numeric key also guarantees a miss in an allOf array.
           existing = Map.merge(map_or_empty(owner[container]), map_or_empty(added[container]))
           missing_key = available_key(existing, acc.keys[key], "jsonschex_missing")
           rewrite_sources(acc, affected, key, missing_key, moves)
