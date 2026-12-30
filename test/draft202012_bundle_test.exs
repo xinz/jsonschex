@@ -1147,7 +1147,264 @@ defmodule JSONSchex.Test.Draft202012Bundle do
     end
   end
 
+  describe "sibling order after remote resource discovery" do
+    for source <- [:redirect, :root_id, :embedded_id, :pointer] do
+      test "#{source} discovery does not advance a later sibling ahead of its provider" do
+        owner = %{"p1" => true, "p2" => %{"$ref" => "dep"}}
+        named = Map.put(owner, "$id", "canonical")
+
+        {extra, first} =
+          case unquote(source) do
+            :redirect -> {%{}, %{document: owner, base_uri: "https://e.test/canonical"}}
+            :root_id -> {%{}, named}
+            :embedded_id -> {%{}, %{"p1" => true, "$defs" => %{"sub" => named}}}
+            :pointer -> {%{"x" => named}, %{"p1" => %{"$ref" => "doc#/x/p1"}}}
+          end
+
+        doc = sibling_doc("other", extra)
+        provider = %{"$id" => "dep", "const" => 42}
+        decoy = %{document: %{"const" => 0}, base_uri: "https://e.test/decoy"}
+
+        for conflict <- [%{}, %{"dep" => {:ok, decoy}}] do
+          replies = Map.merge(conflict, %{"alias" => {:ok, first}, "other" => {:ok, provider}})
+          assert_standalone(doc, [{42, :ok}, {0, [:const, :const]}], sibling_opts(replies))
+          assert_load_order(["alias", "other"])
+        end
+      end
+    end
+
+    test "a later pointer uses the redirected document's transitive dependency, not a decoy" do
+      remote = %{"p1" => true, "p2" => %{"$ref" => "dep#/leaf"}}
+      other = %{"leaf" => %{"$ref" => "leaf_dep"}}
+      opts = sibling_opts(%{
+        "alias" => {:ok, %{document: remote, base_uri: "https://e.test/canonical"}},
+        "other" => {:ok, %{document: other, base_uri: "https://e.test/dep"}},
+        "dep" => {:ok, %{"const" => 0}},
+        "leaf_dep" => {:ok, %{"const" => 42}}
+      })
+
+      assert_standalone(sibling_doc("other"), [{42, :ok}, {0, {:const, [], 42}}], opts)
+      assert_load_order(["alias", "other", "leaf_dep"])
+    end
+
+    test "the middle sibling's error wins over a later dependency" do
+      remote = %{"p1" => true, "p2" => %{"$ref" => "third"}}
+      opts = sibling_opts(%{
+        "alias" => {:ok, %{document: remote, base_uri: "https://e.test/canonical"}},
+        "bad" => {:error, :bad_fail},
+        "third" => {:error, :third_fail}
+      })
+
+      assert {:error, error} = JSONSchex.bundle_fragment(sibling_doc("bad"), opts)
+      assert %{contrast: "load_remote", input: "https://e.test/bad", error_detail: :bad_fail} = error.context
+      assert_load_order(["alias", "bad"])
+    end
+
+    test "dependencies of redirected pointers keep their depth-first sibling positions" do
+      remote = %{"p1" => %{"$ref" => "c"}, "p2" => %{"$ref" => "d"}}
+      opts = sibling_opts(%{
+        "alias" => {:ok, %{document: remote, base_uri: "https://e.test/canonical"}},
+        "b" => {:ok, true}, "c" => {:ok, true}, "d" => {:ok, true}
+      })
+
+      assert_standalone(sibling_doc("b"), [{42, :ok}], opts)
+      assert_load_order(["alias", "c", "b", "d"])
+    end
+  end
+
+  describe "fallback anchors discovered by earlier remote siblings" do
+    for {ref, anchor} <- [{"$ref", "$anchor"}, {"$dynamicRef", "$dynamicAnchor"}] do
+      test "#{ref} activates its newly discovered owner before a later canonical reference" do
+        hit = %{unquote(anchor) => "hit", "$ref" => "alias"}
+        carrier = %{"x-ext" => %{"$id" => "outer", "x" => hit, "other" => %{"minimum" => 1}}}
+        redirect = %{document: %{"const" => 42}, base_uri: "https://e.test/canonical"}
+        decoy = %{document: %{"const" => 0}, base_uri: "https://e.test/decoy"}
+
+        for replies <- [
+              %{"alias" => {:ok, redirect}},
+              %{"alias" => {:ok, %{"$id" => "canonical", "const" => 42}}, "canonical" => {:ok, decoy}}
+            ],
+            earlier <- [[], [%{"$ref" => "outer#/other"}]] do
+          refs = [%{unquote(ref) => "outer#hit"}, %{"$ref" => "canonical"}]
+          doc = %{"allOf" => [%{"$ref" => "r1"} | earlier ++ refs]}
+          opts = sibling_opts(Map.put(replies, "r1", {:ok, carrier}))
+          errors = if earlier == [], do: [:const, :const], else: [:minimum, :const, :const]
+
+          assert_standalone(doc, [{42, :ok}, {0, errors}], opts)
+          assert_load_order(["r1", "alias"])
+        end
+      end
+    end
+
+    test "empty and pointer-shaped names cannot trigger repeated local replay" do
+      bounded_validation(fn ->
+        for fragment <- ["", "/leaf", "%2Fleaf"] do
+          outer = %{"$id" => "outer", "x" => %{"$anchor" => fragment}}
+          opts = sibling_opts(%{"r1" => {:ok, %{"x-ext" => outer}}, "outer" => {:error, :rejected}})
+          doc = %{"allOf" => [%{"$ref" => "r1"}, %{"$ref" => "outer#" <> fragment}]}
+
+          assert {:error, error} = JSONSchex.bundle_fragment(doc, opts)
+          assert %{contrast: "load_remote", input: "https://e.test/outer", error_detail: :rejected} = error.context
+          assert_load_order(["r1", "outer"])
+        end
+      end)
+    end
+
+    test "an ambiguous newly discovered anchor fails before the next sibling loads" do
+      outer = %{"$id" => "outer", "x" => %{"$anchor" => "hit"}, "y" => %{"$anchor" => "hit"}}
+      opts = sibling_opts(%{"r1" => {:ok, %{"x-ext" => outer}}})
+      doc = %{"allOf" => Enum.map(["r1", "outer#hit", "later"], &%{"$ref" => &1})}
+
+      assert {:error, error} = JSONSchex.bundle_fragment(doc, opts)
+      assert %{contrast: "ambiguous_anchor", input: "https://e.test/outer#hit"} = error.context
+      assert_load_order(["r1"])
+    end
+  end
+
   describe "pending owner activation and loading order" do
+    test "only the earlier edge of a hinted owner wakes when a bridge exposes it" do
+      # The first canonical pointer has already yielded to the bridge. The
+      # second still has a position after b, even though both share an owner.
+      hint = %{"x" => %{"$id" => "canonical", "$anchor" => "unused"}}
+      doc = Map.update!(sibling_doc("b", hint), "allOf", &[%{"$ref" => "canonical#/early"} | &1])
+      remote = %{"p1" => true, "early" => %{"$ref" => "c"}, "p2" => %{"$ref" => "d"}}
+      opts = sibling_opts(%{
+        "alias" => {:ok, %{document: remote, base_uri: "https://e.test/canonical"}},
+        "b" => {:ok, true}, "c" => {:ok, %{"const" => 42}}, "d" => {:ok, true}
+      })
+
+      assert_standalone(doc, [{42, :ok}, {0, :const}], opts)
+      assert_load_order(["alias", "c", "b", "d"])
+    end
+
+    test "a reachable pointer exposes an unanchored resource before any loader can claim it" do
+      parent = self()
+      pointer = %{"$ref" => "#/x-ext/outer/leaf"}
+      sibling = %{"$ref" => "outer.json#/other"}
+      outer = %{"$id" => "outer.json", "leaf" => true, "other" => %{"const" => 42}}
+      conflict = %{"other" => %{"const" => 0}}
+
+      redirect = %{document: conflict, base_uri: "https://e.test/redirect"}
+
+      for refs <- [[pointer, sibling], [sibling, pointer]],
+          reply <- [nil, {:error, :rejected}, {:ok, conflict}, {:ok, redirect}] do
+        tag = make_ref()
+        loader = fn uri ->
+          send(parent, {tag, uri})
+          reply
+        end
+
+        doc = %{"x-ext" => %{"outer" => outer}, "entry" => %{"allOf" => refs}}
+        opts = if reply, do: [base_uri: @base, loader: loader], else: [base_uri: @base]
+        bundle = assert_bundle(doc, "#/entry", [{42, :ok}, {0, {:const, [], 42}}], opts)
+        refute_received {^tag, _}
+        refute Enum.any?(Map.keys(bundle["$defs"] || %{}), &String.starts_with?(&1, "jsonschex_external_"))
+      end
+    end
+
+    test "pointer activation works through bridges, nested IDs and schema containers" do
+      outer = %{
+        "$id" => "outer.json",
+        "const" => 42,
+        "other" => %{"const" => 42},
+        "inner" => %{"$id" => "inner.json", "leaf" => true, "other" => %{"const" => 42}}
+      }
+
+      for {data, path} <- [
+            {%{"ext" => outer}, "#/ext"},
+            {%{"$defs" => %{"A" => outer}}, "#/$defs/A"},
+            {%{"components" => %{"schemas" => %{"A" => outer}}}, "#/components/schemas/A"}
+          ],
+          {pointer, ref} <- [
+            {path, %{"$ref" => "outer.json#/other"}},
+            {"#/bridge", %{"$ref" => "outer.json"}},
+            {"#/bridge", %{"$dynamicRef" => "inner.json#/other"}}
+          ],
+          refs = [ref, %{"$ref" => pointer}],
+          order <- [refs, Enum.reverse(refs)] do
+        doc = Map.merge(data, %{
+          "bridge" => %{"$ref" => path <> "/inner/leaf"},
+          "entry" => %{"allOf" => order}
+        })
+
+        errors = if pointer == path, do: [:const, :const], else: :const
+        assert_bundle(doc, "#/entry", [{42, :ok}, {0, errors}], base_uri: @base, loader: &flunk/1)
+      end
+    end
+
+    test "a pointer wakes every waiting edge and can in turn expose another resource" do
+      doc = %{
+        "a" => %{"$id" => "a", "leaf" => true, "bridge" => %{"$ref" => "doc#/b/leaf"}},
+        "b" => %{"$id" => "b", "leaf" => true, "low" => %{"minimum" => 1}, "high" => %{"maximum" => 3}},
+        "entry" => %{"allOf" => [
+          %{"$ref" => "b#/low"}, %{"$dynamicRef" => "b#/high"},
+          %{"$ref" => "a#/bridge"}, %{"$ref" => "#/a/leaf"}
+        ]}
+      }
+
+      assert_bundle(doc, "#/entry", [{0, :minimum}, {2, :ok}, {4, :maximum}], base_uri: @base, loader: &flunk/1)
+    end
+
+    test "inactive, missing and non-schema pointers do not suppress loader errors" do
+      outer = %{"$id" => "outer.json", "leaf" => true, "text" => "not a schema"}
+      remote = %{"$ref" => "outer.json"}
+
+      for {location, extra} <- [
+            {"default", %{}},
+            {"x", %{"$defs" => %{"unused" => %{"$ref" => "#/x/leaf"}}}},
+            {"x", %{"$ref" => "#/x/missing"}},
+            {"x", %{"$ref" => "#/x/text"}}
+          ] do
+        doc = %{"type" => "integer", location => outer, "entry" => %{"allOf" => [remote, extra]}}
+        loader = fn uri ->
+          send(self(), {:load, uri})
+          {:error, :rejected}
+        end
+
+        assert {:error, error} = JSONSchex.bundle_fragment(doc, entry: "#/entry", base_uri: @base, loader: loader)
+        assert %{contrast: "load_remote", input: "https://e.test/outer.json", error_detail: :rejected} = error.context
+        assert_received {:load, "https://e.test/outer.json"}
+        refute_received {:load, _}
+      end
+    end
+
+    test "ordinary loads preserve dependency and sibling order across redirects" do
+      loader = fn
+        "https://e.test/bridge" -> {:ok, %{"$ref" => "alias"}}
+        "https://e.test/parts" -> {:ok, %{"first" => true, "last" => %{"$ref" => "canonical#/leaf"}}}
+        "https://e.test/alias" ->
+          send(self(), :loaded_alias)
+          {:ok, %{document: %{"leaf" => %{"const" => 42}}, base_uri: "https://e.test/canonical"}}
+        uri -> flunk("Unexpected load: #{uri}")
+      end
+
+      for refs <- [
+            ["bridge", "canonical#/leaf"],
+            ["bridge", "canonical#/leaf", "alias"],
+            ["parts#/first", "alias", "parts#/last"]
+          ] do
+        doc = %{"allOf" => Enum.map(refs, &%{"$ref" => &1})}
+        assert_standalone(doc, [{42, :ok}, {0, :const}], entry: "#", base_uri: @base, loader: loader)
+        assert_received :loaded_alias
+        refute_received :loaded_alias
+      end
+    end
+
+    test "unused IDs do not reorder a retrieval URI behind its redirect target" do
+      doc = %{
+        "x-example" => %{"$id" => "alias", "const" => 0},
+        "entry" => %{"allOf" => [%{"$ref" => "alias"}, %{"$ref" => "canonical#/leaf"}]}
+      }
+      loader = fn uri ->
+        send(self(), {:load, uri})
+        {:ok, %{document: %{"leaf" => %{"const" => 42}}, base_uri: "https://e.test/canonical"}}
+      end
+
+      assert_standalone(doc, [{42, :ok}, {0, :const}], entry: "#/entry", base_uri: @base, loader: loader)
+      assert_received {:load, "https://e.test/alias"}
+      refute_received {:load, _}
+    end
+
     test "non-structural embedded resource discovery is independent of reference traversal order" do
       other = %{
         "$id" => "other.json",
@@ -1445,6 +1702,44 @@ defmodule JSONSchex.Test.Draft202012Bundle do
 
     test "replaying an activated owner can activate a pending pointer's local owner" do
       assert_local_cascade(%{}, ["b.json#/leaf", "a.json#/leaf", "a.json#ahit"])
+    end
+
+    test "a dynamic retry exposes an unanchored owner through the recursive override's pointer" do
+      # The back edge merges both visits to shared before the first slot read.
+      # Only the retry follows the override and exposes outer to the waiting ref.
+      shared = %{
+        "$id" => "shared",
+        "allOf" => [
+          %{"properties" => %{"next" => %{"$ref" => "branch"}}},
+          %{"properties" => %{"value" => %{"$dynamicRef" => "base#slot"}}}
+        ]
+      }
+      branch = %{
+        "$id" => "branch",
+        "$ref" => "shared",
+        "$defs" => %{"override" => %{"$dynamicAnchor" => "slot", "$ref" => "doc#/x/leaf"}}
+      }
+      doc = %{
+        "$id" => @base,
+        "allOf" => [%{"$ref" => "outer#/other"}, %{"$ref" => "shared"}],
+        "$defs" => %{
+          "shared" => shared,
+          "branch" => branch,
+          "base" => %{"$id" => "base", "$dynamicAnchor" => "slot", "const" => 1}
+        },
+        "x" => %{
+          "$id" => "outer",
+          "leaf" => %{"const" => 2},
+          "other" => %{"properties" => %{"local" => %{"const" => 42}}}
+        }
+      }
+
+      cases = [
+        {%{"local" => 42, "value" => 1, "next" => %{"value" => 2}}, :ok},
+        {%{"local" => 0}, {:const, ["local"], 42}},
+        {%{"next" => %{"value" => 1}}, {:const, ["value", "next"], 2}}
+      ]
+      assert_bundle(doc, "#", cases, loader: &flunk/1)
     end
 
     test "a dynamic retry during pending replay preserves other local candidates" do
@@ -1770,6 +2065,29 @@ defmodule JSONSchex.Test.Draft202012Bundle do
     refute Enum.any?(Map.keys(bundle), &String.starts_with?(&1, "jsonschex_raw_"))
   end
 
+  defp sibling_doc(middle, extra \\ %{}) do
+    refs = Enum.map(["alias#/p1", middle, "canonical#/p2"], &%{"$ref" => &1})
+    Map.put(extra, "allOf", refs)
+  end
+
+  defp sibling_opts(replies) do
+    loader = fn "https://e.test/" <> name ->
+      send(self(), {:load, name})
+      Map.get(replies, name, {:error, {:unexpected, name}})
+    end
+
+    [entry: "#", base_uri: @base, loader: loader]
+  end
+
+  defp assert_load_order(names) do
+    for name <- names do
+      assert_received {:load, next}
+      assert next == name
+    end
+
+    refute_received {:load, _}
+  end
+
   defp assert_bundle(doc, entry, cases, opts \\ []) do
     opts = [entry: entry, draft: "draft2020_12"] ++ opts
     assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
@@ -1806,6 +2124,10 @@ defmodule JSONSchex.Test.Draft202012Bundle do
   # A different resolution failure must not make a missing-pointer regression pass.
   defp assert_result(result, {rule, path}) when rule in [:ref, :dynamicRef] do
     assert {:error, [%{rule: ^rule, path: ^path, context: %{contrast: "ref_not_found"}}]} = result
+  end
+
+  defp assert_result(result, {rule, path, contrast}) do
+    assert {:error, [%{rule: ^rule, path: ^path, context: %{contrast: ^contrast}}]} = result
   end
 
   defp assert_result(result, {rule, path}) do
