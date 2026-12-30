@@ -11,6 +11,8 @@
 
 ### Bug Fixes and Improvements
 
+Require `ex_json_pointer` `~> 0.11` to fix `FunctionClauseError` when a non-empty JSON Pointer targets a child of a boolean schema. Validation now reports a missing reference even under `not`. `JSONSchex.compile_fragment/2` and `JSONSchex.bundle_fragment/2` return `entry_not_found` for such entries, and `JSONSchex.Ref.resolve_selected/2` returns `:missing_target`. ([#86](https://github.com/xinz/jsonschex/pull/86))
+
 Fix `JSONSchex.bundle_fragment/2` in Draft 7 when a nested entry refers to the document root or an intermediate ancestor by its fragment name. The standalone bundle now applies the referenced schema's constraints instead of recursively re-entering the selected entry. Regenerate affected bundles from their original documents. ([#84](https://github.com/xinz/jsonschex/pull/84))
 
 Fix `JSONSchex.bundle_fragment/2` in Draft 2020-12 to resolve reachable local JSON Pointers before calling `:loader` for an embedded resource. Previously, reference order could cause bundling to fail or substitute a remote schema with different constraints. Regenerate affected bundles from their original documents. ([#83](https://github.com/xinz/jsonschex/pull/83))

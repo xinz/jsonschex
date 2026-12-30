@@ -2515,6 +2515,24 @@ defmodule JSONSchex.Test.CompileFragment do
     end
   end
 
+  test "boolean documents accept root entries but have no pointer children" do
+    for draft <- ["draft7", "draft2020_12"], root <- [true, false] do
+      for entry <- ["", "#"] do
+        opts = [draft: draft, entry: entry]
+        assert {:ok, ^root} = JSONSchex.bundle_fragment(root, opts)
+        assert {:ok, schema} = JSONSchex.compile_fragment(root, opts)
+        assert JSONSchex.valid?(schema, 1) == root
+      end
+
+      for entry <- ["#/", "#/foo", "/foo", "#%2Ffoo"],
+          resolve <- [&JSONSchex.compile_fragment/2, &JSONSchex.bundle_fragment/2] do
+        assert {:error, %JSONSchex.Types.Error{rule: :compile_fragment, path: [], context: context}} =
+                 resolve.(root, draft: draft, entry: entry)
+        assert %{contrast: "entry_not_found", input: ^entry, error_detail: "not found"} = context
+      end
+    end
+  end
+
   test "formats compile_fragment entry-not-found errors" do
     assert {:error, error} = JSONSchex.compile_fragment(%{}, entry: "#/missing")
 
