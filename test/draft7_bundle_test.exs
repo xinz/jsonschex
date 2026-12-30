@@ -1924,6 +1924,107 @@ defmodule JSONSchex.Test.Draft7Bundle do
              JSONSchex.bundle_fragment(put_in(doc, ~w(entry $ref), "remote"), opts)
   end
 
+  describe "missing pointers into generated allOf wrappers" do
+    test "a root or nested entry cannot select its own generated reference" do
+      for pointer <- ["#/allOf/0", "#%2FallOf%2F0", "#/allOf/00", "#/allOf/-1"] do
+        ref = %{"$ref" => pointer}
+        for {doc, path} <- [
+              {ref, "#"},
+              {%{"entry" => ref}, "#/entry"},
+              {%{"entry" => %{"allOf" => [ref]}}, "#/entry"}
+            ] do
+          opts = [entry: path, draft: "draft7", loader: &flunk/1]
+          assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+          assert_missing_pointer(doc, opts, bundle)
+        end
+      end
+    end
+
+    test "a remote root cannot select its own generated reference after a redirect" do
+      loader = fn @base -> {:ok, %{document: %{"$ref" => "#/allOf/0"}, base_uri: "https://cdn.test/doc"}} end
+      opts = [entry: "#", draft: "draft7", loader: loader]
+      doc = %{"$ref" => @base}
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert_missing_pointer(doc, opts, bundle)
+    end
+
+    test "boolean and reference wrappers preserve missing targets with and without not" do
+      for value <- [true, false],
+          remote <- [value, %{"$ref" => "#/leaf", "leaf" => value}],
+          response <- [remote, %{document: remote, base_uri: "https://cdn.test/doc"}],
+          pointer <- ["#/allOf/0", "#%2FallOf%2F0", "#/allOf/-1", "#/allOf/00"] do
+        opts = [entry: "#", draft: "draft7", loader: fn @base -> {:ok, response} end]
+        ref = %{"$ref" => @base <> pointer}
+        for sub <- [ref, %{"not" => ref}] do
+          doc = %{"properties" => %{"v" => sub}}
+          for compiled <- compile_both(doc, opts) do
+            bounded_validation(fn ->
+              assert {:error, [%{rule: :ref, path: ["v"], context: %{contrast: "ref_not_found"}}]} =
+                       JSONSchex.validate(compiled, %{"v" => 1})
+              refute JSONSchex.valid?(compiled, %{"v" => 1})
+            end)
+          end
+        end
+      end
+    end
+
+    test "a missing external pointer does not shadow a real local allOf target or change a literal" do
+      literal = %{"$ref" => @base <> "#/allOf/0"}
+      doc = %{
+        "default" => literal,
+        "allOf" => [%{"const" => 1}],
+        "entry" => %{"properties" => %{
+          "local" => %{"$ref" => "#/allOf/0"},
+          "remote" => %{"$ref" => "#/default"}
+        }}
+      }
+      opts = [entry: "#/entry", draft: "draft7", loader: fn @base -> {:ok, true} end]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert bundle["jsonschex_raw_0"]["default"] === literal
+
+      for compiled <- compile_both(doc, opts) do
+        bounded_validation(fn ->
+          assert :ok = JSONSchex.validate(compiled, %{"local" => 1})
+          assert {:error, [%{rule: :const, path: ["local"]}]} = JSONSchex.validate(compiled, %{"local" => 2})
+          assert {:error, [%{rule: :ref, path: ["remote"], context: %{contrast: "ref_not_found"}}]} =
+                   JSONSchex.validate(compiled, %{"remote" => 1})
+          refute JSONSchex.valid?(compiled, %{"remote" => 1})
+        end)
+      end
+    end
+
+    test "a present null target remains an invalid schema rather than a missing pointer" do
+      doc = %{"$ref" => "#/allOf/0", "allOf" => [nil]}
+      for compiled <- compile_both(doc, entry: "#", draft: "draft7") do
+        bounded_validation(fn ->
+          assert {:error, [%{rule: :ref, path: [], context: %{contrast: "invalid_schema"}}]} =
+                   JSONSchex.validate(compiled, 1)
+          refute JSONSchex.valid?(compiled, 1)
+        end)
+      end
+    end
+
+    test "only paths exposed by the wrapper need rewriting" do
+      opts = [entry: "#", draft: "draft7", loader: &flunk/1]
+      for pointer <- ["#/allOf", "#/allOf/0/$ref"] do
+        doc = %{"$ref" => pointer}
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert_missing_pointer(doc, opts, bundle)
+      end
+
+      for pointer <- ["#/allOf/1", "#/allOf/0/child", "#/allOf/0/jsonschex_missing"] do
+        doc = %{"$ref" => pointer}
+        assert {:ok, %{"allOf" => [%{"$ref" => ^pointer}]} = bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert_missing_pointer(doc, opts, bundle)
+      end
+
+      for pointer <- ["#/allOf/0", "#%2FallOf%2F0", "#/allOf/-1"] do
+        doc = %{"$ref" => pointer, "allOf" => [%{"const" => 1}]}
+        for compiled <- compile_both(doc, opts), do: bounded_validation(fn -> assert_values(compiled) end)
+      end
+    end
+  end
+
   test "external booleans keep their identity without replacing caller definitions" do
     reserved = %{"const" => "caller"}
     doc = %{"entry" => %{"$ref" => "r"}, "definitions" => %{"jsonschex_external_1" => reserved}}
