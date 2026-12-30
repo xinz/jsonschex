@@ -45,10 +45,14 @@ defmodule JSONSchex.Compiler.Cache do
     end)
 
     index = Enum.reduce(schema.defs, index, fn {_key, child}, acc -> index_schema(child, acc) end)
-    Enum.reduce(schema.rules, index, &index_rule/2)
+    index_rules(schema.rules, index)
   end
 
   defp index_schema(_schema, index), do: index
+
+  # A scalar block contains no child schema slots.
+  defp index_rules({tag, _}, index) when tag in [:scalar_list, :scalar_tuple], do: index
+  defp index_rules(rules, index), do: Enum.reduce(rules, index, &index_rule/2)
 
   # Visit only compiler-owned schema slots, never arbitrary enum/const data or
   # raw documents. Unrecognized future rule shapes safely miss reuse.

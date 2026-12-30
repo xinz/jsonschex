@@ -20,7 +20,7 @@ defmodule JSONSchex.Validator do
 
   alias JSONSchex.Types.{Error, Rule, Schema, ValidationContext}
 
-  alias JSONSchex.Validator.{Pattern, Reference, Rules}
+  alias JSONSchex.Validator.{Pattern, Reference, Rules, Scalar}
 
   @empty_mapset MapSet.new()
 
@@ -183,6 +183,13 @@ defmodule JSONSchex.Validator do
       ) do
     ctx = {path, evaluated, context}
     run_two_rules(rule1, rule2, data, path, context, evaluated, ctx)
+  end
+
+  # No scalar assertion reads or changes resource context. Parent and reference
+  # entry points still own the scope and pass the ordinary path and annotations.
+  def validate_entry(%Schema{rules: {tag, _} = block}, data, path, _context, evaluated)
+      when tag in [:scalar_list, :scalar_tuple] do
+    Scalar.run(block, data, path, evaluated)
   end
 
   def validate_entry(

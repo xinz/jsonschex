@@ -13,8 +13,13 @@ defmodule JSONSchex.Types do
     `dynamic_anchor` retains the selected node's own `$dynamicAnchor` name,
     independently of its owning resource.
     """
+    @type scalar_instruction ::
+            {:type, String.t()}
+            | {:minimum | :maximum | :exclusiveMinimum | :exclusiveMaximum, number()}
+    @type scalar_block :: {:scalar_list, [scalar_instruction()]} | {:scalar_tuple, tuple()}
+
     @type t :: %__MODULE__{
-            rules: list(JSONSchex.Types.Rule.t()),
+            rules: list(JSONSchex.Types.Rule.t()) | scalar_block(),
             defs: map() | nil,
             local_refs: map(),
             dynamic_anchor: String.t() | nil,

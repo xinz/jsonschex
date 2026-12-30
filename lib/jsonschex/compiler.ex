@@ -103,7 +103,8 @@ defmodule JSONSchex.Compiler do
         loader: loader,
         format_assertion: format_assertion,
         content_assertion: content_assertion,
-        draft: draft
+        draft: draft,
+        scalar_rules: Keyword.get(opts, :_scalar_rules)
       }
 
       compile_root_with_draft(raw_schema, context_document, init_base, scope_mode, ctx)
@@ -470,7 +471,7 @@ defmodule JSONSchex.Compiler do
 
       {:ok,
        %Schema{
-         rules: rules,
+         rules: pack_scalar_rules(rules, ctx),
          defs: compiled_defs,
          local_refs: local_refs,
          source_id: base,
@@ -481,6 +482,37 @@ defmodule JSONSchex.Compiler do
          content_assertion: ctx.content_assertion,
          draft: ctx.draft
        }}
+    end
+  end
+
+  # Selection works on effective rules, after the same keyword validation and
+  # ordering as the legacy compiler. Mixed nodes materialize legacy rules only
+  # for scalar operands already emitted; no keyword is compiled twice.
+  defp pack_scalar_rules([_ | _] = rules, %{scalar_rules: mode}) when mode in [:list, :tuple] do
+    if Enum.all?(rules, &is_tuple/1) do
+      case mode do
+        :list -> {:scalar_list, rules}
+        :tuple -> {:scalar_tuple, List.to_tuple(rules)}
+      end
+    else
+      restore_legacy_rules(rules)
+    end
+  end
+
+  defp pack_scalar_rules(rules, _ctx), do: rules
+
+  defp restore_legacy_rules(rules), do: restore_compact_rules(rules) || rules
+
+  # Return nil for an unchanged suffix so generic nodes do not copy their list.
+  defp restore_compact_rules([]), do: nil
+
+  defp restore_compact_rules([{opcode, operand} | rest]),
+    do: [%Rule{name: opcode, params: operand} | restore_legacy_rules(rest)]
+
+  defp restore_compact_rules([rule | rest]) do
+    case restore_compact_rules(rest) do
+      nil -> nil
+      restored -> [rule | restored]
     end
   end
 
@@ -777,6 +809,10 @@ defmodule JSONSchex.Compiler do
 
   defp compile_keyword({"$dynamicAnchor", _}, _, _base, _vocabs, _ctx), do: {:ok, nil}
 
+  defp compile_keyword({"type", "integer"}, _, _base, _vocabs, %{scalar_rules: mode})
+       when mode in [:list, :tuple],
+       do: {:ok, {:type, "integer"}}
+
   defp compile_keyword({"type", t}, _, _base, _vocabs, _ctx)
        when is_binary(t) and is_valid_types?(t) do
     {:ok, %Rule{name: :type, params: t}}
@@ -819,17 +855,20 @@ defmodule JSONSchex.Compiler do
      }}
   end
 
-  defp compile_keyword({"minimum", m}, _, _base, _vocabs, _ctx),
-    do: {:ok, %Rule{name: :minimum, params: m}}
+  # Both representations share the numeric operand check above.
+  for {keyword, opcode} <- [
+        {"minimum", :minimum},
+        {"maximum", :maximum},
+        {"exclusiveMinimum", :exclusiveMinimum},
+        {"exclusiveMaximum", :exclusiveMaximum}
+      ] do
+    defp compile_keyword({unquote(keyword), m}, _, _base, _vocabs, %{scalar_rules: mode})
+         when mode in [:list, :tuple],
+         do: {:ok, {unquote(opcode), m}}
 
-  defp compile_keyword({"maximum", m}, _, _base, _vocabs, _ctx),
-    do: {:ok, %Rule{name: :maximum, params: m}}
-
-  defp compile_keyword({"exclusiveMinimum", m}, _, _base, _vocabs, _ctx),
-    do: {:ok, %Rule{name: :exclusiveMinimum, params: m}}
-
-  defp compile_keyword({"exclusiveMaximum", m}, _, _base, _vocabs, _ctx),
-    do: {:ok, %Rule{name: :exclusiveMaximum, params: m}}
+    defp compile_keyword({unquote(keyword), m}, _, _base, _vocabs, _ctx),
+      do: {:ok, %Rule{name: unquote(opcode), params: m}}
+  end
 
   # "multipleOf" — value must be a strictly positive number
   defp compile_keyword({"multipleOf", m}, _, _base, _vocabs, _ctx)

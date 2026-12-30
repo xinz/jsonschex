@@ -94,7 +94,7 @@ end
 openapi =
   Path.join(__DIR__, "priv/openapi_spec_schema.json")
   |> File.read!()
-  |> Jason.decode!()
+  |> JSON.decode!()
   |> Map.fetch!("schema")
 
 ordinary = %{
