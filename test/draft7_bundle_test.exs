@@ -23,6 +23,198 @@ defmodule JSONSchex.Test.Draft7Bundle do
     end
   end
 
+  describe "qualified document root aliases" do
+    for ref <- ["#tag", @base <> "#tag", "remote.json"] do
+      test "a nested entry reaches the original document through #{ref}" do
+        name = @base <> "#tag"
+        loader = fn "https://e.test/remote.json" -> {:ok, %{"allOf" => [%{"$ref" => name}]}} end
+        doc = %{"$id" => name, "type" => "integer", "entry" => %{"$ref" => unquote(ref)}}
+
+        for compiled <- compile_both(doc, entry: "#/entry", draft: "draft7", loader: loader) do
+          bounded_validation(fn ->
+            assert :ok = JSONSchex.validate(compiled, 1)
+            assert JSONSchex.valid?(compiled, 1)
+            assert {:error, [%{rule: :type, path: []}]} = JSONSchex.validate(compiled, "bad")
+            refute JSONSchex.valid?(compiled, "bad")
+          end)
+        end
+      end
+    end
+
+    test "a root name and fragment-free references share one relocated set of rules in either order" do
+      name = @base <> "#tag"
+      for ref <- ["#", @base, "#/leaf", @base <> "#/leaf", @base <> "#/allOf/0"],
+          refs <- [[ref], [name, ref], [ref, name]] do
+        doc = %{
+          "$id" => name,
+          "leaf" => %{"const" => 1},
+          "allOf" => [%{"$ref" => "#/leaf"}],
+          "entry" => %{"allOf" => Enum.map(refs, &%{"$ref" => &1})}
+        }
+
+        for compiled <- compile_both(doc, @opts) do
+          bounded_validation(fn ->
+            assert :ok = JSONSchex.validate(compiled, 1)
+            assert JSONSchex.valid?(compiled, 1)
+            assert {:error, errors} = JSONSchex.validate(compiled, 2)
+            assert length(errors) == length(refs)
+            assert Enum.all?(errors, &match?(%{rule: :const, path: [], context: %{contrast: 1}}, &1))
+            refute JSONSchex.valid?(compiled, 2)
+          end)
+        end
+      end
+    end
+
+    test "an unconstrained named root remains distinct even when no keywords move" do
+      named = %{"$ref" => "#tag"}
+      for {entry, extra} <- [{named, %{}}, {%{"$ref" => "#/default"}, %{"default" => named}}] do
+        doc = Map.merge(extra, %{"$id" => @base <> "#tag", "entry" => entry})
+        for compiled <- compile_both(doc, @opts) do
+          bounded_validation(fn ->
+            assert :ok = JSONSchex.validate(compiled, 1)
+            assert JSONSchex.valid?(compiled, 1)
+          end)
+        end
+
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+        assert bundle["jsonschex_raw_0"] == extra
+      end
+    end
+
+    test "a bare or relative root name uses the document's pointer base" do
+      for {id, base, expected} <- [
+            {"#tag", nil, nil},
+            {"#tag", @base, @base},
+            {"dir/child.json#tag", nil, "dir/child.json"},
+            {"child.json#tag", @base, "https://e.test/child.json"},
+            {@base <> "#tag", "https://e.test/retrieval", @base}
+          ] do
+        doc = %{"$id" => id, "entry" => %{"$ref" => "#tag"}, "const" => 1}
+        opts = [entry: "#/entry", draft: "draft7", base_uri: base, loader: &flunk/1]
+        for compiled <- compile_both(doc, opts), do: bounded_validation(fn -> assert_values(compiled) end)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert bundle["$id"] == expected
+      end
+    end
+
+    test "the alias bridges to the reserved slot without copying the document or replacing definitions" do
+      literal = %{"$ref" => "#tag"}
+      doc = %{
+        "$id" => @base <> "#tag",
+        "definitions" => %{"tag" => false, "child" => %{"$id" => "child", "const" => 1}},
+        "allOf" => [%{"$ref" => "child"}],
+        "default" => literal,
+        "entry" => %{"properties" => %{
+          "value" => literal,
+          "raw" => %{"$ref" => "#/jsonschex_raw_0"},
+          "missing" => %{"$ref" => "#/definitions/tag_2"}
+        }}
+      }
+
+      for compiled <- compile_both(doc, @opts) do
+        bounded_validation(fn ->
+          assert :ok = JSONSchex.validate(compiled, %{"value" => 1})
+          assert {:error, [%{rule: :const, path: ["value"]}]} = JSONSchex.validate(compiled, %{"value" => 2})
+          for key <- ["raw", "missing"] do
+            assert {:error, [%{rule: :ref, path: [^key], context: %{contrast: "ref_not_found"}}]} =
+                     JSONSchex.validate(compiled, %{key => 1})
+            refute JSONSchex.valid?(compiled, %{key => 1})
+          end
+        end)
+      end
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      assert bundle["$id"] == @base
+      assert Map.take(bundle["definitions"], ["tag", "child"]) == doc["definitions"]
+      assert [bridge] = Map.values(Map.drop(bundle["definitions"], ["tag", "child"]))
+      assert bridge == %{"$id" => "#tag", "allOf" => [%{"$ref" => "#/jsonschex_raw_1"}]}
+      assert bundle["jsonschex_raw_1"]["default"] == literal
+    end
+
+    test "an inherited fragment name still selects the intermediate ancestor" do
+      opts = [entry: "#/wrap/entry", draft: "draft7", loader: &flunk/1]
+      for id <- [@base, @base <> "#tag"] do
+        doc = %{
+          "$id" => id,
+          "wrap" => %{"$id" => "#wrap", "const" => 1, "entry" => %{"$ref" => "#wrap"}}
+        }
+
+        for compiled <- compile_both(doc, opts), do: bounded_validation(fn -> assert_values(compiled) end)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert bundle["$id"] == @base
+      end
+    end
+
+    test "a different ancestor or entry fragment does not force a copy of the named root" do
+      opts = [entry: "#/wrap/entry", draft: "draft7", loader: &flunk/1]
+      ref = %{"$ref" => "#tag"}
+      for wrap <- [
+            %{"$id" => "#wrap", "entry" => ref},
+            %{"entry" => %{"$id" => "#entry_tag", "allOf" => [ref]}}
+          ] do
+        doc = %{
+          "$id" => @base <> "#tag",
+          "allOf" => [%{"$ref" => "#/leaf"}],
+          "leaf" => %{"const" => 1},
+          "wrap" => wrap
+        }
+
+        for compiled <- compile_both(doc, opts), do: bounded_validation(fn -> assert_values(compiled) end)
+        assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+        assert [bridge] = Map.values(bundle["definitions"])
+        assert bridge == %{"$id" => "#tag", "allOf" => [%{"$ref" => "#/jsonschex_raw_0"}]}
+      end
+    end
+
+    test "the ancestor and the original root remain independently reachable by name" do
+      entry = %{"properties" => %{"a" => %{"$ref" => "#wrap"}, "b" => %{"$ref" => "#tag"}}}
+      for id <- [@base <> "#tag", "#tag"] do
+        doc = %{
+          "$id" => id,
+          "const" => 1,
+          "wrap" => %{"$id" => "#wrap", "const" => 2, "entry" => entry}
+        }
+
+        for compiled <- compile_both(doc, entry: "#/wrap/entry", draft: "draft7", loader: &flunk/1) do
+          bounded_validation(fn ->
+            assert :ok = JSONSchex.validate(compiled, %{"a" => 2, "b" => 1})
+            for {key, expected} <- [{"a", 2}, {"b", 1}] do
+              assert {:error, [%{rule: :const, path: [^key], context: %{contrast: ^expected}}]} =
+                       JSONSchex.validate(compiled, %{key => 0})
+              refute JSONSchex.valid?(compiled, %{key => 0})
+            end
+          end)
+        end
+      end
+    end
+
+    test "a nested entry keeps its own name for recursion into a child instance" do
+      entry = %{"$id" => "#entry", "required" => ["v"], "properties" => %{"next" => %{"$ref" => "#entry"}}}
+      doc = %{"$id" => @base <> "#tag", "entry" => entry}
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+      assert bundle["$id"] == @base <> "#entry"
+
+      for compiled <- compile_both(doc, @opts) do
+        bounded_validation(fn ->
+          assert JSONSchex.valid?(compiled, %{"v" => 1, "next" => %{"v" => 2}})
+          assert {:error, [%{rule: :required, path: ["next"]}]} =
+                   JSONSchex.validate(compiled, %{"v" => 1, "next" => %{}})
+        end)
+      end
+    end
+
+    test "a matching child anchor is not the document's original root" do
+      doc = %{
+        "$id" => @base <> "#tag",
+        "const" => 2,
+        "definitions" => %{"child" => %{"$id" => "#tag", "const" => 1}},
+        "entry" => %{"$ref" => "#tag"}
+      }
+
+      for compiled <- compile_both(doc, @opts), do: bounded_validation(fn -> assert_values(compiled) end)
+    end
+  end
+
   describe "references to the selected entry's original resource root" do
     test "constraints apply to the referenced child, not to the entry" do
       opts = [entry: "#/definitions/E", draft: "draft7"]

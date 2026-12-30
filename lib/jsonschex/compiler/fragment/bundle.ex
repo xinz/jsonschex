@@ -86,10 +86,11 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   end
 
   defp assemble(document, entry, context, base_uri, path, layout, graph) do
-    reached = reached_bases(graph, context)
     entry_key = ReferenceAddress.resource_key(context.entry_base, graph.pointer_roots)
     storage = Storage.index(graph, layout)
-    context = Map.merge(context, %{entry_key: entry_key, storage: storage})
+    context = Map.merge(context, %{entry_key: entry_key, storage: storage, root_alias: nil})
+    context = resolve_root_alias(context, graph)
+    reached = reached_bases(graph, context)
     {relocations, hidden} = layout.plan(document, base_uri, context, entry, graph, reached)
     resources = promote_resources(graph, hidden)
     root_defs? = document != context.resource or map_size(resources) > 0 or map_size(graph.reachable_anchors) > 0
@@ -1283,19 +1284,48 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
   defp base_uri_or_original(base_uri, _original_base) when is_binary(base_uri), do: base_uri
   defp base_uri_or_original(_base_uri, original_base), do: original_base
 
+  # An entry can inherit #wrap from an ancestor while the resource itself
+  # is named #tag. Yield inherited names, but bridge only the original root.
+  defp resolve_root_alias(%{path_in_resource: [_ | _], target: entry} = context,
+                          %State{draft: "draft7", reachable_anchors: anchors} = graph)
+       when map_size(anchors) > 0 do
+    %{entry_base: uri, entry_key: key, resource: raw, resource_base: parent} = context
+
+    context =
+      case anchors[uri] do
+        %{target: target} when uri != key and target !== entry ->
+          %{context | entry_base: if(key != "", do: key)}
+        _ ->
+          context
+      end
+
+    with {^raw, ^parent} <- graph.resource_roots[key],
+         root_uri when is_binary(root_uri) and root_uri != key <- qualified_document_id(raw, parent, "draft7"),
+         %{target: ^raw, parent: ^parent} <- anchors[root_uri] do
+      %{context | root_alias: URIUtil.fragment(root_uri)}
+    else
+      _ -> context
+    end
+  end
+
+  defp resolve_root_alias(context, _graph), do: context
+
   defp reached_bases(%State{draft: "draft2020_12"}, %{path_in_resource: []}), do: %{}
 
   # Keep the strongest requirement per resource regardless of traversal order:
   # roots need the original rules, pointers need the owner, anchors need only their name.
-  defp reached_bases(graph, context) do
+  defp reached_bases(graph, %{resource: resource} = context) do
     # A qualified entry owner can be reached by its exact name as well as #.
     # A different schema declaring the same anchor must not relocate this root.
     uri = context.entry_base
     initial =
       case graph.reachable_anchors[uri] do
-        %{target: target} when graph.draft == "draft7" and is_map_key(graph.pointer_roots, uri) and
-                              target === context.resource -> %{uri => :root}
-        _ -> %{}
+        %{target: ^resource} when graph.draft == "draft7" and is_map_key(graph.pointer_roots, uri) ->
+          %{uri => :root}
+        _ when is_binary(context.root_alias) ->
+          %{context.entry_key => :root}
+        _ ->
+          %{}
       end
 
     Enum.reduce(graph.visited_refs, initial, fn {key, _}, acc ->

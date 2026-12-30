@@ -11,6 +11,8 @@
 
 ### Bug Fixes and Improvements
 
+Fix `JSONSchex.bundle_fragment/2` in Draft 7 when a nested entry refers to the document root or an intermediate ancestor by its fragment name. The standalone bundle now applies the referenced schema's constraints instead of recursively re-entering the selected entry. Regenerate affected bundles from their original documents.
+
 Fix `JSONSchex.bundle_fragment/2` in Draft 2020-12 to resolve reachable local JSON Pointers before calling `:loader` for an embedded resource. Previously, reference order could cause bundling to fail or substitute a remote schema with different constraints. Regenerate affected bundles from their original documents. ([#83](https://github.com/xinz/jsonschex/pull/83))
 
 Speed up `JSONSchex.URIUtil.resolve/2` by avoiding merge exceptions for empty or relative base URIs and skipping redundant parsing of absolute filesystem paths. External references still reach `:loader` unchanged when the base is empty or relative. ([#82](https://github.com/xinz/jsonschex/pull/82))
