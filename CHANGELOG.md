@@ -11,7 +11,7 @@
 
 ### Bug Fixes and Improvements
 
-Fix `JSONSchex.bundle_fragment/2` in Draft 7 when a nested entry refers to the document root or an intermediate ancestor by its fragment name. The standalone bundle now applies the referenced schema's constraints instead of recursively re-entering the selected entry. Regenerate affected bundles from their original documents.
+Fix `JSONSchex.bundle_fragment/2` in Draft 7 when a nested entry refers to the document root or an intermediate ancestor by its fragment name. The standalone bundle now applies the referenced schema's constraints instead of recursively re-entering the selected entry. Regenerate affected bundles from their original documents. ([#84](https://github.com/xinz/jsonschex/pull/84))
 
 Fix `JSONSchex.bundle_fragment/2` in Draft 2020-12 to resolve reachable local JSON Pointers before calling `:loader` for an embedded resource. Previously, reference order could cause bundling to fail or substitute a remote schema with different constraints. Regenerate affected bundles from their original documents. ([#83](https://github.com/xinz/jsonschex/pull/83))
 
