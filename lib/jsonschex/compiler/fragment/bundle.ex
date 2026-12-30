@@ -41,8 +41,12 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
               late_anchors: %{},
               unreplayed_anchors: %{},
               ready_anchors: [],
-              # nil during normal DFS; a list while local work takes priority over I/O.
+              # Draft 7 defers edges only while replaying late anchors.
               deferred_loads: nil,
+              # Only the current local wave and already parked anchor candidates
+              # can wake by base. Later siblings stay on the ordered load stack.
+              pending_loads: [],
+              local_waiters: %{},
               pending_owners: %{},
               owner_order: :gb_sets.empty(),
               replaying_owner: nil,
@@ -256,7 +260,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
           graph
           | visited_refs: %{}, waiting_anchors: graph.late_anchors,
             unreplayed_anchors: if(map_size(graph.late_anchors) == 0, do: %{}, else: graph.anchors),
-            ready_anchors: [], deferred_loads: nil,
+            ready_anchors: [], pending_loads: [], local_waiters: %{},
             pending_owners: %{}, owner_order: :gb_sets.empty(), replaying_owner: nil
         }
         discover_scoped(entry, base, graph)
@@ -535,13 +539,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     base = URIUtil.resource_base(uri)
     roots = Map.put_new(state.resource_roots, base, {document, inherited_base})
 
-    # A local declaration makes all pending references to this owner runnable.
-    # Its ordering entry can be skipped later, without rescanning other owners.
-    state =
-      case Map.pop(state.pending_owners, base) do
-        {nil, _} -> state
-        {refs, pending} -> %{state | pending_owners: pending, ready_anchors: refs ++ state.ready_anchors}
-      end
+    state = wake_owner(state, base)
 
     # An explicit 2020-12 pointer exposes the resource even if it was already
     # indexed structurally before its enclosing keyword was displaced.
@@ -563,6 +561,15 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       _ -> state
     end
   end
+
+  defp wake_owner(state, base) when is_map_key(state.local_waiters, base) or is_map_key(state.pending_owners, base) do
+    {local, waiters} = Map.pop(state.local_waiters, base, [])
+    {parked, pending} = Map.pop(state.pending_owners, base, [])
+    ready = local ++ parked ++ state.ready_anchors
+    %{state | local_waiters: waiters, pending_owners: pending, ready_anchors: ready}
+  end
+
+  defp wake_owner(state, _base), do: state
 
   defp anchor_uri(base, name) when is_binary(name), do: URIUtil.resolve(base, "#" <> name)
   defp anchor_uri(_base, _name), do: nil
@@ -592,47 +599,89 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
         | waiting_anchors: waiting,
           late_anchors: Map.put(state.late_anchors, uri, []),
           ready_anchors: items ++ state.ready_anchors,
-          deferred_loads: state.deferred_loads || []
+          deferred_loads: if(state.draft == "draft7", do: state.deferred_loads || [])
       }
     end
   end
 
   defp wake_anchor(state, _uri), do: state
 
-  defp resume_anchors(%{ready_anchors: [], deferred_loads: nil, pending_owners: pending} = state, late)
-       when map_size(late) == 0 and map_size(pending) == 0,
-    do: {:ok, state}
+  defp resume_anchors(state, late, loads \\ [])
 
   # Replay can expose the next anchor in a chain. Drain each wave before
   # falling back to cached anchors so map iteration cannot reorder loads.
-  defp resume_anchors(%{ready_anchors: [_ | _] = ready} = state, late) do
+  defp resume_anchors(%{ready_anchors: [_ | _] = ready} = state, late, loads) do
     with {:ok, state} <- replay_refs(ready, %{state | ready_anchors: []}) do
-      resume_anchors(state, late)
+      resume_anchors(state, late, loads)
     end
   end
 
   # Cached resources may not be indexed again. Release their remaining
   # waiters once, using only the snapshot from the start of this pass.
-  defp resume_anchors(state, late) when map_size(late) > 0 do
+  defp resume_anchors(state, late, loads) when map_size(late) > 0 do
     state = Enum.reduce(late, state, fn {uri, _}, acc -> wake_anchor(acc, uri) end)
-    resume_anchors(state, %{})
+    resume_anchors(state, %{}, loads)
   end
 
-  defp resume_anchors(%{deferred_loads: loads} = state, _late) when is_list(loads) do
+  defp resume_anchors(%{deferred_loads: loads} = state, _late, []) when is_list(loads) do
     with {:ok, state} <- replay_refs(loads, %{state | deferred_loads: nil}) do
       resume_anchors(state, %{})
     end
   end
 
+  # Prepend only unresolved edges from this wave. Once on the DFS stack,
+  # they must not be pulled forward by a redirect or a newly indexed $id.
+  defp resume_anchors(%{pending_loads: [_ | _] = pending} = state, _late, loads) do
+    loads = Enum.reduce(pending, loads, fn {base, _} = edge, rest ->
+      if is_map_key(state.local_waiters, base), do: [edge | rest], else: rest
+    end)
+
+    resume_anchors(%{state | pending_loads: [], local_waiters: %{}}, %{}, loads)
+  end
+
+  defp resume_anchors(state, _late, [{base, {_, uri, _} = item} | loads]) do
+    effective = Map.get(state.base_aliases, base, base)
+
+    cond do
+      is_map_key(state.resource_roots, effective) or not is_map_key(state.fallback_anchor_bases, base) ->
+        replay_load(state, base, [item], loads)
+
+      # An earlier load supplied the exact name. Let this edge activate its
+      # owner (or report ambiguity) in place, without authorizing another load.
+      ready_fallback_anchor?(state, uri) ->
+        replay_load(state, nil, [item], loads)
+
+      true ->
+        order = :gb_sets.add({state.fallback_anchor_bases[base], base}, state.owner_order)
+        pending = Map.update(state.pending_owners, base, [item], &[item | &1])
+        resume_anchors(%{state | owner_order: order, pending_owners: pending}, %{}, loads)
+    end
+  end
+
+  defp resume_anchors(%{pending_owners: pending} = state, _late, []) when map_size(pending) == 0,
+    do: {:ok, state}
+
   # A bridge loaded during discovery can activate a local owner by name. Only
   # fall back to I/O after exhausting those bridges and their anchor waiters.
-  defp resume_anchors(%{pending_owners: pending} = state, _late) when map_size(pending) > 0 do
+  defp resume_anchors(state, _late, []) do
     {base, order} = next_pending_owner(state.owner_order, state.fallback_anchor_bases)
-    {batch, pending} = Map.pop(pending, base, [])
-    state = %{state | pending_owners: pending, owner_order: order, replaying_owner: base}
+    {batch, pending} = Map.pop(state.pending_owners, base, [])
+    replay_load(%{state | owner_order: order, pending_owners: pending}, base, batch, [])
+  end
 
-    with {:ok, state} <- replay_refs(batch, state) do
-      resume_anchors(%{state | replaying_owner: nil}, %{})
+  # Match find_target/2: even a malformed anchor declaration cannot turn
+  # an empty fragment or a JSON Pointer into a name eligible for local replay.
+  defp ready_fallback_anchor?(state, uri)
+       when is_map_key(state.fallback_anchors, uri) and not is_map_key(state.waiting_anchors, uri) do
+    fragment = URIUtil.fragment(uri)
+    is_binary(fragment) and not URIUtil.pointer_fragment?(fragment)
+  end
+
+  defp ready_fallback_anchor?(_state, _uri), do: false
+
+  defp replay_load(state, base, batch, loads) do
+    with {:ok, state} <- replay_refs(batch, %{state | replaying_owner: base}) do
+      resume_anchors(%{state | replaying_owner: nil}, %{}, loads)
     end
   end
 
@@ -647,37 +696,29 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
+  defp defer_load(%State{draft: "draft7"} = state, kind, uri, scope) do
+    {:ok, %{state | deferred_loads: [{kind, uri, scope} | state.deferred_loads]}}
+  end
+
   defp defer_load(state, kind, uri, scope) do
     item = {kind, uri, scope}
     base = URIUtil.resource_base(uri)
-    case Map.fetch(state.fallback_anchor_bases, base) do
-      {:ok, evidence} ->
-        order =
-          if Map.has_key?(state.pending_owners, base),
-            do: state.owner_order,
-            else: :gb_sets.add({evidence, base}, state.owner_order)
-
-        pending = Map.update(state.pending_owners, base, [item], &[item | &1])
-        {:ok, %{state | pending_owners: pending, owner_order: order}}
-
-      :error ->
-        {:ok, %{state | deferred_loads: [item | state.deferred_loads]}}
-    end
+    waiters = Map.update(state.local_waiters, base, [item], &[item | &1])
+    {:ok, %{state | local_waiters: waiters, pending_loads: [{base, item} | state.pending_loads]}}
   end
 
+  defp replay_refs([item], state), do: replay_ref(item, state)
   defp replay_refs(refs, state) do
-    Enum.reduce_while(Enum.reverse(refs), {:ok, state}, fn {kind, uri, scope}, {:ok, acc} ->
-      result = case kind do
-        {:ref, read} -> follow_ref(uri, nil, scope, acc, read)
-        :dynamic_ref -> follow_dynamic_ref_keyword(uri, nil, scope, acc)
-      end
-
-      case result do
+    Enum.reduce_while(Enum.reverse(refs), {:ok, state}, fn item, {:ok, acc} ->
+      case replay_ref(item, acc) do
         {:ok, next} -> {:cont, {:ok, next}}
         stop -> {:halt, stop}
       end
     end)
   end
+
+  defp replay_ref({{:ref, read}, uri, scope}, state), do: follow_ref(uri, nil, scope, state, read)
+  defp replay_ref({:dynamic_ref, uri, scope}, state), do: follow_dynamic_ref_keyword(uri, nil, scope, state)
 
   # Entry and reference targets may come from arbitrary document locations, so
   # index their metadata before walking. Structural children are already covered
@@ -987,8 +1028,10 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       {:schema, raw, parent} ->
         {:ok, register_embedded_owner(state, base, {raw, parent})}
 
+      # A later local pointer can expose this owner even without a named
+      # anchor. Only the selected pending owner may start external I/O.
       _ when is_list(state.deferred_loads) or
-               (is_map_key(state.fallback_anchor_bases, base) and state.replaying_owner != base) ->
+               (state.draft == "draft2020_12" and state.replaying_owner != base) ->
         :defer
 
       _ ->

@@ -797,9 +797,9 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
 
   test "releasing inactive fallback owners does not rescan the pending queue for each load" do
     opts = [entry: "#/components/schemas/Entry", base_uri: "https://e.test/doc.json", loader: fn _ -> {:ok, true} end]
-    work = fn count ->
+    work = fn count, extra ->
       schemas = Map.new(1..count, fn i ->
-        {"S#{i}", %{"$id" => "r#{i}", "x" => %{"$anchor" => "unused"}}}
+        {"S#{i}", Map.put(extra, "$id", "r#{i}")}
       end)
       entry = %{"allOf" => Enum.map(1..count, &%{"$ref" => "r#{&1}"})}
       doc = %{"components" => %{"schemas" => Map.put(schemas, "Entry", entry)}}
@@ -809,10 +809,12 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
       cost
     end
 
-    work.(1)
-    small = work.(100)
-    large = work.(400)
-    assert large < small * 6, "quadrupling pending owners used #{large} vs #{small} reductions"
+    for extra <- [%{}, %{"x" => %{"$anchor" => "unused"}}] do
+      work.(1, extra)
+      small = work.(100, extra)
+      large = work.(400, extra)
+      assert large < small * 6, "quadrupling pending owners used #{large} vs #{small} reductions"
+    end
   end
 
   for mode <- [:unchanged, :relocated, :pointer_copy, :pointer_visible] do
