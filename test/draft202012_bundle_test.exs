@@ -1995,6 +1995,143 @@ defmodule JSONSchex.Test.Draft202012Bundle do
       end
     end
 
+    test "mounted extensions preserve entry pointers through the child and its ancestor after serialization" do
+      for {pointer, value} <- [{"r2#/x/leaf", 42}, {"r2#%2Fx%2Fa~1b", 7}, {"r1#/x/$defs/N/x/leaf", 42}],
+          reverse? <- [false, true] do
+        refs = [%{"$ref" => "r1#hit"}, %{"$ref" => "r2#hit"}, %{"$ref" => pointer}]
+        doc = extension_chain(if(reverse?, do: Enum.reverse(refs), else: refs))
+        assert_serialized_entry(doc, [{value, :ok}, {0, :const}])
+      end
+    end
+
+    test "an entry pointer to the extension itself keeps its original target" do
+      refs = for ref <- ~w(r1#hit r2#hit r2#/x), do: %{"$ref" => ref}
+      doc = put_in(extension_chain(refs), ~w(components schemas Outer x $defs N x const), 42)
+      assert_serialized_entry(doc, [{42, :ok}, {0, [:const, :const]}])
+    end
+
+    test "a missing pointer under an extension stays unresolved even inside not" do
+      for pointer <- ["r2#/x/$ref", "r1#/x/$defs/N/x/missing"] do
+        doc = extension_chain([%{"$ref" => "r1#hit"}, %{"$ref" => "r2#hit"}, %{"not" => %{"$ref" => pointer}}])
+        assert_serialized_entry(doc, [{42, :ref}, {0, :ref}])
+      end
+    end
+
+    test "compact defaults to true and only removes the duplicate on the generated nested owner" do
+      opts = [entry: "#/components/schemas/Entry", base_uri: @base, loader: &flunk/1]
+      for {keyword, ref} <- [{"$anchor", "$ref"}, {"$dynamicAnchor", "$dynamicRef"}],
+          negated <- [false, true] do
+        refs = [%{"$ref" => "r1#hit"}, %{ref => "r2#hit"}]
+        doc = extension_chain(refs)
+        path = ~w(components schemas Outer x $defs N)
+        literal = %{"$ref" => "unused", "$anchor" => "hit"}
+        target = %{keyword => "hit", "const" => 42, "default" => literal}
+        child = %{"$id" => "r2", "extra" => target, "$defs" => %{"jsonschex_anchor_1" => false}}
+        doc = put_in(doc, path, child)
+        doc = if negated, do: update_in(doc, ~w(components schemas Entry), &%{"not" => &1}), else: doc
+        cases = if negated, do: [{42, :not}, {0, :ok}], else: [{42, :ok}, {0, :const}]
+        compact = assert_serialized_entry(doc, cases)
+        assert {:ok, ^compact} = JSONSchex.bundle_fragment(doc, [compact: true] ++ opts)
+        full = assert_serialized_entry(doc, cases, compact: false)
+        assert get_in(compact, path) == child
+        assert get_in(full, path) == child
+
+        for {bundle, keep?} <- [{compact, false}, {full, true}] do
+          outer = unique_owner(bundle, "https://e.test/r1")
+          [parent] = Map.values(outer["$defs"])
+          mounted = parent["$defs"]["N"]
+          assert Map.has_key?(mounted, "extra") == keep?
+          assert mounted["$defs"]["jsonschex_anchor_1"] == false
+          assert target in Map.values(mounted["$defs"])
+        end
+      end
+    end
+
+    test "owners exposed together compact independently of the child's definition key" do
+      refs = for ref <- ~w(r1#hit r2#hit r3#hit), do: %{"$ref" => ref}
+      child = %{"$id" => "r3", "x" => %{"$anchor" => "hit", "const" => 42}}
+      path = ~w(components schemas Outer x $defs N)
+
+      # Both owners are exposed by r1's mounted anchor. Include a collision
+      # with the generated definition name as well as different map orders.
+      for key <- ~w(M A Z jsonschex_anchor_1), compact? <- [true, false] do
+        parent = %{"$id" => "r2", "x" => %{"$anchor" => "hit", "type" => "integer"}, "$defs" => %{key => child}}
+        doc = put_in(extension_chain(refs), path, parent)
+        bundle = assert_serialized_entry(doc, [{42, :ok}, {0, :const}], compact: compact?)
+        assert get_in(bundle, path) == parent
+
+        outer = unique_owner(bundle, "https://e.test/r1")
+        [anchor] = Map.values(outer["$defs"])
+        mounted = anchor["$defs"]["N"]
+        for {owner, source} <- [{mounted, parent}, {mounted["$defs"][key], child}] do
+          assert owner["$id"] == source["$id"]
+          assert source["x"] in Map.values(owner["$defs"])
+          if compact? do
+            refute Map.has_key?(owner, "x"), "#{source["$id"]} retained x with child key #{key}"
+          else
+            assert owner["x"] == source["x"]
+          end
+        end
+      end
+    end
+
+    test "a nested owner with two reachable names on one target keeps the full layout" do
+      refs = for ref <- ~w(r1#hit r2#hit r2#other), do: %{"$ref" => ref}
+      target = %{"$anchor" => "hit", "$dynamicAnchor" => "other", "const" => 42}
+      doc = put_in(extension_chain(refs), ~w(components schemas Outer x $defs N x), target)
+      cases = [{42, :ok}, {0, [:const, :const]}]
+      full = assert_serialized_entry(doc, cases, compact: false)
+      assert ^full = assert_serialized_entry(doc, cases)
+    end
+
+    test "a caller's dynamic override still wins over a nested extension anchor" do
+      doc = extension_chain([%{"$ref" => "r1#hit"}, %{"$dynamicRef" => "r2#hit"}])
+      doc = doc
+        |> put_in(~w(components schemas Outer x $defs N x), %{"$dynamicAnchor" => "hit", "const" => 0})
+        |> put_in(~w(components schemas Entry $defs), %{"override" => %{"$dynamicAnchor" => "hit", "const" => 42}})
+
+      for opts <- [[], [compact: false]] do
+        assert_serialized_entry(doc, [{42, :ok}, {0, :const}], opts)
+      end
+    end
+
+    test "a redirected dependency keeps the original extension layout" do
+      doc = extension_chain([%{"$ref" => "r1#hit"}, %{"$ref" => "r2#hit"}, %{"$ref" => "alias"}])
+      loader = fn "https://e.test/alias" ->
+        send(self(), :loaded_alias)
+        {:ok, %{document: %{"const" => 42}, base_uri: "https://e.test/canonical"}}
+      end
+      opts = [entry: "#/components/schemas/Entry", base_uri: @base, loader: loader]
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert_received :loaded_alias
+      refute_received :loaded_alias
+      assert {:ok, ^bundle} = JSONSchex.bundle_fragment(doc, [compact: false] ++ opts)
+      assert_received :loaded_alias
+      refute_received :loaded_alias
+      assert {:ok, direct} = JSONSchex.compile_fragment(doc, opts)
+      decoded = bundle |> JSONSchex.JSON.encode!() |> JSONSchex.JSON.decode!()
+      assert {:ok, compiled} = JSONSchex.compile(decoded)
+      for schema <- [direct, compiled], do: assert_cases(schema, [{42, :ok}, {0, :const}])
+    end
+
+    test "compact: false preserves extension paths for downstream schemas" do
+      for {mode, ancestor} <- [nested: "r1#/x/$defs/N/x/leaf", opaque: "r1#/x/child/x/leaf"] do
+        doc = extension_chain([%{"$ref" => "r1#hit"}, %{"$ref" => "r2#hit"}], mode)
+        bundle = assert_serialized_entry(doc, [{42, :ok}, {0, :ok}], compact: false)
+        if mode == :opaque do
+          assert ^bundle = assert_serialized_entry(doc, [{42, :ok}, {0, :ok}])
+        end
+
+        # The context copy cannot satisfy a pointer into the registered child.
+        # Resolve through its public URI, not a generated slot.
+        for pointer <- ["r2#/x/leaf", ancestor] do
+          consumer = %{"$defs" => %{"bundle" => bundle}, "$ref" => "https://e.test/" <> pointer}
+          assert {:ok, compiled} = JSONSchex.compile(consumer, draft: "draft2020_12")
+          assert_cases(compiled, [{42, :ok}, {0, :const}])
+        end
+      end
+    end
+
     test "mutually exposed owners keep a deterministic promotion root" do
       # The cycle exposes a lexically earlier child. Only B and the unrelated D
       # need top-level slots, regardless of which anchor the entry visits first.
@@ -2015,6 +2152,23 @@ defmodule JSONSchex.Test.Draft202012Bundle do
                  ["https://e.test/b.json", "https://e.test/d.json"]
       end
     end
+  end
+
+  defp extension_chain(refs, mode \\ :nested) do
+    hit = %{"$anchor" => "hit", "leaf" => %{"const" => 42}, "a/b" => %{"const" => 7}}
+    child = %{"$id" => "r2", "x" => hit}
+    nested = if mode == :opaque, do: %{"child" => child}, else: %{"$defs" => %{"N" => child}}
+    outer = %{"$id" => "r1", "x" => Map.put(nested, "$anchor", "hit")}
+    %{"components" => %{"schemas" => %{"Outer" => outer, "Entry" => %{"allOf" => refs}}}}
+  end
+
+  defp assert_serialized_entry(doc, cases, opts \\ []) do
+    opts = [base_uri: @base, loader: &flunk/1] ++ opts
+    bundle = assert_bundle(doc, "#/components/schemas/Entry", cases, opts)
+    decoded = bundle |> JSONSchex.JSON.encode!() |> JSONSchex.JSON.decode!()
+    assert {:ok, compiled} = JSONSchex.compile(decoded, draft: "draft2020_12")
+    assert_cases(compiled, cases)
+    decoded
   end
 
   defp child_document(:defs, child), do: %{"$id" => "https://e.test/doc.json", "$defs" => %{"Child" => child}}

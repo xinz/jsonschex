@@ -823,7 +823,35 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
     end
   end
 
-  defp owner_chain_work(count, order, mode) do
+  @tag :performance
+  test "serializing mounted extension chains does not repeat every nested suffix" do
+    for order <- [&Function.identity/1, &Enum.reverse/1] do
+      small = byte_size(serialized_chain(40, order))
+      large = byte_size(serialized_chain(160, order))
+      assert large < small * 6, "quadrupling depth produced #{large} vs #{small} bytes"
+    end
+  end
+
+  test "a large leaf is not repeated once per nested resource" do
+    leaf = %{"description" => String.duplicate("z", 65_536)}
+    json = serialized_chain(16, &Function.identity/1, leaf)
+    # Original document, promoted outer resource and the mounted leaf.
+    assert length(:binary.matches(json, leaf["description"])) == 3
+    assert byte_size(json) < 4 * byte_size(leaf["description"])
+  end
+
+  defp serialized_chain(count, order, leaf \\ true) do
+    {doc, opts} = owner_chain(count, order, :unchanged, leaf)
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+    json = JSONSchex.JSON.encode!(bundle)
+    assert JSONSchex.JSON.decode!(json) === bundle
+    assert get_in(bundle, ~w(components schemas Outer)) == get_in(doc, ~w(components schemas Outer))
+    assert {:ok, compiled} = JSONSchex.compile(bundle)
+    assert JSONSchex.valid?(compiled, 42)
+    json
+  end
+
+  defp owner_chain(count, order, mode, leaf) do
     opts = [entry: "#/components/schemas/Entry", base_uri: "https://e.test/doc.json", loader: &flunk/1]
     {extra, fragments} = case mode do
       :unchanged -> {%{}, ["#hit"]}
@@ -833,7 +861,7 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
     end
 
     # Each anchor structurally exposes just the next owner, not its extension.
-    outer = Enum.reduce(count..1//-1, true, fn i, child ->
+    outer = Enum.reduce(count..1//-1, leaf, fn i, child ->
       anchor = Map.merge(extra, %{"$anchor" => "hit", "$defs" => %{"N" => child}})
       %{"$id" => "r#{i}", "x" => anchor}
     end)
@@ -842,6 +870,11 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
                not (i == count and fragment == "#/x"), do: %{"$ref" => "r#{i}#{fragment}"}
     schemas = %{"Outer" => outer, "Entry" => %{"allOf" => refs}}
     doc = %{"type" => "integer", "components" => %{"schemas" => schemas}}
+    {doc, opts}
+  end
+
+  defp owner_chain_work(count, order, mode) do
+    {doc, opts} = owner_chain(count, order, mode, true)
     {bundle, cost} = measure_bundle(doc, opts)
     {raw, defs} = Map.pop(bundle["$defs"], "jsonschex_raw_0")
     assert raw == if(mode in [:unchanged, :pointer_visible], do: nil, else: %{"type" => "integer"})
@@ -862,8 +895,8 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
           assert owner["x"]["$ref"] == "doc.json#/$defs/jsonschex_raw_0"
           assert anchor["$ref"] == owner["x"]["$ref"]
         :pointer_copy ->
-          assert owner["x"]["default"] == extra["default"]
-          assert anchor["default"] == extra["default"]
+          assert owner["x"]["default"] == %{"$ref" => "doc.json"}
+          assert anchor["default"] == owner["x"]["default"]
           assert [copy] = Map.values(Map.drop(owner["x"], ["$anchor", "$defs", "default"]))
           assert copy == %{"$ref" => "doc.json#/$defs/jsonschex_raw_0"}
       end

@@ -132,6 +132,18 @@ defmodule JSONSchex do
   draft. External refs in unrelated subtrees of the containing document, inactive
   definitions, examples, and extension data are not loaded.
 
+  ## Compact bundles
+
+  Draft 2020-12 defaults to `compact: true`. When a nested resource is copied
+  into a generated anchor definition, the bundler may omit a duplicate extension
+  field after mounting its target under `$defs`. This preserves validation of
+  the selected entry, but a new JSON Pointer into the omitted field may no
+  longer resolve through the nested resource's `$id`.
+
+  Pass `compact: false` to retain the previous layout when other schemas will
+  reference such paths. Compaction is best effort, not an output size limit.
+  It does not change Draft 7 or cause additional resources to be loaded.
+
   ## Generated definitions
 
   A map bundle may contain generated entries under `definitions` (Draft 7) or

@@ -164,6 +164,25 @@ defmodule JSONSchex.Compiler.Fragment.Layout.Draft202012 do
   # its $id and JSON Pointer root without duplicating resource declarations.
   def mount_anchor(target, _uri), do: target
 
+  # A singleton group mounts its target intact. Only drop the direct extension
+  # that supplied it, never a schema keyword, collection or instance value.
+  # Fallback paths are reversed, so the first token is the declaration key.
+  def compact_owner(owner, group, graph) when map_size(group) == 1 do
+    [{uri, %{base: base, target: target}}] = Map.to_list(group)
+    with candidates when map_size(candidates) == 1 <- graph.fallback_anchors[uri],
+         [{[key | _], {^target, ^base, {^owner, parent}}}] when is_binary(key) <- Map.to_list(candidates),
+         {^owner, ^parent} <- graph.resource_roots[base],
+         %{^key => ^target} <- owner,
+         nil <- Vocabulary.keyword(key),
+         :document <- SchemaTraversal.document_child_role(:document, true, key, target) do
+      Map.delete(owner, key)
+    else
+      _ -> owner
+    end
+  end
+
+  def compact_owner(owner, _group, _graph), do: owner
+
   def index_resources(bundle) do
     base = ResourceContext.effective_base(bundle, nil, "draft2020_12")
     visit_resources(bundle, nil, [], %{URIUtil.resource_base(base) => []})

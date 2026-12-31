@@ -229,6 +229,9 @@ document = %{
 - `:loader` follows the same [loader contract](guide/loader.md#loader-contract) as `JSONSchex.compile/2`. Wrapper keys are atoms, and `:base_uri` is optional.
 
 `JSONSchex.bundle_fragment/2` accepts the same entry options and returns `{:ok, raw_schema}` with reachable external resources mounted under `definitions` (Draft 7) or `$defs` (Draft 2020-12).
+
+Draft 2020-12 defaults to `compact: true` to reduce repeated extension data in generated anchor definitions. The selected entry still validates the same way. If other schemas will later address unused extension paths by resource URI (for example, `child.json#/x/leaf`), pass `compact: false` to retain the previous layout. Draft 7 is unchanged.
+
 Compile the complete returned schema with `JSONSchex.compile/2` using the same draft. Generated `jsonschex_` definition keys are collision-safe internal storage names, not stable reference paths; resources retain their identity through `$id` and anchors.
 
 ### Resolve selected references
