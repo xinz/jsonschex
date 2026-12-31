@@ -1,42 +1,20 @@
-# Defining named validators with `defvalidator`
+# Compile-time Schemas and Named Validators
 
-Use `defvalidator` when a schema is known at compile time and callers should validate a value by name, without passing a schema around. `~X` and `JSONSchex.Schema.compile!/2` produce a reusable schema **value**; `defvalidator` uses that value (or a raw schema) to define **functions** in the caller module. For schemas supplied at runtime, use `JSONSchex.compile/2` instead.
-
-## Comparing `defvalidator` with `~X` and `compile!/2`
-
-All three compile-time APIs avoid compiling raw JSON Schema maps on every request, but they serve different needs:
-
-| API | What it embeds | How validation executes | When to choose it |
-| --- | --- | --- | --- |
-| `JSONSchex.Schema.compile!/2` | `%JSONSchex.Types.Schema{}` struct value | Runtime interpreter via `JSONSchex.validate/2` or `JSONSchex.valid?/2` | You need a schema value (for registries, router metadata, dynamic dispatch) with explicit compile options such as `:draft`, `:base_uri`, or `:loader` |
-| `~X` sigil | Same `%JSONSchex.Types.Schema{}` struct value | Same runtime interpreter as `compile!/2` | Compact literal syntax for schema values (supports `f` / `c` modifiers) |
-| `defvalidator/2,3` | Specialized Elixir function clauses & guards (plus embedded schema when needed) | Direct BEAM-JIT execution, with transparent fallback for non-static keywords | Fixed hot-path schemas called by function name where throughput and low memory allocation matter most |
-
-### Performance characteristics and trade-offs
-
-Because `defvalidator` lowers the static subset into native BEAM map pattern matches (`%{"a" => v1, "b" => v2}`), guards (`is_integer/1`, `>=`, `byte_size/1`), direct binary format/pattern calls, and tail-recursive list loops, it avoids walking compiled rule lists and allocating intermediate structures on hot paths:
-
-- **Valid inputs (`name/1` and `name?/1`):** For fully specialized schemas without PCRE regex or interpreted fallbacks, `name/1` runs `name?/1` and returns `:ok` immediately on success. Both `name/1` and `name?/1` achieve nearly identical throughput — in local [Benchee benchmarks](https://github.com/xinz/jsonschex/blob/main/bench/static_schema_comparison_results.txt), roughly **1.7×–3.5× faster** than `~X` + `JSONSchex.validate/2` (and **1.5×–2.8× faster** than `~X` + `JSONSchex.valid?/2`) on user, nested order, and batch workloads, with up to **6× lower memory allocation** on nested objects.
-- **Invalid inputs (`name?/1` vs `name/1`):**
-  - The boolean predicate `name?/1` short-circuits directly inside compiled guards and clauses with near-zero allocation (often **2.5×–3.5× faster** than `~X` + `JSONSchex.valid?/2`).
-  - For fully specialized schemas that cannot abort, the diagnostic function `name/1` first executes the fast predicate (returning `false`) and then calls `JSONSchex.validate/2` to collect full error details. When most inputs are valid (typical API traffic), this is a net win; if a workload expects predominantly invalid inputs and always requires full diagnostics, calling `JSONSchex.validate/2` directly on a `~X` / `compile!/2` schema avoids that extra predicate check.
-- **Fallback-heavy and PCRE-heavy schemas:** When a schema relies heavily on `$ref`, `$dynamicRef`, `unevaluatedProperties`, or complex regex `pattern`s, `name/1` delegates directly to `JSONSchex.validate/2` (avoiding double evaluation), so runtime performance approaches `~X` + `validate/2` / `valid?/2`.
-- **Module size:** Each `defvalidator` emits specialized bytecode in the caller module. If you have hundreds of large schemas that are validated infrequently, storing compiled values with `~X` / `compile!/2` keeps compiled module size smaller.
+Use `defvalidator` to call a fixed schema by **function name**. Use `JSONSchex.Schema.compile!/2` or `~X` to embed a **schema value** you can store in a registry or pass to other functions. For schemas supplied at runtime, use [JSONSchex.compile/2](validation.md) instead.
 
 ## Choose the return value by naming the function
 
-`use JSONSchex` imports both `~X` and `defvalidator`. Define validators in the module body, using a literal atom for the function name:
+`use JSONSchex` imports `defvalidator`. Pass a literal atom for the function name and a schema map or boolean directly in the module body:
 
 ```elixir
 defmodule MyApp.Signup do
   use JSONSchex
 
   # A name without ? defines both validate_age/1 and validate_age?/1.
-  defvalidator :validate_age, ~X|%{"type" => "integer", "minimum" => 18}|
+  defvalidator :validate_age, %{"type" => "integer", "minimum" => 18}
 
-  # A name ending in ? defines only the predicate. This schema is a raw Elixir map.
-  @email_schema %{"type" => "string", "format" => "email"}
-  defvalidator :valid_email?, @email_schema, format_assertion: true
+  # A name ending in ? defines only the predicate.
+  defvalidator :valid_email?, %{"type" => "string", "format" => "email"}, format_assertion: true
 end
 
 true = MyApp.Signup.validate_age?(18)
@@ -49,10 +27,42 @@ Use the predicate for a yes/no decision. Like `JSONSchex.valid?/2`, it can stop 
 
 When you need diagnostics, call the function without `?` directly. For a schema such as `validate_age/1` above, a successful predicate is enough to return `:ok`; failures go to `JSONSchex.validate/2` for details. If the schema can run the regex engine for a `pattern` or contains an interpreted fallback, the generated diagnostic function uses `JSONSchex.validate/2` directly. This preserves `:ref`, `:dynamicRef`, and `:indeterminate_pattern` errors even in a later `anyOf` branch, without running a preliminary predicate that could call the loader twice.
 
+## Embed a schema value
+
+Use `JSONSchex.Schema.compile!/2` for explicit compile options. The macro raises `CompileError` if compilation fails. Store its result in a module attribute and validate it with the same APIs you use for runtime schemas:
+
+```elixir
+defmodule MyApp.EmailSchema do
+  require JSONSchex.Schema
+
+  @schema JSONSchex.Schema.compile!(%{"type" => "string", "format" => "email"},
+            format_assertion: true
+          )
+
+  def schema, do: @schema
+end
+
+:ok = JSONSchex.validate(MyApp.EmailSchema.schema(), "user@example.com")
+false = JSONSchex.valid?(MyApp.EmailSchema.schema(), "not-an-email")
+```
+
+The `~X` sigil produces the same kind of compiled value. Its body is an Elixir map or boolean literal, not JSON. `use JSONSchex` imports the sigil, or you can import just the sigil as shown here:
+
+```elixir
+defmodule MyApp.NumberSchema do
+  import JSONSchex.Sigil, only: [sigil_X: 2]
+
+  @schema ~X|%{"type" => "integer", "minimum" => 10}|
+  def schema, do: @schema
+end
+
+true = JSONSchex.valid?(MyApp.NumberSchema.schema(), 10)
+```
+
 ## Set options when the schema is compiled
 
 - **Raw map or boolean:** Pass compile options as the third argument to `defvalidator`, as with `format_assertion: true` above. The schema can be a literal or a module attribute.
-- **`~X` sigil:** The sigil already compiles the schema. Use `~X|%{"type" => "string", "format" => "email"}|f` for the equivalent email check. The `f` modifier enables format assertions; `c` enables content assertions. The body is Elixir, not JSON.
+- **`~X` sigil:** The `f` modifier enables format assertions and `c` enables content assertions. For example, `~X|%{"type" => "string", "format" => "email"}|f` embeds the email schema above.
 - **Already compiled schema:** Pass the result of `JSONSchex.Schema.compile!/2` or `JSONSchex.Schema.compile_fragment!/2` directly or through a module attribute. Set options such as `:draft`, `:loader`, or the fragment's `:entry` on the original compilation call. `defvalidator` reuses the compiled schema; passing nonempty options alongside it (including alongside `~X`) raises `CompileError`.
 
 All schema values and options must be fully known at compile time (literals, module attributes, `~X`, `compile!/2`, `compile_fragment!/2`, or remote function captures). Passing runtime expressions raises `CompileError`.
@@ -128,7 +138,7 @@ end
 
 Key notes on `:loader` with `defvalidator`:
 
-- **When the loader runs:** `$ref` targets not already present in the schema's local `$defs`/registry are resolved through `:loader` at validation time (or at compile time when resolving a custom `$schema` meta-schema). For schemas containing `$ref`, the diagnostic function (`validate_order/1`) delegates directly to `JSONSchex.validate/2` so the loader is never called twice for the same input.
+- **When the loader runs:** `$ref` targets not already present in the schema's local `$defs`/registry are resolved through `:loader` at validation time (or at compile time when resolving a custom `$schema` meta-schema). For schemas containing `$ref`, the diagnostic function (`validate_order/1`) delegates directly to `JSONSchex.validate/2` without a preliminary predicate call.
 - **Preserved reference context:** Nested `$ref` and `$dynamicRef` fallbacks keep the root registry, enclosing `$id` resource boundaries, `:base_uri`, dynamic scope stack, and containing fragment document intact.
 - **Avoid runtime fetches when possible:** If external schemas are known ahead of time, pre-bundle them (for example with `JSONSchex.bundle_fragment/2`) or inline them under `definitions` (Draft 7) or `$defs` (Draft 2020-12) so validation has no runtime loader overhead.
 
@@ -143,10 +153,10 @@ defmodule MyApp.Account do
   use JSONSchex
 
   @doc "Validates an account payload."
-  defvalidator :validate_account, ~X|%{"type" => "object", "required" => ["id"]}|
+  defvalidator :validate_account, %{"type" => "object", "required" => ["id"]}
 
   @doc "Returns whether the given value is a valid UUID."
-  defvalidator :valid_id?, ~X|%{"type" => "string", "format" => "uuid"}|f
+  defvalidator :valid_id?, %{"type" => "string", "format" => "uuid"}, format_assertion: true
 end
 ```
 
@@ -156,13 +166,14 @@ When a name does not end in `?`, `@doc` attaches to the primary diagnostic funct
 
 `defvalidator` compiles common keywords directly into BEAM map matches, guard checks, binary format/pattern calls, linear short-circuiting `oneOf`, and tail-recursive `items` helpers:
 
-- **Specialized statically:** `type`, numeric bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`), `minLength`, `maxLength`, `pattern` (with binary fast paths for predefined ASCII shapes), `format`, `enum`, `const`, `required`, `properties`, `minProperties`, `maxProperties`, `additionalProperties` (`true` or `false` without `patternProperties`), single-schema `items`, `minItems`, `maxItems`, `uniqueItems`, `allOf`, `anyOf`, `oneOf`, `not`, and `if`/`then`/`else`.
-- **Handled via embedded fallback:** `$ref`, `$dynamicRef`, `unevaluatedProperties`, `unevaluatedItems`, `patternProperties`, schema-valued `additionalProperties`, `prefixItems`, Draft 7 tuple `items`, `contains`, `dependentRequired`, `dependentSchemas`, `dependencies`, `propertyNames`, and `content*` assertions.
+- **Specialized statically:** `type`, numeric bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`), `minLength`, `maxLength`, `pattern` (with binary fast paths for predefined ASCII shapes), `format`, `enum`, `const`, `required`, `properties`, `minProperties`, `maxProperties`, `additionalProperties` (`true` or `false` without `patternProperties`), single-schema `items` starting at index 0, `minItems`, `maxItems`, `uniqueItems`, `allOf`, `anyOf`, `oneOf`, `not`, and `if`/`then`/`else`.
+- **Handled via embedded fallback:** `$ref`, `$dynamicRef`, `unevaluatedProperties`, `unevaluatedItems`, `patternProperties`, schema-valued `additionalProperties`, `prefixItems` and any `items` that follow a nonempty Draft 2020-12 prefix, Draft 7 tuple `items`, `contains`, `dependentRequired`, `dependentSchemas`, `dependencies`, `propertyNames`, and `content*` assertions.
 
-You can freely mix specialized keywords and fallback keywords in the same schema — the compiler specializes the static parts and falls back only where needed.
+A schema can mix both groups. Some combinations require the entire schema to run through the embedded validator to preserve reference scope or annotations. See [performance and benchmarking](performance.md) for the trade-offs on valid and invalid inputs.
 
 ## Related guides
 
+- [Schema fragments, bundling, and OpenAPI](fragments.md)
 - [Loader and remote `$ref` handling](loader.md)
 - [Content and format assertions](content_and_format.md)
 - [Regex validation and execution limits](regex_validation.md)

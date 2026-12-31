@@ -1,0 +1,141 @@
+# baseline_commit	73502fe425833b1d553c0b616f5b585b4ab8f546
+# baseline_lib_tree	70f40777f65f48baa7fa7a5794f0cf0af88595cf
+# after_commit	42daad85c6977d2a13a27ab24a6f8fa5844a16a4
+# after_lib_sha256	28001c5ed6970ff1503cfa372d89a9d46946483d6d407a04ef04b60d6fff4354
+# after_lib_dirty	true
+# bench_lock_sha256	df4e45482a39d2de2c6b955e9fd309fc0874b0fd912dda523583356b33941542
+# bench_filter	all
+# bench_exclude	conditional_invalid,property_names_invalid
+# benchmark_order	before_first
+# warmup_seconds	2
+# time_seconds	5
+# memory_time_seconds	2
+# elixir_version	1.19.5
+# otp_release	28
+# erts_version	16.1.2
+# benchee_version	1.5.1
+case	origin	operation	focus	version	average_ns	median_ns	p99_ns	memory_bytes
+simple_valid	inherited	validate	broad	Before	241.888337	208.0	334.0	392.0
+simple_valid	inherited	validate	broad	After	253.302774	209.0	375.0	448.0
+simple_invalid	inherited	validate	broad	Before	228.579275	208.0	334.0	480.0
+simple_invalid	inherited	validate	broad	After	244.463081	209.0	375.0	536.0
+nested_object_valid	inherited	validate	broad	Before	1585.808727	1.5e3	2084.0	2368.0
+nested_object_valid	inherited	validate	broad	After	1787.429614	1708.0	2375.0	2408.0
+nested_object_invalid	inherited	validate	broad	Before	832.959753	750.0	1125.0	2384.0
+nested_object_invalid	inherited	validate	broad	After	974.041141	917.0	1291.0	2424.0
+ref_valid	inherited	validate	broad	Before	3490.747076	3334.0	4709.0	4672.0
+ref_valid	inherited	validate	broad	After	3992.140232	3833.0	5707.619999999646	4888.0
+ref_invalid	inherited	validate	broad	Before	1713.792393	1625.0	2250.0	2944.0
+ref_invalid	inherited	validate	broad	After	1870.484504	1791.0	2458.0	2944.0
+array_small_valid	inherited	validate	broad	Before	2338.292278	2209.0	3334.0	4432.0
+array_small_valid	inherited	validate	broad	After	2663.845032	2542.0	3542.0	4568.0
+array_large_valid	inherited	validate	broad	Before	21475.310359909752	20959.0	29375.0	44864.0
+array_large_valid	inherited	validate	broad	After	24374.942781271016	23833.0	33291.72	44904.0
+array_invalid	inherited	validate	broad	Before	2781.792852	2625.0	4458.0	9936.0
+array_invalid	inherited	validate	broad	After	3092.046754	2917.0	5.5e3	9976.0
+array_prefix_contains_valid	inherited	validate	broad	Before	492.118426	458.0	625.0	1784.0
+array_prefix_contains_valid	inherited	validate	broad	After	617.334849	583.0	792.0	1824.0
+array_prefix_contains_invalid	inherited	validate	broad	Before	511.863962	458.0	708.0	2344.0
+array_prefix_contains_invalid	inherited	validate	broad	After	626.900147	583.0	834.0	2384.0
+array_unique_items_valid	inherited	validate	broad	Before	3789.375662	3584.0	8125.0	13704.0
+array_unique_items_valid	inherited	validate	broad	After	3800.675404	3625.0	8833.98999999999	13864.0
+array_unique_items_invalid	inherited	validate	broad	Before	3789.577373	3584.0	8625.0	13896.0
+array_unique_items_invalid	inherited	validate	broad	After	3799.498288	3625.0	8459.0	14096.0
+allof_valid	inherited	validate	broad	Before	661.996616	500.0	11792.0	832.0
+allof_valid	inherited	validate	broad	After	599.813873	542.0	750.0	872.0
+allof_invalid	inherited	validate	broad	Before	559.329558	500.0	708.0	1464.0
+allof_invalid	inherited	validate	broad	After	630.895179	583.0	792.0	1504.0
+anyof_valid	inherited	validate	broad	Before	633.872584	583.0	792.0	1728.0
+anyof_valid	inherited	validate	broad	After	770.003344	708.0	1.0e3	1768.0
+anyof_invalid	inherited	validate	broad	Before	715.669986	667.0	958.0	2240.0
+anyof_invalid	inherited	validate	broad	After	832.345626	791.0	1084.0	2280.0
+oneof_valid	inherited	validate	broad	Before	838.452565	750.0	1125.0	2.4e3
+oneof_valid	inherited	validate	broad	After	976.059142	917.0	1250.0	2416.0
+oneof_invalid	inherited	validate	broad	Before	849.028879	792.0	1125.0	2936.0
+oneof_invalid	inherited	validate	broad	After	967.281319	917.0	1291.0	2976.0
+not_valid	inherited	validate	broad	Before	314.22685	250.0	375.0	568.0
+not_valid	inherited	validate	broad	After	342.826769	292.0	458.0	608.0
+not_invalid	inherited	validate	broad	Before	347.201624	209.0	416.0	496.0
+not_invalid	inherited	validate	broad	After	324.609739	292.0	458.0	536.0
+conditional_valid_then	inherited	validate	broad	Before	765.428696	708.0	958.0	688.0
+conditional_valid_then	inherited	validate	broad	After	909.899258	834.0	1167.0	728.0
+conditional_valid_else	inherited	validate	broad	Before	760.565585	708.0	958.0	880.0
+conditional_valid_else	inherited	validate	broad	After	777.741447	709.0	1.0e3	1888.0
+additional_pattern_valid	inherited	validate	broad	Before	1753.905403	1667.0	2250.0	1424.0
+additional_pattern_valid	inherited	validate	broad	After	721.146562	667.0	917.0	2048.0
+additional_pattern_invalid	inherited	validate	broad	Before	1268.058766	1208.0	1625.0	1144.0
+additional_pattern_invalid	inherited	validate	broad	After	604.480587	542.0	792.0	1744.0
+additional_schema_valid	inherited	validate	broad	Before	612.276906	542.0	792.0	1344.0
+additional_schema_valid	inherited	validate	broad	After	664.857126	625.0	834.0	1088.0
+additional_schema_invalid	inherited	validate	broad	Before	453.52341	417.0	583.0	1328.0
+additional_schema_invalid	inherited	validate	broad	After	471.626942	417.0	584.0	1152.0
+unevaluated_valid_then	inherited	validate	broad	Before	822.400546	750.0	1083.0	1736.0
+unevaluated_valid_then	inherited	validate	broad	After	1054.234097	1.0e3	1334.0	1616.0
+unevaluated_valid_else	inherited	validate	broad	Before	674.68711	625.0	875.0	1608.0
+unevaluated_valid_else	inherited	validate	broad	After	934.861621	875.0	1208.0	1568.0
+unevaluated_invalid	inherited	validate	broad	Before	765.907046	708.0	1.0e3	2088.0
+unevaluated_invalid	inherited	validate	broad	After	1002.134527	958.0	1292.0	2048.0
+dependent_valid	inherited	validate	broad	Before	459.622657	417.0	584.0	712.0
+dependent_valid	inherited	validate	broad	After	581.742504	542.0	709.0	928.0
+dependent_invalid_missing	inherited	validate	broad	Before	477.286644	334.0	625.0	760.0
+dependent_invalid_missing	inherited	validate	broad	After	446.58822	417.0	583.0	800.0
+dependent_invalid_schema	inherited	validate	broad	Before	485.160517	458.0	625.0	1048.0
+dependent_invalid_schema	inherited	validate	broad	After	614.749655	583.0	750.0	1088.0
+large_payload_valid	inherited	validate	broad	Before	117586.57767825575	116168.0	140458.0	170224.0
+large_payload_valid	inherited	validate	broad	After	115406.50276294189	114125.0	129625.0	170248.0
+large_payload_invalid	inherited	validate	broad	Before	92085.18362186704	90501.0	108917.0	157736.0
+large_payload_invalid	inherited	validate	broad	After	109750.07826106079	108084.0	127250.23000000001	157608.0
+property_names_valid	inherited	validate	broad	Before	6189.365544748443	6.0e3	9167.0	4112.0
+property_names_valid	inherited	validate	broad	After	6418.502499285071	6208.0	10542.0	4024.0
+format_email_valid	inherited	validate	broad	Before	748.512614	708.0	958.0	1120.0
+format_email_valid	inherited	validate	broad	After	775.360139	709.0	959.0	1160.0
+format_email_invalid	inherited	validate	broad	Before	219.254535	167.0	292.0	392.0
+format_email_invalid	inherited	validate	broad	After	239.125453	208.0	333.0	432.0
+format_date_valid	inherited	validate	broad	Before	132.030369	84.0	167.0	248.0
+format_date_valid	inherited	validate	broad	After	152.424569	125.0	208.0	288.0
+format_date_invalid	inherited	validate	broad	Before	169.761188	125.0	208.0	432.0
+format_date_invalid	inherited	validate	broad	After	157.259066	125.0	250.0	472.0
+format_iri_ref_valid	inherited	validate	broad	Before	3278.813765	2917.0	5792.0	2984.0
+format_iri_ref_valid	inherited	validate	broad	After	3297.520885	2917.0	6041.0	3.0e3
+format_iri_ref_invalid	inherited	validate	broad	Before	3734.795243	3292.0	7250.0	3376.0
+format_iri_ref_invalid	inherited	validate	broad	After	3750.043336	3333.0	7208.0	3392.0
+format_uri_ref_valid	inherited	validate	broad	Before	790.075452	750.0	1.0e3	968.0
+format_uri_ref_valid	inherited	validate	broad	After	768.999906	709.0	1.0e3	1008.0
+format_uri_ref_invalid	inherited	validate	broad	Before	1004.147456	958.0	1291.0	1152.0
+format_uri_ref_invalid	inherited	validate	broad	After	1005.108701	958.0	1292.0	1192.0
+format_ipv4_valid	inherited	validate	broad	Before	248.394763	208.0	333.0	760.0
+format_ipv4_valid	inherited	validate	broad	After	279.693708	250.0	375.0	800.0
+format_ipv4_invalid	inherited	validate	broad	Before	189.797899	125.0	250.0	464.0
+format_ipv4_invalid	inherited	validate	broad	After	160.243212	125.0	250.0	504.0
+format_combo_valid	inherited	validate	broad	Before	1612.770392	1541.0	2125.0	2696.0
+format_combo_valid	inherited	validate	broad	After	1732.325399	1625.0	2291.0	2832.0
+format_combo_invalid	inherited	validate	broad	Before	993.770619	917.0	1334.0	2296.0
+format_combo_invalid	inherited	validate	broad	After	728.813734	667.0	958.0	1856.0
+dependencies_valid	inherited	validate	broad	Before	186.762346	166.0	250.0	264.0
+dependencies_valid	inherited	validate	broad	After	229.938268	208.0	292.0	304.0
+dependencies_invalid	inherited	validate	broad	Before	191.349906	167.0	291.0	472.0
+dependencies_invalid	inherited	validate	broad	After	233.154207	208.0	333.0	512.0
+optimization_bundle_p1_structural_depth_400	optimization	bundle	p1	Before	385404.3934906679	383621.0	472327.75	427152.0
+optimization_bundle_p1_structural_depth_400	optimization	bundle	p1	After	504129.36326036515	497911.0	636945.26	483432.0
+optimization_bundle_p2_fallback_anchors_2000	optimization	bundle	p2	Before	989636.8303306276	987158.0	1151823.3199999996	1725344.0
+optimization_bundle_p2_fallback_anchors_2000	optimization	bundle	p2	After	2016525.4536290322	2019584.0	2218353.98	2775056.0
+optimization_bundle_p3_identity_alias_payload_2000	optimization	bundle	p3	Before	1114294.740526081	1125197.0	1312235.25	2059864.0
+optimization_bundle_p3_identity_alias_payload_2000	optimization	bundle	p3	After	4079712.855628059	4074417.5	4270666.5200000005	3824080.0
+optimization_compile_p4_scope_reuse_depth_400	optimization	compile	p4	Before	6703290.595174262	6656287.5	7587311.199999998	5265272.0
+optimization_compile_p4_scope_reuse_depth_400	optimization	compile	p4	After	6635197.855437666	6608893.0	7061786.400000001	5422864.0
+optimization_compile_p4_local_ref_reuse_width_200	optimization	compile	p4	Before	8291747.651741293	8374208.0	9077696.68	6808960.0
+optimization_compile_p4_local_ref_reuse_width_200	optimization	compile	p4	After	8009465.0256	8095669.0	8803077.1	8396536.0
+optimization_compile_p6_sibling_regex_width_512	optimization	compile	p6	Before	2223391.9172965763	2222562.0	2524787.0	1098992.0
+optimization_compile_p6_sibling_regex_width_512	optimization	compile	p6	After	1471740.8975566677	1478943.0	1675465.18	631056.0
+optimization_validate_p5_unicode_long_valid	optimization	validate	p5	Before	71129.48374447455	68957.0	95374.0	208.0
+optimization_validate_p5_unicode_long_valid	optimization	validate	p5	After	78949.94893111639	76750.0	113542.0	248.0
+optimization_validate_p7_pattern_cache_width_16	optimization	validate	p7	Before	68280.3055300738	66459.0	85609.41999999981	7552.0
+optimization_validate_p7_pattern_cache_width_16	optimization	validate	p7	After	6036.165646748632	5833.0	10792.0	3760.0
+optimization_validate_p8_anyof_parent_dominated_width_16	optimization	validate	p8	Before	11634.326721739684	11209.0	20708.0	20712.0
+optimization_validate_p8_anyof_parent_dominated_width_16	optimization	validate	p8	After	11567.231810208983	11250.0	19292.0	8048.0
+optimization_validate_p9_flat_item_errors_256	optimization	validate	p9	Before	17697.134339741548	13834.0	34333.0	94384.0
+optimization_validate_p9_flat_item_errors_256	optimization	validate	p9	After	20523.22083480062	16875.0	33124.23999999999	94424.0
+optimization_validate_p12_required_last_missing_128	optimization	validate	p12	Before	4693.419448	4250.0	16916.0	304.0
+optimization_validate_p12_required_last_missing_128	optimization	validate	p12	After	4494.01868	4292.0	8167.0	344.0
+optimization_scan_p13_wide_properties_1024	optimization	scan	p13	Before	6587204.337285902	6552777.0	7451224.599999998	5029152.0
+optimization_scan_p13_wide_properties_1024	optimization	scan	p13	After	6979021.30264993	6973192.0	7321187.5	5358552.0

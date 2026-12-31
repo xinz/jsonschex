@@ -1,0 +1,313 @@
+========================================================================
+  Benchmark: module_user_valid
+========================================================================
+Operating System: macOS
+CPU Information: Apple M2 Pro
+Number of Available Cores: 10
+Available memory: 16 GB
+Elixir 1.19.5
+Erlang 28.2
+JIT enabled: true
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 2 s
+reduction time: 0 ns
+parallel: 1
+inputs: none specified
+Estimated total run time: 36 s
+Excluding outliers: false
+
+Benchmarking JSONSchex defvalidator ...
+Benchmarking JSONSchex defvalidator? ...
+Benchmarking JSONSchex ~X valid? ...
+Benchmarking JSONSchex ~X validate ...
+Calculating statistics...
+Formatting results...
+
+Name                              ips        average  deviation         median         99th %
+JSONSchex defvalidator?     1033.38 K        0.97 μs   ±579.43%        0.92 μs        1.33 μs
+JSONSchex defvalidator       925.10 K        1.08 μs   ±904.46%        0.96 μs        2.29 μs
+JSONSchex ~X valid?          629.25 K        1.59 μs   ±476.68%        1.50 μs        2.17 μs
+JSONSchex ~X validate        594.58 K        1.68 μs   ±352.93%        1.58 μs        2.29 μs
+
+Comparison:
+JSONSchex defvalidator?     1033.38 K
+JSONSchex defvalidator       925.10 K - 1.12x slower +0.113 μs
+JSONSchex ~X valid?          629.25 K - 1.64x slower +0.62 μs
+JSONSchex ~X validate        594.58 K - 1.74x slower +0.71 μs
+
+Memory usage statistics:
+
+Name                       Memory usage
+JSONSchex defvalidator?         1.13 KB
+JSONSchex defvalidator          1.13 KB - 1.00x memory usage +0 KB
+JSONSchex ~X valid?             1.81 KB - 1.61x memory usage +0.69 KB
+JSONSchex ~X validate           2.16 KB - 1.92x memory usage +1.04 KB
+
+**All measurements for memory usage were the same**
+
+========================================================================
+  Benchmark: module_user_invalid
+========================================================================
+Operating System: macOS
+CPU Information: Apple M2 Pro
+Number of Available Cores: 10
+Available memory: 16 GB
+Elixir 1.19.5
+Erlang 28.2
+JIT enabled: true
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 2 s
+reduction time: 0 ns
+parallel: 1
+inputs: none specified
+Estimated total run time: 36 s
+Excluding outliers: false
+
+Benchmarking JSONSchex defvalidator ...
+Benchmarking JSONSchex defvalidator? ...
+Warning: The function you are trying to benchmark is super fast, making measurements more unreliable!
+This holds especially true for memory measurements or when running with hooks.
+
+See: https://github.com/bencheeorg/benchee/wiki/Benchee-Warnings#fast-execution-warning
+
+You may disable this warning by passing print: [fast_warning: false] as configuration options.
+
+Benchmarking JSONSchex ~X valid? ...
+Benchmarking JSONSchex ~X validate ...
+Calculating statistics...
+Formatting results...
+
+Name                              ips        average  deviation         median         99th %
+JSONSchex defvalidator?       18.44 M      0.0542 μs  ±2770.96%      0.0459 μs      0.0791 μs
+JSONSchex ~X valid?            3.36 M        0.30 μs  ±2508.03%        0.25 μs        0.38 μs
+JSONSchex ~X validate          0.86 M        1.17 μs   ±482.25%        1.08 μs        1.58 μs
+JSONSchex defvalidator         0.61 M        1.65 μs   ±408.98%        1.42 μs        3.50 μs
+
+Comparison:
+JSONSchex defvalidator?       18.44 M
+JSONSchex ~X valid?            3.36 M - 5.49x slower +0.24 μs
+JSONSchex ~X validate          0.86 M - 21.53x slower +1.11 μs
+JSONSchex defvalidator         0.61 M - 30.35x slower +1.59 μs
+
+Memory usage statistics:
+
+Name                       Memory usage
+JSONSchex defvalidator?            0 KB
+JSONSchex ~X valid?            0.156 KB - ∞ x memory usage +0.156 KB
+JSONSchex ~X validate           2.16 KB - ∞ x memory usage +2.16 KB
+JSONSchex defvalidator          2.87 KB - ∞ x memory usage +2.87 KB
+
+**All measurements for memory usage were the same**
+
+========================================================================
+  Benchmark: module_order_valid
+========================================================================
+Operating System: macOS
+CPU Information: Apple M2 Pro
+Number of Available Cores: 10
+Available memory: 16 GB
+Elixir 1.19.5
+Erlang 28.2
+JIT enabled: true
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 2 s
+reduction time: 0 ns
+parallel: 1
+inputs: none specified
+Estimated total run time: 36 s
+Excluding outliers: false
+
+Benchmarking JSONSchex defvalidator ...
+Benchmarking JSONSchex defvalidator? ...
+Benchmarking JSONSchex ~X valid? ...
+Benchmarking JSONSchex ~X validate ...
+Calculating statistics...
+Formatting results...
+
+Name                              ips        average  deviation         median         99th %
+JSONSchex defvalidator       557.44 K        1.79 μs   ±337.43%        1.71 μs        2.38 μs
+JSONSchex defvalidator?      546.59 K        1.83 μs   ±399.95%        1.71 μs        2.46 μs
+JSONSchex ~X valid?          183.57 K        5.45 μs   ±162.89%        5.21 μs        9.83 μs
+JSONSchex ~X validate        158.90 K        6.29 μs   ±117.11%           6 μs       12.04 μs
+
+Comparison:
+JSONSchex defvalidator       557.44 K
+JSONSchex defvalidator?      546.59 K - 1.02x slower +0.0356 μs
+JSONSchex ~X valid?          183.57 K - 3.04x slower +3.65 μs
+JSONSchex ~X validate        158.90 K - 3.51x slower +4.50 μs
+
+Memory usage statistics:
+
+Name                       Memory usage
+JSONSchex defvalidator          1.73 KB
+JSONSchex defvalidator?         1.73 KB - 1.00x memory usage +0 KB
+JSONSchex ~X valid?             4.52 KB - 2.61x memory usage +2.79 KB
+JSONSchex ~X validate           8.04 KB - 4.64x memory usage +6.30 KB
+
+**All measurements for memory usage were the same**
+
+========================================================================
+  Benchmark: module_order_invalid
+========================================================================
+Operating System: macOS
+CPU Information: Apple M2 Pro
+Number of Available Cores: 10
+Available memory: 16 GB
+Elixir 1.19.5
+Erlang 28.2
+JIT enabled: true
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 2 s
+reduction time: 0 ns
+parallel: 1
+inputs: none specified
+Estimated total run time: 36 s
+Excluding outliers: false
+
+Benchmarking JSONSchex defvalidator ...
+Benchmarking JSONSchex defvalidator? ...
+Benchmarking JSONSchex ~X valid? ...
+Benchmarking JSONSchex ~X validate ...
+Calculating statistics...
+Formatting results...
+
+Name                              ips        average  deviation         median         99th %
+JSONSchex defvalidator?     2728.33 K        0.37 μs  ±1195.86%        0.33 μs        0.46 μs
+JSONSchex ~X valid?          909.28 K        1.10 μs   ±689.58%           1 μs        1.42 μs
+JSONSchex ~X validate        155.64 K        6.43 μs   ±124.16%        6.13 μs          13 μs
+JSONSchex defvalidator       124.70 K        8.02 μs    ±81.43%        7.33 μs       22.71 μs
+
+Comparison:
+JSONSchex defvalidator?     2728.33 K
+JSONSchex ~X valid?          909.28 K - 3.00x slower +0.73 μs
+JSONSchex ~X validate        155.64 K - 17.53x slower +6.06 μs
+JSONSchex defvalidator       124.70 K - 21.88x slower +7.65 μs
+
+Memory usage statistics:
+
+Name                       Memory usage
+JSONSchex defvalidator?         0.50 KB
+JSONSchex ~X valid?             0.92 KB - 1.84x memory usage +0.42 KB
+JSONSchex ~X validate           8.91 KB - 17.83x memory usage +8.41 KB
+JSONSchex defvalidator         11.91 KB - 23.83x memory usage +11.41 KB
+
+**All measurements for memory usage were the same**
+
+========================================================================
+  Benchmark: module_batch_100_users_valid
+========================================================================
+Operating System: macOS
+CPU Information: Apple M2 Pro
+Number of Available Cores: 10
+Available memory: 16 GB
+Elixir 1.19.5
+Erlang 28.2
+JIT enabled: true
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 2 s
+reduction time: 0 ns
+parallel: 1
+inputs: none specified
+Estimated total run time: 36 s
+Excluding outliers: false
+
+Benchmarking JSONSchex defvalidator ...
+Benchmarking JSONSchex defvalidator? ...
+Benchmarking JSONSchex ~X valid? ...
+Benchmarking JSONSchex ~X validate ...
+Calculating statistics...
+Formatting results...
+
+Name                              ips        average  deviation         median         99th %
+JSONSchex defvalidator        10.74 K       93.09 μs     ±7.26%       90.71 μs      115.09 μs
+JSONSchex defvalidator?       10.47 K       95.55 μs    ±17.70%          93 μs      116.50 μs
+JSONSchex ~X valid?            6.38 K      156.68 μs     ±5.60%      154.13 μs      186.80 μs
+JSONSchex ~X validate          6.23 K      160.47 μs     ±5.69%      158.21 μs      191.65 μs
+
+Comparison:
+JSONSchex defvalidator        10.74 K
+JSONSchex defvalidator?       10.47 K - 1.03x slower +2.47 μs
+JSONSchex ~X valid?            6.38 K - 1.68x slower +63.60 μs
+JSONSchex ~X validate          6.23 K - 1.72x slower +67.38 μs
+
+Memory usage statistics:
+
+Name                       Memory usage
+JSONSchex defvalidator        112.50 KB
+JSONSchex defvalidator?       112.42 KB - 1.00x memory usage -0.07813 KB
+JSONSchex ~X valid?           168.98 KB - 1.50x memory usage +56.48 KB
+JSONSchex ~X validate         209.95 KB - 1.87x memory usage +97.45 KB
+
+**All measurements for memory usage were the same**
+
+========================================================================
+  Benchmark: module_batch_100_users_1st_invalid
+========================================================================
+Operating System: macOS
+CPU Information: Apple M2 Pro
+Number of Available Cores: 10
+Available memory: 16 GB
+Elixir 1.19.5
+Erlang 28.2
+JIT enabled: true
+
+Benchmark suite executing with the following configuration:
+warmup: 2 s
+time: 5 s
+memory time: 2 s
+reduction time: 0 ns
+parallel: 1
+inputs: none specified
+Estimated total run time: 36 s
+Excluding outliers: false
+
+Benchmarking JSONSchex defvalidator ...
+Benchmarking JSONSchex defvalidator? ...
+Warning: The function you are trying to benchmark is super fast, making measurements more unreliable!
+This holds especially true for memory measurements or when running with hooks.
+
+See: https://github.com/bencheeorg/benchee/wiki/Benchee-Warnings#fast-execution-warning
+
+You may disable this warning by passing print: [fast_warning: false] as configuration options.
+
+Benchmarking JSONSchex ~X valid? ...
+Benchmarking JSONSchex ~X validate ...
+Calculating statistics...
+Formatting results...
+
+Name                              ips        average  deviation         median         99th %
+JSONSchex defvalidator?       18.27 M      0.0547 μs  ±1759.60%      0.0500 μs      0.0667 μs
+JSONSchex ~X valid?            2.70 M        0.37 μs  ±1589.01%        0.33 μs        0.46 μs
+JSONSchex ~X validate       0.00622 M      160.72 μs     ±5.33%         158 μs      193.29 μs
+JSONSchex defvalidator      0.00611 M      163.69 μs     ±5.73%      161.21 μs      197.29 μs
+
+Comparison:
+JSONSchex defvalidator?       18.27 M
+JSONSchex ~X valid?            2.70 M - 6.76x slower +0.32 μs
+JSONSchex ~X validate       0.00622 M - 2936.57x slower +160.67 μs
+JSONSchex defvalidator      0.00611 M - 2990.80x slower +163.63 μs
+
+Memory usage statistics:
+
+Name                       Memory usage
+JSONSchex defvalidator?            0 KB
+JSONSchex ~X valid?            0.195 KB - ∞ x memory usage +0.195 KB
+JSONSchex ~X validate         210.09 KB - ∞ x memory usage +210.09 KB
+JSONSchex defvalidator        211.05 KB - ∞ x memory usage +211.05 KB
+
+**All measurements for memory usage were the same**

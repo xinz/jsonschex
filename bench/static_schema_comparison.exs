@@ -15,6 +15,7 @@
 #
 # Filter sections or adjust Benchee timings via env vars:
 #   BENCH=module mix run static_schema_comparison.exs
+#   BENCH=module BENCH_JSONSCHEX_ONLY=1 mix run static_schema_comparison.exs
 #   BENCH=short_circuit mix run static_schema_comparison.exs
 #   BENCH=formats mix run static_schema_comparison.exs
 #   BENCH_WARMUP=0.5 BENCH_TIME=1 BENCH_MEMORY_TIME=0.5 mix run static_schema_comparison.exs
@@ -34,6 +35,7 @@ parse_float_env = fn key, default ->
 end
 
 bench_filter = System.get_env("BENCH", "all") |> String.downcase()
+jsonschex_only? = System.get_env("BENCH_JSONSCHEX_ONLY") == "1"
 
 benchee_opts = [
   warmup: parse_float_env.("BENCH_WARMUP", 2.0),
@@ -47,7 +49,15 @@ run_bench = fn name, cases ->
     IO.puts("\n" <> String.duplicate("=", 72))
     IO.puts("  Benchmark: #{name}")
     IO.puts(String.duplicate("=", 72))
-    Benchee.run(cases, benchee_opts)
+    # Keep the shared fixture checks, but optionally time only JSONSchex jobs.
+    jobs =
+      if jsonschex_only? do
+        Map.filter(cases, fn {label, _} -> String.starts_with?(label, "JSONSchex") end)
+      else
+        cases
+      end
+
+    Benchee.run(jobs, benchee_opts)
   end
 end
 
@@ -412,6 +422,7 @@ run_bench.("module_batch_100_users_valid", %{
 
 run_bench.("module_batch_100_users_1st_invalid", %{
   "JSONSchex defvalidator?" => fn -> false = BenchJsonSchex.Validators.validate_batch_users?(batch_100_first_invalid) end,
+  "JSONSchex defvalidator" => fn -> {:error, _} = BenchJsonSchex.Validators.validate_batch_users(batch_100_first_invalid) end,
   "JSONSchex ~X valid?" => fn -> false = JSONSchex.valid?(jx_batch_schema, batch_100_first_invalid) end,
   "JSONSchex ~X validate" => fn -> {:error, _} = JSONSchex.validate(jx_batch_schema, batch_100_first_invalid) end,
   "JSV defschema valid? (cast: false)" => fn -> false = JSV.valid?(batch_100_first_invalid, jsv_batch_root, cast: false) end,

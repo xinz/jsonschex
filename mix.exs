@@ -30,22 +30,34 @@ defmodule JSONSchex.MixProject do
       extras: [
         "README.md",
         "CHANGELOG.md",
+        "guide/validation.md",
         "guide/defvalidator.md",
+        "guide/fragments.md",
         "guide/loader.md",
         "guide/dialect_and_vocabulary.md",
-        "guide/feature_matrix.md",
         "guide/content_and_format.md",
         "guide/regex_validation.md",
+        "guide/performance.md",
+        "guide/feature_matrix.md",
         "guide/test_suite.md"
       ],
       groups_for_extras: [
-        Guides: [
-          "guide/defvalidator.md",
+        "Getting Started": [
+          "guide/validation.md",
+          "guide/defvalidator.md"
+        ],
+        "Schemas and References": [
+          "guide/fragments.md",
           "guide/loader.md",
-          "guide/dialect_and_vocabulary.md",
-          "guide/feature_matrix.md",
+          "guide/dialect_and_vocabulary.md"
+        ],
+        "Validation Behavior": [
           "guide/content_and_format.md",
-          "guide/regex_validation.md",
+          "guide/regex_validation.md"
+        ],
+        "Performance and Compatibility": [
+          "guide/performance.md",
+          "guide/feature_matrix.md",
           "guide/test_suite.md"
         ]
       ],
@@ -61,6 +73,8 @@ defmodule JSONSchex.MixProject do
           JSONSchex.Types.Schema,
           JSONSchex.Types.Rule,
           JSONSchex.Types.Error,
+          JSONSchex.Types.ErrorContext,
+          JSONSchex.Types.ValidationContext,
           JSONSchex.ErrorFormatter
         ],
         Compiler: [

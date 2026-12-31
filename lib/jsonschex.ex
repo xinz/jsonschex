@@ -281,7 +281,7 @@ defmodule JSONSchex do
       defmodule MyApp.Validators do
         use JSONSchex
 
-        defvalidator :validate_email, ~X|%{"type" => "string", "format" => "email"}|f
+        defvalidator :validate_email, %{"type" => "string", "format" => "email"}, format_assertion: true
       end
   """
   defmacro __using__(_opts) do

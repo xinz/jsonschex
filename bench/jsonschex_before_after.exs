@@ -8,6 +8,7 @@
 #   BENCH=array mix run jsonschex_before_after.exs --baseline REVISION
 #   BENCH=inherited mix run jsonschex_before_after.exs --baseline REVISION
 #   BENCH=optimization mix run jsonschex_before_after.exs --baseline REVISION
+#   BENCH_EXCLUDE=case_a,case_b mix run jsonschex_before_after.exs --baseline REVISION
 #
 # Measurement durations default to the original comparison settings. Shorter
 # exploratory runs can override them with BENCH_WARMUP, BENCH_TIME, and
@@ -170,6 +171,12 @@ File.rm_rf!(baseline_directory)
 
 
 bench_filter = System.get_env("BENCH", "all") |> String.downcase()
+
+excluded_cases =
+  System.get_env("BENCH_EXCLUDE", "")
+  |> String.split(",")
+  |> Enum.map(&String.trim/1)
+  |> Enum.reject(&(&1 == ""))
 benchmark_order = System.get_env("BENCH_ORDER", "before_first") |> String.downcase()
 output_path = System.get_env("VERSION_BENCH_OUTPUT")
 results_key = {__MODULE__, :jsonschex_before_after_results}
@@ -226,12 +233,14 @@ end
 case_selected? = fn name ->
   optimization_case? = String.starts_with?(name, "optimization_")
 
-  case bench_filter do
-    "all" -> true
-    "inherited" -> !optimization_case?
-    "optimization" -> optimization_case?
-    filter -> String.contains?(name, filter)
-  end
+  # Exclude known contract changes explicitly rather than weakening result checks.
+  name not in excluded_cases and
+    case bench_filter do
+      "all" -> true
+      "inherited" -> !optimization_case?
+      "optimization" -> optimization_case?
+      filter -> String.contains?(name, filter)
+    end
 end
 
 case_metadata = fn name ->
@@ -1567,6 +1576,7 @@ if output_path do
       "# after_lib_dirty\t#{current_lib_dirty?}",
       "# bench_lock_sha256\t#{bench_lock_sha256}",
       "# bench_filter\t#{bench_filter}",
+      "# bench_exclude\t#{Enum.join(excluded_cases, ",")}",
       "# benchmark_order\t#{benchmark_order}",
       "# warmup_seconds\t#{warmup_seconds}",
       "# time_seconds\t#{time_seconds}",

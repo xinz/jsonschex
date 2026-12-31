@@ -1,12 +1,8 @@
 defmodule JSONSchex.Sigil do
   @moduledoc """
-  Compile-time sigils for static JSON Schema literals.
+  The `~X` sigil compiles a schema literal into a reusable schema value.
 
-  The primary sigil is `~X`, chosen to avoid the common `~J` conflict with
-  Jason while still feeling mnemonic for JSONSchex.
-
-  The sigil body is parsed as Elixir, not JSON, so the most ergonomic form is
-  an Elixir map or boolean literal.
+  The sigil body is parsed as Elixir, not JSON. Use a map or boolean literal.
 
   ## Examples
 

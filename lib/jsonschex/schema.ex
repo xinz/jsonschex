@@ -112,7 +112,14 @@ defmodule JSONSchex.Schema do
 
       iex> defmodule JSONSchexDefvalidatorExample do
       ...>   use JSONSchex
-      ...>   defvalidator :validate_user, ~X|%{"type" => "object", "required" => ["name", "age"], "properties" => %{"name" => %{"type" => "string", "minLength" => 1}, "age" => %{"type" => "integer", "minimum" => 0}}}|
+      ...>   defvalidator :validate_user, %{
+      ...>     "type" => "object",
+      ...>     "required" => ["name", "age"],
+      ...>     "properties" => %{
+      ...>       "name" => %{"type" => "string", "minLength" => 1},
+      ...>       "age" => %{"type" => "integer", "minimum" => 0}
+      ...>     }
+      ...>   }
       ...>   @email_schema %{"type" => "string", "format" => "email"}
       ...>   defvalidator :validate_email, @email_schema, format_assertion: true
       ...> end

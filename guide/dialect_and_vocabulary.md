@@ -22,7 +22,26 @@ The runtime compiler and `JSONSchex.Schema.compile!/2` follow the same rules:
 
 Recognized URIs are `http://json-schema.org/draft-07/schema` (with or without a trailing `#`) and `https://json-schema.org/draft/2020-12/schema`. Other URIs do not infer a draft. The option accepts only the strings `"draft7"` and `"draft2020_12"`; invalid values return `:invalid_draft`. The compile-time macro raises `CompileError` instead of returning these errors.
 
-For `compile_fragment/2`, draft detection uses the containing document's root `$schema`, not a nested fragment's declaration. Referenced external schemas declaring a different recognized draft are not automatically switched: their compilation reports a conflict. Cross-draft resolution remains outside this policy.
+For example, Draft 7 uses array-form `items` for positional checks. The declaration selects Draft 7 here; if you remove it, pass the draft explicitly:
+
+```elixir
+schema = %{
+  "$schema" => "http://json-schema.org/draft-07/schema#",
+  "type" => "array",
+  "items" => [%{"type" => "integer"}],
+  "additionalItems" => false
+}
+
+{:ok, compiled} = JSONSchex.compile(schema)
+:ok = JSONSchex.validate(compiled, [1])
+{:error, _errors} = JSONSchex.validate(compiled, [1, 2])
+
+{:ok, explicit} = JSONSchex.compile(Map.delete(schema, "$schema"), draft: "draft7")
+false = JSONSchex.valid?(explicit, [1, 2])
+{:error, %{rule: :draft_conflict}} = JSONSchex.compile(schema, draft: "draft2020_12")
+```
+
+For [fragment compilation and bundling](fragments.md), draft detection uses the containing document's root `$schema`, not a nested fragment's declaration. Referenced external schemas declaring a different recognized draft are not automatically switched: their compilation reports a conflict. Cross-draft resolution remains outside this policy.
 
 ## Meta-schema and vocabulary resolution
 
@@ -71,7 +90,7 @@ Notably, this built-in active set does **not** enable `format-assertion` by defa
 You can access this set programmatically:
 
 ```elixir
-iex> JSONSchex.Vocabulary.draft2020_12_defaults()
+iex> JSONSchex.Draft202012.Vocabulary.draft2020_12_defaults()
 [
   "https://json-schema.org/draft/2020-12/vocab/core",
   "https://json-schema.org/draft/2020-12/vocab/applicator",
@@ -88,7 +107,7 @@ iex> JSONSchex.Vocabulary.draft2020_12_defaults()
 JSONSchex also exposes the full set of vocabularies that the implementation understands. This capability set is used when validating required `$vocabulary` declarations:
 
 ```elixir
-iex> JSONSchex.Vocabulary.defaults()
+iex> JSONSchex.Draft202012.Vocabulary.defaults()
 [
   "https://json-schema.org/draft/2020-12/vocab/core",
   "https://json-schema.org/draft/2020-12/vocab/applicator",

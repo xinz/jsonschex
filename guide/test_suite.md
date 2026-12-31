@@ -30,35 +30,51 @@ Focused regressions live in `test/draft7_compatibility_test.exs`. The runner ena
 
 JSONSchex uses a test runner that scans `test/fixtures/JSON-Schema-Test-Suite/validation/tests`, filters each test case by its `compatibility` constraint for the target draft, wires any per-case `externalSchemas` into the schema loader, and executes all eligible JSON files, excluding the paths and suites listed above.
 
-The JSON Schema Test Suite is included as a Git submodule (see `.gitmodules` in the repository root).
-
-You can run the full test suite with:
-
-```bash
-mix test
-```
-
-The suite runner is invoked in separate test files:
-
-- `test/official_jsts_test.exs` for Draft 2020-12
-- `test/official_jsts_draft7_test.exs` for Draft 7
-
 ## Running tests
 
-### Run all tests
+### Initialize the pinned fixtures
 
-```bash
+From the repository root, initialize the [official JSON Schema Test Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite) and [RFC 6570 URI Template tests](https://github.com/uri-templates/uritemplate-test) before running tests or building a container:
+
+```sh
+git submodule update --init --recursive
+mix deps.get
 mix test
 ```
 
-This executes the entire test suite, including Draft 7 and Draft 2020-12 (except exclusions).
+Use the pinned revisions for reproducible runs. Only when deliberately updating the official JSON Schema fixtures, run:
 
-### Run one draft's suite
+```sh
+git submodule update --remote -- test/fixtures/JSON-Schema-Test-Suite
+git submodule status -- test/fixtures/JSON-Schema-Test-Suite
+```
 
-```bash
+### Run focused suites
+
+```sh
+# Draft 2020-12 and Draft 7, respectively.
 mix test test/official_jsts_test.exs
 mix test test/official_jsts_draft7_test.exs
+
+# Run only tests tagged with :performance.
+mix test --only performance
+
+# Run the full suite with performance tests and treat warnings as errors.
+mix test --warnings-as-errors --include performance --seed 0
 ```
+
+The tagged tests check regressions. For throughput and memory comparisons, use the [benchmark suites](performance.md#reproduce-the-comparisons).
+
+### Test in an Alpine container
+
+The repository Dockerfile uses `elixir:1.20.5-otp-29-alpine`. It copies the initialized fixtures into the image, compiles in `MIX_ENV=test`, and runs `mix test --warnings-as-errors` by default:
+
+```sh
+docker build -t jsonschex-test .
+docker run --rm jsonschex-test
+```
+
+You can substitute `podman` for `docker` in both commands.
 
 ### Run with verbose output
 

@@ -8,9 +8,11 @@ Thanks to all Elixir open source projects that make this ecosystem great.
 
 ### Prerequisites
 
-Install dependencies from the project root:
+Install dependencies from the repository root, then install the separate benchmark project's dependencies. Run the remaining commands from `bench/`:
 
 ```bash
+mix deps.get
+cd bench
 mix deps.get
 ```
 
@@ -43,11 +45,14 @@ BENCH=module mix run static_schema_comparison.exs
 BENCH=short_circuit mix run static_schema_comparison.exs
 BENCH=formats mix run static_schema_comparison.exs
 
+# Time only JSONSchex jobs (the shared fixture checks still run)
+BENCH=module BENCH_JSONSCHEX_ONLY=1 mix run static_schema_comparison.exs
+
 # Customize Benchee durations (seconds)
 BENCH=module BENCH_WARMUP=0.5 BENCH_TIME=1 BENCH_MEMORY_TIME=0.5 mix run static_schema_comparison.exs
 ```
 
-Local benchmark results are saved [here](./static_schema_comparison_results.txt).
+See the [JSONSchex-only module results at `42daad8`](./results/42daad8/module.txt) and the [earlier full comparison](./static_schema_comparison_results.txt).
 
 ### JSONSchex Version Comparison
 
@@ -68,6 +73,8 @@ BENCH=optimization BENCH_ORDER=before_first \
 mix run jsonschex_before_after.exs --baseline <revision>
 ```
 
+If a release changes the expected result for a fixture, use `BENCH_EXCLUDE` with comma-separated exact case names. Surrounding whitespace and empty entries are ignored. Check the names against the fixtures: unknown names do not raise an error. Record why each case is excluded. The default excludes nothing; mismatched results still stop the run.
+
 Set `VERSION_BENCH_OUTPUT` to write raw per-case statistics as TSV. The output includes each case's origin, operation, and optimization focus, together with revision/source fingerprints, dirty state, measurement durations, filter, and runtime versions needed to audit the run.
 
-See this [PR](https://github.com/xinz/jsonschex/pull/13) for the current methodology and results.
+See the [0.12.0 comparison](../guide/performance.md#version-comparison) for the measured workloads, exclusions, and reproduction commands. [PR #13](https://github.com/xinz/jsonschex/pull/13) documents the original methodology.
