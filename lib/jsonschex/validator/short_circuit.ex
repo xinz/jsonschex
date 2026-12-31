@@ -1309,16 +1309,35 @@ defmodule JSONSchex.Validator.ShortCircuit do
     end
   end
 
+  # Generated predicates can specialize the intervening checks. Defer them
+  # until the first sibling succeeds, even if the matchers cannot be paired.
+  @doc false
+  @spec valid_pattern_pair?([Rule.t()], term(), ValidationContext.t(), (-> boolean())) :: boolean()
+  def valid_pattern_pair?([_, _] = pair, data, ctx, between) when is_map(data) and map_size(data) > 0 do
+    case step_pattern_rules(pair, data, ctx, nil, between) do
+      {:ok, [], nil} -> true
+      {:ok, [second], nil} -> between.() and check_rule(second.name, second.params, data, ctx)
+      :error -> false
+    end
+  end
+
+  def valid_pattern_pair?(_pair, _data, _ctx, between), do: between.()
+
   # Keep the original rule and key order: validating an additional value while
   # scanning patterns could skip a later regex abort, or invoke a loader early.
   # nil means boolean-only validation, including already saturated objects.
-  defp step_pattern_rules([%Rule{name: name, params: params} | rest] = rules, data, ctx, acc) do
+  @compile {:inline, step_pattern_rules: 4}
+  defp step_pattern_rules([_ | rest] = rules, data, ctx, acc) do
+    step_pattern_rules(rules, data, ctx, acc, rest)
+  end
+
+  defp step_pattern_rules([%Rule{name: name, params: params} | rest] = rules, data, ctx, acc, between) do
     with {patterns, %{always_valid?: false} = additional} <- JSONSchex.Validator.matching_pattern_rules(rules),
          false <- is_nil(acc) and Enum.all?(patterns, &match?({_, %Schema{rules: []}, _}, &1)) do
       iter = :maps.next(:maps.iterator(data))
 
       with {:ok, pending, acc} <- classify_keys(iter, name, patterns, additional, ctx, acc, []),
-           {:ok, tail, acc} <- run_between(rest, data, ctx, acc),
+           {:ok, tail, acc} <- run_between(between, data, ctx, acc),
            {:ok, acc} <- validate_pending(:lists.reverse(pending), patterns, additional.schema, ctx, acc) do
         {:ok, tail, acc}
       end
@@ -1333,6 +1352,10 @@ defmodule JSONSchex.Validator.ShortCircuit do
 
   defp run_between([%Rule{name: name} | tail], _data, _ctx, acc)
        when name in [:patternProperties, :additionalProperties], do: {:ok, tail, acc}
+
+  defp run_between(check, _data, _ctx, nil) when is_function(check, 0) do
+    if check.(), do: {:ok, [], nil}, else: :error
+  end
 
   defp run_between(rules, data, ctx, acc) do
     {between, [_sibling | tail]} =
