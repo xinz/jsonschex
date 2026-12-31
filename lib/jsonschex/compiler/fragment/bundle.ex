@@ -93,7 +93,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     entry = layout.effective_entry(if path == [], do: document, else: entry_schema)
     defs_owner = layout.definitions_owner(entry, context.resource)
     entry_base = ResourceContext.effective_base(entry, context.inherited_base, draft)
-    context = Map.put(context, :entry_base, entry_base)
+    compact? = draft == "draft2020_12" and Keyword.get(opts, :compact, true) == true
+    context = Map.merge(context, %{entry_base: entry_base, compact?: compact?})
 
     # Validate the final storage destination before I/O, but discover references
     # against the original document, before any keywords are moved or merged.
@@ -122,6 +123,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       graph: graph,
       storage: storage,
       required_children: required_children(graph),
+      compact?: context.compact? and can_compact_anchors?(graph, rewrite),
       next_external_index: map_size(resources) + 1
     }
 
@@ -1593,12 +1595,33 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
+  defp can_compact_anchors?(graph, rewrite) do
+    map_size(graph.reachable_anchors) > 1 and
+      map_size(graph.external_resources) == 0 and
+      ReferenceRewrite.empty?(rewrite) and
+      only_anchor_refs?(graph)
+  end
 
-  defp mount_anchor_groups(bundle, groups, _assembly, pending) when map_size(groups) == 0,
+  # A pointer can enter an extension through any ancestor, even across $id.
+  defp only_anchor_refs?(%{visited_refs: refs, reachable_anchors: anchors}) do
+    Enum.all?(refs, fn {{uri, _}, _} -> is_map_key(anchors, uri) end)
+  end
+
+  defp mount_anchor_groups(bundle, groups, assembly, pending, compact? \\ false)
+  defp mount_anchor_groups(bundle, groups, _assembly, pending, _compact?) when map_size(groups) == 0,
     do: {:ok, bundle, pending}
 
-  defp mount_anchor_groups(bundle, groups, %{storage: storage} = assembly, pending) do
+  defp mount_anchor_groups(bundle, groups, %{storage: storage} = assembly, pending, compact?) do
     bundle_base = storage_key(bundle, assembly)
+
+    # Compaction matches the original owner. Mount parents before a child
+    # write changes their contents, regardless of map enumeration order.
+    groups =
+      if compact? and map_size(groups) > 1 do
+        Enum.sort_by(groups, fn {path, _} -> {length(path), path} end)
+      else
+        groups
+      end
 
     Enum.reduce_while(groups, {:ok, bundle, pending}, fn {path, group}, {:ok, acc, pending} ->
       route = owner_route(path)
@@ -1611,6 +1634,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       with :ok <- Storage.validate_defs(owner, container),
            defs = anchor_definitions(group, base, assembly),
            {:ok, defs, pending} <- mount_nested_anchors(defs, base, assembly, pending) do
+        owner = if compact?, do: Layout.Draft202012.compact_owner(owner, group, assembly.graph), else: owner
         mounted = Storage.put_defs(storage, owner, bases, defs, container)
         updated = if route == [], do: mounted, else: put_in(acc, route, mounted)
         {:cont, {:ok, updated, pending}}
@@ -1631,7 +1655,8 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       fragment, base, pending, assembly.graph.pointer_anchors
     )
 
-    with {:ok, mounted, pending} <- mount_anchor_groups(fragment, groups, assembly, pending) do
+    # Only this temporary fragment consists entirely of generated anchor copies.
+    with {:ok, mounted, pending} <- mount_anchor_groups(fragment, groups, assembly, pending, assembly.compact?) do
       {:ok, mounted["$defs"], pending}
     end
   end

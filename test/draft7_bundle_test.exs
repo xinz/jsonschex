@@ -8,6 +8,14 @@ defmodule JSONSchex.Test.Draft7Bundle do
   @target %{"$id" => "#hit", "const" => 1}
   @fake %{"$id" => "#hit", "const" => 2}
 
+  test "compact does not change Draft 7 anchor mounting" do
+    doc = %{"entry" => %{"$ref" => "#hit"}, "extension" => @target}
+    assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, @opts)
+    for compact <- [true, false] do
+      assert {:ok, ^bundle} = JSONSchex.bundle_fragment(doc, [compact: compact] ++ @opts)
+    end
+  end
+
   test "root ref siblings are pointer data, not validation rules or named resources" do
     for pointer <- ["#/definitions/x", "#/properties/x", "#/allOf/0"] do
       doc = %{

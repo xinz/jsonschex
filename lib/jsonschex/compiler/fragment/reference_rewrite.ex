@@ -14,6 +14,14 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
     optional(String.t()) => %{optional(:anchor) => String.t(), slot: [String.t()], keys: [String.t()], root?: boolean()}
   }
 
+  # Only address changes require rewriting; derived routes and caches do not.
+  defguardp is_empty_plan(plan)
+            when map_size(plan.redirects) == 0 and map_size(plan.relocations) == 0 and
+                   map_size(plan.missing_rewrites) == 0
+
+  @spec empty?(%__MODULE__{}) :: boolean()
+  def empty?(plan), do: is_empty_plan(plan)
+
   @spec new(map(), relocations(), map(), map(), map()) :: %__MODULE__{}
   def new(graph, relocations, entry, missing_rewrites, reserved_targets) do
     redirects = Map.reject(graph.base_aliases, fn {base, target} -> base == target end)
@@ -25,7 +33,9 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
       missing_rewrites: missing_rewrites
     }
 
-    if map_size(redirects) > 0 or map_size(relocations) > 0 or map_size(missing_rewrites) > 0 do
+    if empty?(plan) do
+      plan
+    else
       relocated? = fn base, fragment ->
         transform_pointer(fragment, base, relocations, missing_rewrites) != fragment
       end
@@ -34,8 +44,6 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
       plan = %{plan | pointer_roots: graph.pointer_roots, anchors: graph.anchors, pointers: routes, targets: targets}
       prepare_nested_resources(plan, graph)
-    else
-      plan
     end
   end
 
@@ -95,8 +103,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
   end
 
   def resource(value, base, plan, role, path \\ nil)
-  def resource(value, _base, %{redirects: redirects, relocations: moves, missing_rewrites: missing}, _role, _path)
-      when map_size(redirects) == 0 and map_size(moves) == 0 and map_size(missing) == 0, do: value
+  def resource(value, _base, plan, _role, _path) when is_empty_plan(plan), do: value
 
   def resource(schema, base, plan, role, path) when is_map(schema) do
     object(schema, base, plan, role, path, true)
@@ -133,8 +140,7 @@ defmodule JSONSchex.Compiler.Fragment.ReferenceRewrite do
 
   def rewrite(value, base, plan, role, path \\ nil)
 
-  def rewrite(value, _base, %{redirects: redirects, relocations: moves, missing_rewrites: missing}, _role, _path)
-      when map_size(redirects) == 0 and map_size(moves) == 0 and map_size(missing) == 0, do: value
+  def rewrite(value, _base, plan, _role, _path) when is_empty_plan(plan), do: value
 
   def rewrite(value, _base, %{route: route}, :instance, _) when map_size(route) == 0, do: value
 
