@@ -31,6 +31,65 @@ defmodule JSONSchex.StaticCompiler do
     {expr, Enum.reverse(final_state.helpers), final_state.may_abort?}
   end
 
+  # Escaping a Regex can emit a fresh pattern import at each occurrence.
+  # Bind identical escaped expressions once per schema/context, preserving the
+  # runtime's strict matcher identity check without comparing regex sources.
+  @doc false
+  @spec escape(Schema.t() | ValidationContext.t() | [Rule.t()]) :: Macro.t()
+  def escape(value) do
+    ast = Macro.escape(value)
+    if has_sibling_patterns?(value) and not Macro.quoted_literal?(ast) do
+      share_regexes(ast)
+    else
+      ast
+    end
+  end
+
+  # Check compiled rules and reference targets before walking the larger AST.
+  # Diagnostics also classify keys for always-valid additionalProperties.
+  defp has_sibling_patterns?(%Rule{name: :additionalProperties, params: %{patterns: [_ | _]}}), do: true
+  defp has_sibling_patterns?(%Rule{name: name}) when name in [:const, :enum], do: false
+  defp has_sibling_patterns?(%Rule{params: params}), do: has_sibling_patterns?(params)
+  defp has_sibling_patterns?(%Schema{} = schema) do
+    has_sibling_patterns?(schema.rules) or has_sibling_patterns?(schema.local_refs) or has_sibling_patterns?(schema.defs)
+  end
+
+  defp has_sibling_patterns?(%ValidationContext{} = ctx) do
+    has_sibling_patterns?(ctx.root_schema) or has_sibling_patterns?(ctx.local_refs) or
+      has_sibling_patterns?(ctx.resource_defs) or has_sibling_patterns?(ctx.scope_stack)
+  end
+
+  defp has_sibling_patterns?(%Regex{}), do: false
+  defp has_sibling_patterns?(%MapSet{}), do: false
+  defp has_sibling_patterns?(map) when is_map(map), do: has_sibling_patterns?(:maps.values(map))
+  defp has_sibling_patterns?(tuple) when is_tuple(tuple), do: has_sibling_patterns?(Tuple.to_list(tuple))
+  defp has_sibling_patterns?(list) when is_list(list), do: Enum.any?(list, &has_sibling_patterns?/1)
+  defp has_sibling_patterns?(_), do: false
+
+  defp share_regexes(ast) do
+    {shared, {_vars, bindings, reused?}} =
+      Macro.prewalk(ast, {%{}, [], false}, fn
+        {:%{}, _, fields} = node, acc ->
+          if {:__struct__, Regex} in fields, do: bind_regex(node, acc), else: {node, acc}
+
+        node, acc -> {node, acc}
+      end)
+
+    if reused?, do: prepend_stmts(Enum.reverse(bindings), shared), else: ast
+  end
+
+  defp bind_regex(regex, {vars, bindings, reused?}) do
+    case vars do
+      %{^regex => var} ->
+        {var, {vars, bindings, true}}
+
+      _ ->
+        var = Macro.unique_var(:regex, __MODULE__)
+        binding = quote do: unquote(var) = unquote(regex)
+        {var, {Map.put(vars, regex, var), [binding | bindings], reused?}}
+    end
+  end
+
   # --- Schema Node Compilation ---
 
   # Static traversal only follows structural children. Compute their context at
@@ -63,6 +122,7 @@ defmodule JSONSchex.StaticCompiler do
       fallback_schema(schema, var, state)
     else
       narrowed_type = extract_single_type(rules)
+      rules = group_pattern_siblings(rules)
 
       # Optimize the common object pattern: type == "object" + required + properties
       case extract_object_bundle(rules, narrowed_type) do
@@ -80,6 +140,36 @@ defmodule JSONSchex.StaticCompiler do
         :none ->
           compile_rule_list(rules, narrowed_type, schema, var, state)
       end
+    end
+  end
+
+  # Keep the pair together before object specialization splits at properties.
+  # Compile the intervening local rules separately without moving them.
+  @pattern_rules [:patternProperties, :additionalProperties]
+  defp group_pattern_siblings(rules) do
+    case Enum.filter(rules, &(&1.name in @pattern_rules)) do
+      [first, second] when first.name != second.name ->
+        {before, [_ | rest]} = Enum.split_while(rules, &(&1.name != first.name))
+        {between, [_ | tail]} = Enum.split_while(rest, &(&1.name != second.name))
+        {pattern, additional} = if first.name == :patternProperties, do: {first, second}, else: {second, first}
+
+        cond do
+          not match?(%{always_valid?: false, patterns: [_ | _]}, additional.params) or
+              not Enum.all?(between, &JSONSchex.Compiler.is_local_rule(&1.name)) ->
+            rules
+
+          # Predefined true patterns cannot abort or reject in boolean mode.
+          # Keep adjacent pairs in one fallback, but never wrap properties for a no-op.
+          between != [] and Enum.all?(pattern.params, &match?({_, %Schema{rules: []}, _}, &1)) ->
+            List.delete(rules, pattern)
+
+          true ->
+            group = %{name: :pattern_siblings, pair: [first, second], between: between}
+            before ++ [group | tail]
+        end
+
+      _ ->
+        rules
     end
   end
 
@@ -146,7 +236,7 @@ defmodule JSONSchex.StaticCompiler do
     extract_bundle_guards(rest, seen_type?, req_keys, kept_rev)
   end
 
-  defp extract_bundle_guards([%Rule{name: name} = rule | rest], seen_type?, req_keys, kept_rev) do
+  defp extract_bundle_guards([%{name: name} = rule | rest], seen_type?, req_keys, kept_rev) do
     if (seen_type? and req_keys != nil) or JSONSchex.Compiler.is_guard_rule(name) do
       extract_bundle_guards(rest, seen_type?, req_keys, [rule | kept_rev])
     else
@@ -920,6 +1010,24 @@ defmodule JSONSchex.StaticCompiler do
     {ast, state}
   end
 
+  defp compile_rule(%{name: :pattern_siblings, pair: pair, between: []}, _type, schema, var, state) do
+    fallback_schema(%{schema | rules: pair}, var, state)
+  end
+
+  defp compile_rule(%{name: :pattern_siblings, pair: pair, between: between}, type, schema, var, state) do
+    {check, state} = compile_rule_list(between, type, schema, var, state)
+    {context_helper, state} = fallback_context(state)
+
+    ast =
+      quote do
+        ShortCircuit.valid_pattern_pair?(unquote(escape(pair)), unquote(var), unquote(context_helper)(), fn ->
+          unquote(check)
+        end)
+      end
+
+    {ast, %{state | may_abort?: true}}
+  end
+
   # Hybrid fallback for any remaining rule (e.g. patternProperties, additionalProperties with schema/patterns,
   # prefixItems, tuple items, contains, dependentRequired/Schemas, content*, etc.)
   defp compile_rule(%Rule{} = rule, _type, schema, var, state) do
@@ -972,12 +1080,24 @@ defmodule JSONSchex.StaticCompiler do
     end
   end
 
+  # At the root, valid_entry?/3 accepts the schema itself as the initial scope.
+  # Embedding a separate context would import the same regexes a second time.
+  defp fallback_schema(%Schema{} = schema, var, state) when schema === state.context.root_schema do
+    ast =
+      quote do
+        root = unquote(escape(schema))
+        ShortCircuit.valid_entry?(root, unquote(var), root)
+      end
+
+    {ast, %{state | may_abort?: true}}
+  end
+
   defp fallback_schema(%Schema{} = schema, var, state) do
     {context_helper, state} = fallback_context(state)
 
     ast =
       quote do
-        ShortCircuit.valid_entry?(unquote(Macro.escape(schema)), unquote(var), unquote(context_helper)())
+        ShortCircuit.valid_entry?(unquote(escape(schema)), unquote(var), unquote(context_helper)())
       end
 
     # Interpreted rules can resolve references or run PCRE at runtime.
@@ -988,7 +1108,7 @@ defmodule JSONSchex.StaticCompiler do
   # predicates never emit a context helper or construct a context at runtime.
   defp fallback_context(%{context_helper: nil} = state) do
     {name, state} = next_helper_name("scope", state)
-    helper = quote do: defp(unquote(name)(), do: unquote(Macro.escape(state.context)))
+    helper = quote do: defp(unquote(name)(), do: unquote(escape(state.context)))
     {name, %{state | helpers: [helper | state.helpers], context_helper: name}}
   end
 

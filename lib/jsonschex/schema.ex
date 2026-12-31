@@ -216,7 +216,7 @@ defmodule JSONSchex.Schema do
         unquote_splicing(helper_defs)
       end
     else
-      escaped_compiled = escape_embeddable!(compiled, caller, source)
+      escaped_compiled = escape_embeddable!(compiled, caller, source, &StaticCompiler.escape/1)
       pred_name = String.to_atom(name_str <> "?")
       detailed = quote do: JSONSchex.validate(unquote(escaped_compiled), data)
 
@@ -356,8 +356,8 @@ defmodule JSONSchex.Schema do
     end
   end
 
-  defp escape_embeddable!(compiled, caller, source) do
-    Macro.escape(compiled)
+  defp escape_embeddable!(compiled, caller, source, escape \\ &Macro.escape/1) do
+    escape.(compiled)
   rescue
     error in ArgumentError ->
       raise_compile_error!(
