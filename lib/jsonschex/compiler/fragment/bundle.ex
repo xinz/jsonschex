@@ -123,7 +123,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
       graph: graph,
       storage: storage,
       required_children: required_children(graph),
-      compact?: context.compact? and compact_anchors?(graph, rewrite),
+      compact?: context.compact? and can_compact_anchors?(graph, rewrite),
       next_external_index: map_size(resources) + 1
     }
 
@@ -1595,14 +1595,16 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end
   end
 
+  defp can_compact_anchors?(graph, rewrite) do
+    map_size(graph.reachable_anchors) > 1 and
+      map_size(graph.external_resources) == 0 and
+      ReferenceRewrite.empty?(rewrite) and
+      only_anchor_refs?(graph)
+  end
 
   # A pointer can enter an extension through any ancestor, even across $id.
-  # Restrict compaction to local named references with no address rewrites.
-  defp compact_anchors?(graph, rewrite) do
-    map_size(graph.reachable_anchors) > 1 and map_size(graph.external_resources) == 0 and
-      map_size(rewrite.relocations) == 0 and map_size(rewrite.redirects) == 0 and
-      map_size(rewrite.missing_rewrites) == 0 and
-      Enum.all?(graph.visited_refs, fn {{uri, _}, _} -> is_map_key(graph.reachable_anchors, uri) end)
+  defp only_anchor_refs?(%{visited_refs: refs, reachable_anchors: anchors}) do
+    Enum.all?(refs, fn {{uri, _}, _} -> is_map_key(anchors, uri) end)
   end
 
   defp mount_anchor_groups(bundle, groups, assembly, pending, compact? \\ false)
