@@ -112,6 +112,24 @@ defmodule JSONSchex.Formats.RegressionTest do
     assert {:error, _} = Formats.validate("date-time", "1985-04-12T23:20:50+01")
   end
 
+  test "IRI private-use characters are allowed only in the query, before the fragment" do
+    for {format, base} <- [{"iri", "https://例.test/"}, {"iri-reference", ""}],
+        codepoint <- [0xE000, 0xF8FF, 0xF0000, 0xFFFFD, 0x100000, 0x10FFFD] do
+      char = <<codepoint::utf8>>
+
+      for suffix <- ["?q=" <> char, "?q=?" <> char <> "#片", "#" <> URI.encode(char)] do
+        assert Formats.valid?(format, base <> suffix)
+        assert :ok = Formats.validate(format, base <> suffix)
+      end
+
+      for suffix <- ["path/", "#q=", "?q=x#", "#?q=", "?q=x#?", "%3Fq="] do
+        input = base <> suffix <> char
+        refute Formats.valid?(format, input)
+        assert {:error, %ErrorContext{contrast: ^format, input: ^input}} = Formats.validate(format, input)
+      end
+    end
+  end
+
   test "URI template prefix modifiers are one to four digits and non-zero" do
     assert URITemplate.valid?("{v:9999}")
     refute URITemplate.valid?("{v:0}")

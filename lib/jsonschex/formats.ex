@@ -151,13 +151,26 @@ defmodule JSONSchex.Formats do
   defp format_valid?(_, _), do: true # Unknown formats pass by default
 
   defp valid_iri?(data, uri_format) do
-    if String.valid?(data) do
+    if valid_iri_chars?(data, :before_query) do
       uri = Regex.replace(~r/[^\x00-\x7F]/u, data, &URI.encode/1)
       format_valid?(uri_format, uri)
     else
       false
     end
   end
+
+  # RFC 3987 §2.2 permits raw iprivate characters only in iquery. Check before
+  # percent-encoding, since escaped octets are legal even in a fragment.
+  defp valid_iri_chars?(<<>>, _part), do: true
+  defp valid_iri_chars?(<<??, rest::binary>>, :before_query), do: valid_iri_chars?(rest, :query)
+  defp valid_iri_chars?(<<?#, rest::binary>>, _part), do: valid_iri_chars?(rest, :fragment)
+
+  defp valid_iri_chars?(<<cp::utf8, _::binary>>, part)
+       when part != :query and (cp in 0xE000..0xF8FF or cp in 0xF0000..0xFFFFD or cp in 0x100000..0x10FFFD),
+       do: false
+
+  defp valid_iri_chars?(<<_::utf8, rest::binary>>, part), do: valid_iri_chars?(rest, part)
+  defp valid_iri_chars?(_, _part), do: false
 
   # URI syntax is ASCII. Check raw bytes without decoding percent-encoded octets.
   defp valid_uri_encoding?(<<>>), do: true
