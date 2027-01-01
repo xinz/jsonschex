@@ -112,6 +112,68 @@ defmodule JSONSchex.Formats.RegressionTest do
     assert {:error, _} = Formats.validate("date-time", "1985-04-12T23:20:50+01")
   end
 
+  test "IRI ucschar boundaries apply to paths, queries and fragments in both drafts" do
+    valid = [0xA0, 0xD7FF, 0xF900, 0xFDCF, 0xFDF0, 0xFFEF, 0x10000, 0xDFFFD, 0xE1000, 0xEFFFD]
+    invalid = [0x80, 0x9F, 0xFDD0, 0xFDEF, 0xFFF0, 0xFFFD, 0xFFFE, 0xFFFF, 0xE0000, 0xE0FFF]
+
+    for draft <- ["draft7", "draft2020_12"],
+        {format, base} <- [{"iri", "https://e.test/"}, {"iri-reference", ""}] do
+      {:ok, schema} = JSONSchex.compile(%{"format" => format}, draft: draft, format_assertion: true)
+
+      for prefix <- ["path/", "?q=", "#"], cp <- valid do
+        input = base <> prefix <> <<cp::utf8>>
+        assert JSONSchex.valid?(schema, input)
+        assert :ok = JSONSchex.validate(schema, input)
+      end
+
+      for prefix <- ["path/", "?q=", "#"], cp <- invalid do
+        input = base <> prefix <> <<cp::utf8>>
+        refute JSONSchex.valid?(schema, input)
+        assert {:error, [%Error{rule: :format, path: [], value: ^input}]} = JSONSchex.validate(schema, input)
+      end
+    end
+  end
+
+  test "IRI queries exclude the last two code points of every supplementary plane" do
+    # Planes 15 and 16 end in iprivate, so the last permitted value is valid in a query only.
+    for {format, base} <- [{"iri", "https://e.test/"}, {"iri-reference", ""}], plane <- 1..16 do
+      last = plane * 0x10000 + 0xFFFD
+      assert Formats.valid?(format, base <> "?q=" <> <<last::utf8>>)
+
+      for cp <- [last + 1, last + 2] do
+        refute Formats.valid?(format, base <> "?q=" <> <<cp::utf8>>)
+      end
+    end
+  end
+
+  test "IRI validation distinguishes raw characters from percent-encoded octets" do
+    for {format, base} <- [{"iri", "https://e.test/"}, {"iri-reference", ""}] do
+      assert Formats.valid?(format, base <> "%C2%80?q=%EF%B7%90#%F4%8F%BF%BF")
+      refute Formats.valid?(format, base <> "?q=%C2%8")
+      refute Formats.valid?(format, base <> "?q=" <> <<0xE2, 0x82>>)
+      refute Formats.valid?(format, base <> "#" <> <<0xF4, 0x90, 0x80, 0x80>>)
+    end
+  end
+
+  test "IRI encoding preserves ASCII syntax, existing escapes and the scheme requirement" do
+    for {format, base} <- [{"iri", "https://example.org/"}, {"iri-reference", ""}] do
+      assert Formats.valid?(format, base <> "a%2fb/é中😀?q=%23#片")
+
+      for suffix <- ["a b", "a%2", "a%zz", "é b", "é%2", "%2中", "中%zz", "😀#a#b"] do
+        refute Formats.valid?(format, base <> suffix), suffix
+      end
+    end
+
+    for path <- ["a/b", "a/中"] do
+      assert Formats.valid?("iri-reference", path)
+      refute Formats.valid?("iri", path)
+    end
+
+    for format <- ["uri", "uri-reference"], suffix <- ["é", "?q=界", "#片"] do
+      refute Formats.valid?(format, "https://example.org/" <> suffix)
+    end
+  end
+
   test "IRI private-use characters are allowed only in the query, before the fragment" do
     for {format, base} <- [{"iri", "https://例.test/"}, {"iri-reference", ""}],
         codepoint <- [0xE000, 0xF8FF, 0xF0000, 0xFFFFD, 0x100000, 0x10FFFD] do

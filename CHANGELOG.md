@@ -57,7 +57,7 @@
 
 - Require `ex_json_pointer` `~> 0.11.1` and accept line feeds and literal `#` in `relative-json-pointer` tokens such as `0/#key`. ([#91](https://github.com/xinz/jsonschex/pull/91))
 - Fix ECMA-262 `.` matching to exclude all four line terminators by default: LF, CR, U+2028, and U+2029. ([#91](https://github.com/xinz/jsonschex/pull/91))
-- Reject raw Unicode private-use characters outside the query component of `iri` and `iri-reference` values. ([#91](https://github.com/xinz/jsonschex/pull/91))
+- Limit raw non-ASCII characters in `iri` and `iri-reference` to the `ucschar` ranges in RFC 3987. Queries also allow private-use characters. ([#91](https://github.com/xinz/jsonschex/pull/91))
 - Speed up common patterns in `patternProperties` and `additionalProperties` and reduce matcher compilation costs. ([#24](https://github.com/xinz/jsonschex/pull/24), [#36](https://github.com/xinz/jsonschex/pull/36), [#39](https://github.com/xinz/jsonschex/pull/39))
 - Fix ECMA-262 escape handling and Unicode whitespace matching for `\S` inside character classes. ([#30](https://github.com/xinz/jsonschex/pull/30), [#47](https://github.com/xinz/jsonschex/pull/47))
 - Reject unmatched quotes and control characters in `email` and `idn-email` local parts. Enforce the 64-byte limit for `idn-email`. ([#69](https://github.com/xinz/jsonschex/pull/69))

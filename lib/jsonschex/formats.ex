@@ -103,17 +103,10 @@ defmodule JSONSchex.Formats do
     JSONSchex.Formats.IP.valid_ipv6?(data)
   end
 
-  defp format_valid?("uri", data) do
-    valid_uri_encoding?(data) and
-      match?({:ok, %URI{scheme: s}} when s != nil and s != "", URI.new(data))
-  end
-
-  defp format_valid?("uri-reference", data) do
-    valid_uri_encoding?(data) and match?({:ok, _}, URI.new(data))
-  end
-
-  defp format_valid?("iri", data), do: valid_iri?(data, "uri")
-  defp format_valid?("iri-reference", data), do: valid_iri?(data, "uri-reference")
+  defp format_valid?("uri", data), do: valid_uri?(data, :uri, :absolute)
+  defp format_valid?("uri-reference", data), do: valid_uri?(data, :uri, :reference)
+  defp format_valid?("iri", data), do: valid_uri?(data, :iri, :absolute)
+  defp format_valid?("iri-reference", data), do: valid_uri?(data, :iri, :reference)
 
   defp format_valid?("uri-template", data) do
     JSONSchex.Formats.URITemplate.valid?(data)
@@ -150,37 +143,57 @@ defmodule JSONSchex.Formats do
 
   defp format_valid?(_, _), do: true # Unknown formats pass by default
 
-  defp valid_iri?(data, uri_format) do
-    if valid_iri_chars?(data, :before_query) do
-      uri = Regex.replace(~r/[^\x00-\x7F]/u, data, &URI.encode/1)
-      format_valid?(uri_format, uri)
-    else
-      false
+  defp valid_uri?(data, format, kind) do
+    case uri_encoding(data, format, :ascii) do
+      :ascii -> valid_uri_syntax?(data, kind)
+      :unicode -> valid_uri_syntax?(encode_iri(data, <<>>), kind)
+      :invalid -> false
     end
   end
 
-  # RFC 3987 §2.2 permits raw iprivate characters only in iquery. Check before
-  # percent-encoding, since escaped octets are legal even in a fragment.
-  defp valid_iri_chars?(<<>>, _part), do: true
-  defp valid_iri_chars?(<<??, rest::binary>>, :before_query), do: valid_iri_chars?(rest, :query)
-  defp valid_iri_chars?(<<?#, rest::binary>>, _part), do: valid_iri_chars?(rest, :fragment)
+  defp valid_uri_syntax?(data, :absolute) do
+    match?({:ok, %URI{scheme: s}} when s != nil and s != "", URI.new(data))
+  end
 
-  defp valid_iri_chars?(<<cp::utf8, _::binary>>, part)
-       when part != :query and (cp in 0xE000..0xF8FF or cp in 0xF0000..0xFFFFD or cp in 0x100000..0x10FFFD),
-       do: false
+  defp valid_uri_syntax?(data, :reference), do: match?({:ok, _}, URI.new(data))
 
-  defp valid_iri_chars?(<<_::utf8, rest::binary>>, part), do: valid_iri_chars?(rest, part)
-  defp valid_iri_chars?(_, _part), do: false
+  # RFC 3987 §2.2 excludes the last two code points of each supplementary
+  # plane and starts the plane 14 range at U+E1000, not U+E0000.
+  defguardp is_ucschar(cp)
+            when cp in 0xA0..0xD7FF or cp in 0xF900..0xFDCF or cp in 0xFDF0..0xFFEF or
+                   ((cp in 0x10000..0xDFFFD or cp in 0xE1000..0xEFFFD) and rem(cp, 0x10000) <= 0xFFFD)
 
-  # URI syntax is ASCII. Check raw bytes without decoding percent-encoded octets.
-  defp valid_uri_encoding?(<<>>), do: true
+  defguardp is_iprivate(cp)
+            when cp in 0xE000..0xF8FF or cp in 0xF0000..0xFFFFD or cp in 0x100000..0x10FFFD
 
-  defp valid_uri_encoding?(<<?%, h1, h2, rest::binary>>)
+  # Validate escapes without decoding them. Only IRIs need to track query and
+  # fragment boundaries; URIs must stay ASCII in every component.
+  defp uri_encoding(<<>>, _part, encoding), do: encoding
+
+  defp uri_encoding(<<?%, h1, h2, rest::binary>>, part, encoding)
        when is_ascii_hex?(h1) and is_ascii_hex?(h2),
-       do: valid_uri_encoding?(rest)
+       do: uri_encoding(rest, part, encoding)
 
-  defp valid_uri_encoding?(<<c, rest::binary>>) when c < 0x80 and c != ?%, do: valid_uri_encoding?(rest)
-  defp valid_uri_encoding?(_), do: false
+  defp uri_encoding(<<?%, _::binary>>, _part, _encoding), do: :invalid
+  defp uri_encoding(<<??, rest::binary>>, :iri, encoding), do: uri_encoding(rest, :query, encoding)
+  defp uri_encoding(<<?#, rest::binary>>, part, encoding) when part != :uri, do: uri_encoding(rest, :fragment, encoding)
+  defp uri_encoding(<<c, rest::binary>>, part, encoding) when c < 0x80, do: uri_encoding(rest, part, encoding)
+
+  defp uri_encoding(<<cp::utf8, rest::binary>>, part, _encoding)
+       when part != :uri and (is_ucschar(cp) or (part == :query and is_iprivate(cp))),
+       do: uri_encoding(rest, part, :unicode)
+
+  defp uri_encoding(_, _part, _encoding), do: :invalid
+
+  # Encode only non-ASCII octets. Escaping a space or a delimiter here would
+  # hide invalid syntax from URI.new/1 or change the URI's structure.
+  @hex_digits "0123456789ABCDEF"
+  defp encode_iri(<<>>, acc), do: acc
+  defp encode_iri(<<c, rest::binary>>, acc) when c < 0x80, do: encode_iri(rest, <<acc::binary, c>>)
+
+  defp encode_iri(<<hi::4, lo::4, rest::binary>>, acc) do
+    encode_iri(rest, <<acc::binary, ?%, :binary.at(@hex_digits, hi), :binary.at(@hex_digits, lo)>>)
+  end
 
   defp parse_duration_date_or_week(bin) do
     case consume_digits(bin) do
