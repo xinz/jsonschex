@@ -29,6 +29,10 @@ that can reject a previously allowed key. Conversely, if `^ok$` maps to `false`
 and other keys are allowed, `"ok\n"` is no longer forbidden by that pattern.
 Review both allow and deny rules, including `unevaluatedProperties` in Draft 2020-12.
 
+By default, `.` excludes the four ECMAScript line terminators: LF, CR, U+2028
+and U+2029. Earlier versions excluded only LF. Use `[\s\S]` to match any
+character, including line terminators. Both `\.` and `[.]` match a literal dot.
+
 When upgrading, rebuild cached schemas from their sources and recompile modules
 that embed schemas or use `defvalidator`.
 

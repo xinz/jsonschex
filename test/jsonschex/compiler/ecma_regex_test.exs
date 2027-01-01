@@ -4,7 +4,73 @@ defmodule JSONSchex.Compiler.ECMARegexTest do
 
   doctest JSONSchex.Compiler.ECMARegex
 
+  require JSONSchex.Schema
+  JSONSchex.Schema.defvalidator :check_dot, %{"pattern" => "^.$"}
+
+  test "runtime and generated validators apply dot semantics to strings and object keys" do
+    schemas = [
+      {%{"pattern" => "^.$"}, "\u2028", "é"},
+      {%{"propertyNames" => %{"pattern" => "^.$"}}, %{"\r" => 1}, %{"a" => 1}},
+      {%{"patternProperties" => %{"^.$" => true}, "additionalProperties" => false},
+       %{"\u2029" => 1}, %{"." => 1}}
+    ]
+
+    for draft <- ["draft7", "draft2020_12"], {raw, invalid, valid} <- schemas do
+      assert {:ok, schema} = JSONSchex.compile(raw, draft: draft)
+      assert JSONSchex.valid?(schema, valid)
+      assert :ok = JSONSchex.validate(schema, valid)
+      refute JSONSchex.valid?(schema, invalid)
+      assert {:error, [_ | _]} = JSONSchex.validate(schema, invalid)
+    end
+
+    refute check_dot?("\u2028")
+    assert {:error, [%{rule: :pattern}]} = check_dot("\u2028")
+    assert check_dot?("😀")
+    assert :ok = check_dot("😀")
+  end
+
   describe "compile/1" do
+    test "dot excludes exactly the four ECMAScript line terminators" do
+      assert {:ok, dot} = ECMARegex.compile("^.$")
+      assert {:ok, repeated} = ECMARegex.compile("^a.*b$")
+
+      for char <- ["\n", "\r", "\u2028", "\u2029"] do
+        refute Regex.match?(dot, char)
+        refute Regex.match?(repeated, "a" <> char <> "b")
+      end
+
+      for char <- ["\0", "\t", "\v", "\f", "\u0085", ".", "😀"] do
+        assert Regex.match?(dot, char)
+        assert Regex.match?(repeated, "a" <> char <> "b")
+      end
+    end
+
+    test "literal dots and escaped backslashes keep their meaning" do
+      for source <- [~S"^\.$", "^[.]$"] do
+        assert {:ok, literal} = ECMARegex.compile(source)
+        assert Regex.match?(literal, ".")
+        refute Regex.match?(literal, "x")
+      end
+
+      assert {:ok, escaped} = ECMARegex.compile(~S"^\\.$")
+      assert Regex.match?(escaped, "\\x")
+      refute Regex.match?(escaped, "\\\r")
+
+      assert {:ok, quoted} = ECMARegex.compile(~S"^\Q.()\E.$")
+      assert Regex.match?(quoted, ".()a")
+      refute Regex.match?(quoted, ".()\r")
+    end
+
+    test "dotAll can be enabled and disabled within nested groups" do
+      assert {:ok, scoped} = ECMARegex.compile("^(?s:.).$")
+      assert Regex.match?(scoped, "\nx")
+      refute Regex.match?(scoped, "x\u2028")
+
+      assert {:ok, nested} = ECMARegex.compile("(?is)^(?:.(?-s:.).)$")
+      assert Regex.match?(nested, "\nx\n")
+      refute Regex.match?(nested, "\n\r\n")
+    end
+
     test "non-multiline dollar asserts the actual end, including inside branches and lookaheads" do
       for source <- ["^ok$", "^ok$|^no$", "^ok(?=$)", ~S"^ok\r?$"] do
         assert {:ok, regex} = ECMARegex.compile(source)

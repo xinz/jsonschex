@@ -103,93 +103,136 @@ defmodule JSONSchex.Compiler.ECMARegex do
                                     ~S"\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}" <>
                                     ~S"\x{FF00}-\x{10FFFF}\d"
 
+  @ecma_dot ~S"[^\n\r\x{2028}\x{2029}]"
+
   def compile(pattern) do
     # ECMA-262 permits non-multiline `$` only at the actual end of the input,
     # not before a final LF as PCRE does by default.
     pattern
-    |> translate_ecma_pattern(false, <<>>)
+    |> translate_ecma_pattern([false], <<>>)
     |> Regex.compile([:unicode, :dollar_endonly])
   end
 
-  defp translate_ecma_pattern(<<>>, _in_class, acc), do: acc
+  # The head is the current group's dotAll flag. A class suspends group and
+  # wildcard parsing until its closing bracket.
+  defp translate_ecma_pattern(<<>>, _state, acc), do: acc
+
+  defp translate_ecma_pattern(<<?., rest::binary>>, [false | _] = modes, acc) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, @ecma_dot>>)
+  end
+
+  defp translate_ecma_pattern(<<"(?", flag, _::binary>> = pattern, [current | outer] = modes, acc)
+       when flag in ~c"imsx-" do
+    # Preserve both scoped modifiers (?s:...) and PCRE's inline (?s) extension.
+    case Regex.run(~r/\A\(\?([imsx]*)(?:-([imsx]+))?([:)])/, pattern) do
+      [prefix, enabled, disabled, delimiter] ->
+        dotall = (current or String.contains?(enabled, "s")) and not String.contains?(disabled, "s")
+        parents = if delimiter == ":", do: modes, else: outer
+        <<_::binary-size(byte_size(prefix)), rest::binary>> = pattern
+        translate_ecma_pattern(rest, [dotall | parents], <<acc::binary, prefix::binary>>)
+
+      nil ->
+        <<?(, rest::binary>> = pattern
+        translate_ecma_pattern(rest, [current | modes], <<acc::binary, ?(>>)
+    end
+  end
+
+  defp translate_ecma_pattern(<<?(, rest::binary>>, [current | _] = modes, acc) do
+    translate_ecma_pattern(rest, [current | modes], <<acc::binary, ?(>>)
+  end
+
+  defp translate_ecma_pattern(<<?), rest::binary>>, [_ | [_ | _] = outer], acc) do
+    translate_ecma_pattern(rest, outer, <<acc::binary, ?)>>)
+  end
+
+  # PCRE quoted literals can contain dots, brackets and parentheses.
+  defp translate_ecma_pattern(<<"\\Q", rest::binary>> = pattern, state, acc) do
+    case :binary.split(rest, "\\E") do
+      [literal, tail] ->
+        translate_ecma_pattern(tail, state, <<acc::binary, "\\Q", literal::binary, "\\E">>)
+
+      [_] ->
+        <<acc::binary, pattern::binary>>
+    end
+  end
 
   # Consume escaped backslash pairs first so `\\/`, `\\p{...}`, `\\s`, `\\[`, etc.
   # keep their literal backslash rather than triggering escape transforms on the next token.
-  defp translate_ecma_pattern(<<?\\, ?\\, rest::binary>>, in_class, acc) do
-    translate_ecma_pattern(rest, in_class, <<acc::binary, "\\\\">>)
+  defp translate_ecma_pattern(<<?\\, ?\\, rest::binary>>, state, acc) do
+    translate_ecma_pattern(rest, state, <<acc::binary, "\\\\">>)
   end
 
-  defp translate_ecma_pattern(<<?\\, ?/, rest::binary>>, in_class, acc) do
-    translate_ecma_pattern(rest, in_class, <<acc::binary, ?/>>)
+  defp translate_ecma_pattern(<<?\\, ?/, rest::binary>>, state, acc) do
+    translate_ecma_pattern(rest, state, <<acc::binary, ?/>>)
   end
 
-  defp translate_ecma_pattern(<<?\\, p, ?{, rest::binary>>, in_class, acc) when p in [?p, ?P] do
+  defp translate_ecma_pattern(<<?\\, p, ?{, rest::binary>>, state, acc) when p in [?p, ?P] do
     case :binary.match(rest, "}") do
       {offset, 1} when offset > 0 ->
         content = binary_part(rest, 0, offset)
         tail = binary_part(rest, offset + 1, byte_size(rest) - offset - 1)
         short_code = normalize_property(content)
-        translate_ecma_pattern(tail, in_class, <<acc::binary, ?\\, p, ?{, short_code::binary, ?}>>)
+        translate_ecma_pattern(tail, state, <<acc::binary, ?\\, p, ?{, short_code::binary, ?}>>)
 
       _ ->
-        translate_ecma_pattern(rest, in_class, <<acc::binary, ?\\, p, ?{>>)
+        translate_ecma_pattern(rest, state, <<acc::binary, ?\\, p, ?{>>)
     end
   end
 
-  defp translate_ecma_pattern(<<?\\, ?s, rest::binary>>, true, acc) do
-    translate_ecma_pattern(rest, true, <<acc::binary, @ecma_whitespace_class_body>>)
+  defp translate_ecma_pattern(<<?\\, ?s, rest::binary>>, {:class, _} = state, acc) do
+    translate_ecma_pattern(rest, state, <<acc::binary, @ecma_whitespace_class_body>>)
   end
 
-  defp translate_ecma_pattern(<<?\\, ?s, rest::binary>>, false, acc) do
-    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_whitespace>>)
+  defp translate_ecma_pattern(<<?\\, ?s, rest::binary>>, modes, acc) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, @ecma_whitespace>>)
   end
 
-  defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, true, acc) do
-    translate_ecma_pattern(rest, true, <<acc::binary, @ecma_non_whitespace_class_body>>)
+  defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, {:class, _} = state, acc) do
+    translate_ecma_pattern(rest, state, <<acc::binary, @ecma_non_whitespace_class_body>>)
   end
 
-  defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, false, acc) do
-    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_non_whitespace>>)
+  defp translate_ecma_pattern(<<?\\, ?S, rest::binary>>, modes, acc) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, @ecma_non_whitespace>>)
   end
 
-  defp translate_ecma_pattern(<<?\\, c, rest::binary>>, in_class, acc) do
-    translate_ecma_pattern(rest, in_class, <<acc::binary, ?\\, c>>)
+  defp translate_ecma_pattern(<<?\\, c, rest::binary>>, state, acc) do
+    translate_ecma_pattern(rest, state, <<acc::binary, ?\\, c>>)
   end
 
   # Only mixed classes need the full non-whitespace range expansion.
-  defp translate_ecma_pattern(<<"[\\S]", rest::binary>>, false, acc) do
-    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_non_whitespace>>)
+  defp translate_ecma_pattern(<<"[\\S]", rest::binary>>, modes, acc) when is_list(modes) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, @ecma_non_whitespace>>)
   end
 
-  defp translate_ecma_pattern(<<"[^\\S]", rest::binary>>, false, acc) do
-    translate_ecma_pattern(rest, false, <<acc::binary, @ecma_whitespace>>)
+  defp translate_ecma_pattern(<<"[^\\S]", rest::binary>>, modes, acc) when is_list(modes) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, @ecma_whitespace>>)
   end
 
   # A set and its complement cover every character in both ECMA and PCRE.
-  defp translate_ecma_pattern(<<"[", pair::binary-size(4), "]", rest::binary>>, false, acc)
-       when pair in ["\\s\\S", "\\S\\s"] do
-    translate_ecma_pattern(rest, false, <<acc::binary, "[\\s\\S]">>)
+  defp translate_ecma_pattern(<<"[", pair::binary-size(4), "]", rest::binary>>, modes, acc)
+       when is_list(modes) and pair in ["\\s\\S", "\\S\\s"] do
+    translate_ecma_pattern(rest, modes, <<acc::binary, "[\\s\\S]">>)
   end
 
-  defp translate_ecma_pattern(<<"[^", pair::binary-size(4), "]", rest::binary>>, false, acc)
-       when pair in ["\\s\\S", "\\S\\s"] do
-    translate_ecma_pattern(rest, false, <<acc::binary, "[^\\s\\S]">>)
+  defp translate_ecma_pattern(<<"[^", pair::binary-size(4), "]", rest::binary>>, modes, acc)
+       when is_list(modes) and pair in ["\\s\\S", "\\S\\s"] do
+    translate_ecma_pattern(rest, modes, <<acc::binary, "[^\\s\\S]">>)
   end
 
-  defp translate_ecma_pattern(<<"[^]", rest::binary>>, false, acc) do
-    translate_ecma_pattern(rest, false, <<acc::binary, "[\\s\\S]">>)
+  defp translate_ecma_pattern(<<"[^]", rest::binary>>, modes, acc) when is_list(modes) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, "[\\s\\S]">>)
   end
 
-  defp translate_ecma_pattern(<<?[, rest::binary>>, _in_class, acc) do
-    translate_ecma_pattern(rest, true, <<acc::binary, ?[>>)
+  defp translate_ecma_pattern(<<?[, rest::binary>>, modes, acc) when is_list(modes) do
+    translate_ecma_pattern(rest, {:class, modes}, <<acc::binary, ?[>>)
   end
 
-  defp translate_ecma_pattern(<<?], rest::binary>>, _in_class, acc) do
-    translate_ecma_pattern(rest, false, <<acc::binary, ?]>>)
+  defp translate_ecma_pattern(<<?], rest::binary>>, {:class, modes}, acc) do
+    translate_ecma_pattern(rest, modes, <<acc::binary, ?]>>)
   end
 
-  defp translate_ecma_pattern(<<c, rest::binary>>, in_class, acc) do
-    translate_ecma_pattern(rest, in_class, <<acc::binary, c>>)
+  defp translate_ecma_pattern(<<c, rest::binary>>, state, acc) do
+    translate_ecma_pattern(rest, state, <<acc::binary, c>>)
   end
 
   defp normalize_property("Script=" <> name), do: Map.get(@property_map, name, name)
