@@ -38,7 +38,19 @@ that embed schemas or use `defvalidator`.
 
 ## Predefined pattern shapes
 
-The compiler checks each `pattern` as a regex first. For shapes such as `^active$`, `^x-api-`, or `^[0-9]{4}$`, `JSONSchex.PredefinedPattern` also builds a binary matcher. The schema keeps the original regex for diagnostics. Other patterns, such as `^o+k$`, use the regex engine directly.
+The compiler checks each `pattern` as a regex first. For shapes such as `^active$`, `^x-api-`, or `^[0-9]{4}$`, `JSONSchex.PredefinedPattern` also builds a binary matcher. Other patterns, such as `^o+k$`, use the regex engine directly.
+
+## Pattern mismatches
+
+For either matcher, `JSONSchex.format_error/1` and `to_string/1` show the pattern
+as written in the schema, not the expression translated for the regex engine.
+For example, `^.$` applied to `"xx"` produces `String "xx" does not match pattern: "^.$"`.
+
+`error.context.contrast` remains the compiled `Regex`. If translation changed the
+pattern, `error.context.error_detail` contains `%{pattern_source: source}` on a
+mismatch. Otherwise it is `nil` and the formatter uses `Regex.source/1`.
+Older compiled schemas also fall back to the compiled source. Recompile them
+and any modules embedding them to recover the original spelling.
 
 ## Regex execution failures
 
