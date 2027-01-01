@@ -222,8 +222,8 @@ defmodule JSONSchex.ErrorFormatter do
     "Cannot determine whether input matches pattern #{inspect(pattern)}: regex engine error #{inspect(reason)}"
   end
 
-  defp format_message(%Error{rule: :pattern, context: %{contrast: pattern, input: input}}) do
-    "String #{inspect(input)} does not match pattern: #{inspect(pattern)}"
+  defp format_message(%Error{rule: :pattern, context: %{contrast: _, input: input} = context}) do
+    "String #{inspect(input)} does not match pattern: #{inspect(pattern_source(context))}"
   end
 
   defp format_message(%Error{rule: :format, context: %{contrast: format, input: input}}) do
@@ -231,6 +231,10 @@ defmodule JSONSchex.ErrorFormatter do
   end
 
   defp format_message(%Error{rule: rule}), do: "Validation failed for rule: #{inspect(rule)}"
+
+  defp pattern_source(%{error_detail: %{pattern_source: source}}) when is_binary(source), do: source
+  defp pattern_source(%{contrast: %Regex{} = regex}), do: Regex.source(regex)
+  defp pattern_source(%{contrast: pattern}), do: pattern
 
   # Validation prepends each descent; compiler paths are already root-first.
   defp format_instance_path([_, _ | _] = path), do: format_path(Enum.reverse(path))

@@ -66,6 +66,7 @@
 
 #### Error handling and diagnostics
 
+- Show the original `pattern` in `JSONSchex.format_error/1` and `to_string/1` on mismatches. When translation changes the expression, `context.error_detail` carries `%{pattern_source: source}` and `context.contrast` remains the compiled regex.
 - Return structured compilation errors for malformed keywords, including non-string `$id` and `$dynamicRef` values, instead of raising or applying invalid constraints. ([#32](https://github.com/xinz/jsonschex/pull/32), [#74](https://github.com/xinz/jsonschex/pull/74))
 - Fix `JSONSchex.format_error/1` to display nested schema paths in root-to-leaf order and array indices as decimal numbers without raising `ArgumentError`. ([#56](https://github.com/xinz/jsonschex/pull/56))
 

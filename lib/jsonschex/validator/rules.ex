@@ -97,12 +97,8 @@ defmodule JSONSchex.Validator.Rules do
   def apply_rule(:maxLength, max_length, data, _ctx),
     do: Predicates.check_max_length(data, max_length)
 
-  def apply_rule(:pattern, %{regex: regex, matcher: matcher}, data, _ctx) do
-    Predicates.check_predefined_pattern(data, regex, matcher)
-  end
-
-  def apply_rule(:pattern, %{regex: regex}, data, {path, _, _}) do
-    Predicates.check_pattern(data, regex, path)
+  def apply_rule(:pattern, %{regex: _} = params, data, {path, _, _}) do
+    Predicates.check_pattern(data, params, path)
   end
 
   def apply_rule(:minProperties, min_properties, data, _ctx) when is_map(data) do

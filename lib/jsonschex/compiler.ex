@@ -1389,6 +1389,8 @@ defmodule JSONSchex.Compiler do
             matcher -> %{regex: regex, matcher: matcher}
           end
 
+        # Distinct schema spellings can compile to the same PCRE source.
+        params = if Regex.source(regex) == p, do: params, else: Map.put(params, :pattern_source, p)
         {:ok, %Rule{name: :pattern, params: params}}
 
       {:error, {err, _pos}} ->

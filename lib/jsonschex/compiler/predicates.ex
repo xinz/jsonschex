@@ -544,25 +544,44 @@ defmodule JSONSchex.Compiler.Predicates do
   end
   defp infer_type(_), do: "unknown"
 
-  @doc "Checks `pattern`."
-  @spec check_pattern(term(), Regex.t(), list()) :: :ok | {:error, map()}
-  def check_pattern(data, regex, path) when is_binary(data) do
-    if Pattern.match?(regex, data, path) do
-      :ok
-    else
-      {:error, %ErrorContext{contrast: regex, input: data}}
-    end
+  @typedoc """
+  Compiled `pattern` rule parameters. The regex is retained for diagnostics
+  even when a predefined matcher is used. `pattern_source` stores the original
+  expression only when translation changed it.
+  """
+  @type pattern_params :: %{
+          required(:regex) => Regex.t(),
+          optional(:matcher) => PredefinedPattern.matcher(),
+          optional(:pattern_source) => String.t()
+        }
+
+  @doc "Checks `pattern` using a regex or a compiled rule's parameters."
+  @spec check_pattern(term(), Regex.t() | pattern_params(), list()) :: :ok | {:error, ErrorContext.t()}
+  def check_pattern(data, _, _) when not is_binary(data), do: :ok
+
+  def check_pattern(data, %{regex: _, matcher: matcher} = params, _path) do
+    if PredefinedPattern.match?(matcher, data), do: :ok, else: pattern_error(params, data)
   end
-  def check_pattern(_, _, _), do: :ok
+
+  def check_pattern(data, %{regex: regex} = params, path) do
+    if Pattern.match?(regex, data, path), do: :ok, else: pattern_error(params, data)
+  end
+
+  # Preserve direct callers that pass a compiled regex rather than rule parameters.
+  def check_pattern(data, %Regex{} = regex, path), do: check_pattern(data, %{regex: regex}, path)
 
   @doc false
   @spec check_predefined_pattern(term(), Regex.t(), PredefinedPattern.matcher()) :: :ok | {:error, ErrorContext.t()}
-  def check_predefined_pattern(data, regex, matcher) when is_binary(data) do
-    if PredefinedPattern.match?(matcher, data) do
-      :ok
-    else
-      {:error, %ErrorContext{contrast: regex, input: data}}
-    end
+  def check_predefined_pattern(data, _, _) when not is_binary(data), do: :ok
+  def check_predefined_pattern(data, regex, matcher), do: check_pattern(data, %{regex: regex, matcher: matcher}, [])
+
+  defp pattern_error(params, data) do
+    detail =
+      case params do
+        %{pattern_source: source} -> %{pattern_source: source}
+        _ -> nil
+      end
+
+    {:error, %ErrorContext{contrast: params.regex, input: data, error_detail: detail}}
   end
-  def check_predefined_pattern(_, _, _), do: :ok
 end

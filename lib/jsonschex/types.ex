@@ -204,7 +204,9 @@ defmodule JSONSchex.Types do
     - `error_detail` — **Ancillary detail** needed to disambiguate error variants
       or carry supplementary information. Examples: a regex compilation error
       message, the string `"min"` / `"max"` to distinguish `contains` violations,
-      or a nested `Error` from a remote schema.
+      or a nested `Error` from a remote schema. For `:pattern` mismatches, it is
+      `%{pattern_source: source}` when translation changed the expression and
+      the original text was retained. `contrast` remains the compiled regex.
 
     Use `JSONSchex.format_error/1` (or `to_string/1`) to turn an error into a
     human-readable message rather than inspecting these fields directly.
