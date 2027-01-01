@@ -104,33 +104,45 @@ defmodule JSONSchex.Compiler.ECMARegex do
                                     ~S"\x{FF00}-\x{10FFFF}\d"
 
   @ecma_dot ~S"[^\n\r\x{2028}\x{2029}]"
+  @default_mode {false, false}
+  @modifiers ~r/\A\(\?(\^?)([A-Za-z]*)(?:-([A-Za-z]*))?([:)])/
   @posix_class ~r/\A\[:\^?(?:alnum|alpha|ascii|blank|cntrl|digit|graph|lower|print|punct|space|upper|word|xdigit):\]/
 
   def compile(pattern) do
     # ECMA-262 permits non-multiline `$` only at the actual end of the input,
     # not before a final LF as PCRE does by default.
     pattern
-    |> translate_ecma_pattern([false], <<>>)
+    |> translate_ecma_pattern([@default_mode], <<>>)
     |> Regex.compile([:unicode, :dollar_endonly])
   end
 
-  # The head is the current group's dotAll flag. A class suspends group and
-  # wildcard parsing until its closing bracket.
+  # Each group inherits {dotall, extended}. A character class suspends group,
+  # wildcard and comment parsing until its closing bracket.
   defp translate_ecma_pattern(<<>>, _state, acc), do: acc
 
-  defp translate_ecma_pattern(<<?., rest::binary>>, [false | _] = modes, acc) do
+  defp translate_ecma_pattern(<<?., rest::binary>>, [{false, _} | _] = modes, acc) do
     translate_ecma_pattern(rest, modes, <<acc::binary, @ecma_dot>>)
   end
 
+  defp translate_ecma_pattern(<<"(?#", _::binary>> = pattern, modes, acc) when is_list(modes) do
+    copy_through(pattern, ")", modes, acc)
+  end
+
+  # Follow PCRE's default LF newline convention for extended-mode comments.
+  defp translate_ecma_pattern(<<?#, _::binary>> = pattern, [{_, true} | _] = modes, acc) do
+    copy_through(pattern, "\n", modes, acc)
+  end
+
   defp translate_ecma_pattern(<<"(?", flag, _::binary>> = pattern, [current | outer] = modes, acc)
-       when flag in ~c"imsx-" do
-    # Preserve both scoped modifiers (?s:...) and PCRE's inline (?s) extension.
-    case Regex.run(~r/\A\(\?([imsx]*)(?:-([imsx]+))?([:)])/, pattern) do
-      [prefix, enabled, disabled, delimiter] ->
-        dotall = (current or String.contains?(enabled, "s")) and not String.contains?(disabled, "s")
+       when flag in ~c"imsxUJnra^-" do
+    # PCRE validates the option letters. Only s and x affect translation.
+    case Regex.run(@modifiers, pattern) do
+      [prefix, reset, enabled, disabled, delimiter] ->
+        base = if reset == "^", do: @default_mode, else: current
+        mode = apply_modifiers(base, enabled, disabled)
         parents = if delimiter == ":", do: modes, else: outer
         <<_::binary-size(byte_size(prefix)), rest::binary>> = pattern
-        translate_ecma_pattern(rest, [dotall | parents], <<acc::binary, prefix::binary>>)
+        translate_ecma_pattern(rest, [mode | parents], <<acc::binary, prefix::binary>>)
 
       nil ->
         <<?(, rest::binary>> = pattern
@@ -147,14 +159,8 @@ defmodule JSONSchex.Compiler.ECMARegex do
   end
 
   # PCRE quoted literals can contain dots, brackets and parentheses.
-  defp translate_ecma_pattern(<<"\\Q", rest::binary>> = pattern, state, acc) do
-    case :binary.split(rest, "\\E") do
-      [literal, tail] ->
-        translate_ecma_pattern(tail, state, <<acc::binary, "\\Q", literal::binary, "\\E">>)
-
-      [_] ->
-        <<acc::binary, pattern::binary>>
-    end
+  defp translate_ecma_pattern(<<"\\Q", _::binary>> = pattern, state, acc) do
+    copy_through(pattern, "\\E", state, acc)
   end
 
   # Consume escaped backslash pairs first so `\\/`, `\\p{...}`, `\\s`, `\\[`, etc.
@@ -246,6 +252,23 @@ defmodule JSONSchex.Compiler.ECMARegex do
 
   defp translate_ecma_pattern(<<c, rest::binary>>, state, acc) do
     translate_ecma_pattern(rest, state, <<acc::binary, c>>)
+  end
+
+  defp apply_modifiers({dotall, extended}, enabled, disabled) do
+    dotall = (dotall or String.contains?(enabled, "s")) and not String.contains?(disabled, "s")
+    extended = (extended or String.contains?(enabled, "x")) and not String.contains?(disabled, "x")
+    {dotall, extended}
+  end
+
+  # Leave unterminated regions intact for PCRE to accept or reject.
+  defp copy_through(pattern, delimiter, state, acc) do
+    case :binary.split(pattern, delimiter) do
+      [text, tail] ->
+        translate_ecma_pattern(tail, state, <<acc::binary, text::binary, delimiter::binary>>)
+
+      [_] ->
+        <<acc::binary, pattern::binary>>
+    end
   end
 
   defp normalize_property("Script=" <> name), do: Map.get(@property_map, name, name)
