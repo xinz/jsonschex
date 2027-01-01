@@ -6,7 +6,7 @@
 
 - `JSONSchex.bundle_fragment/2` now defaults to `compact: true` for Draft 2020-12. The selected entry validates as before, but generated copies may omit unused extension paths such as `child.json#/x/leaf`. Pass `compact: false` to preserve the previous layout. ([#89](https://github.com/xinz/jsonschex/pull/89))
 - `JSONSchex.compile/2` now reports an `:invalid_keyword_value` error for empty `allOf`, `anyOf`, or `oneOf` arrays and duplicate strings in `required`, `dependentRequired`, or array-valued `dependencies`. Remove empty combinators and deduplicate these lists. Empty `required` and dependency lists remain valid. ([#75](https://github.com/xinz/jsonschex/pull/75))
-- Outside multiline mode, `$` matches only the end of input, not before a final LF. Match optional line endings explicitly in `pattern`, `propertyNames`, and `patternProperties`. See the [migration examples](guide/regex_validation.md#end-anchors-and-line-endings). ([#64](https://github.com/xinz/jsonschex/pull/64))
+- Outside multiline mode, `$` matches only the end of input, not before a final LF. By default, `.` now excludes CR, U+2028, and U+2029 as well as LF. Match line endings explicitly in `pattern`, `propertyNames`, and `patternProperties`. See the [migration examples](guide/regex_validation.md#end-anchors-and-line-endings). ([#64](https://github.com/xinz/jsonschex/pull/64), [#91](https://github.com/xinz/jsonschex/pull/91))
 - Unresolved `$ref` and `$dynamicRef` targets now stop validation instead of counting as mismatches, even under `not`. `JSONSchex.validate/2` returns only the first resolution failure (`:ref` or `:dynamicRef`). `JSONSchex.valid?/2` returns `false` on failures it encounters but still skips short-circuited branches. Fix missing targets or configure `:loader`. ([#63](https://github.com/xinz/jsonschex/pull/63))
 - Removed `local_ref/1` from `JSONSchex.URIUtil`. Use `JSONSchex.URIUtil.fragment_to_ref/1` instead. ([#29](https://github.com/xinz/jsonschex/pull/29))
 
@@ -39,7 +39,7 @@
 - Discover Draft 2020-12 anchors and resources reached through JSON Pointers, including late `$dynamicAnchor` overrides. Reordering `allOf` no longer causes missing targets or loads the wrong fallback. ([#53](https://github.com/xinz/jsonschex/pull/53), [#79](https://github.com/xinz/jsonschex/pull/79), [#88](https://github.com/xinz/jsonschex/pull/88))
 - Resolve references back to anonymous containing documents identified by `:base_uri` or a URI `:entry` without calling `:loader`. ([#76](https://github.com/xinz/jsonschex/pull/76))
 - Speed up `JSONSchex.URIUtil.resolve/2` and preserve relative `$id` values, explicit default ports, and file targets for empty or fragment-only references. ([#81](https://github.com/xinz/jsonschex/pull/81), [#82](https://github.com/xinz/jsonschex/pull/82))
-- Require `ex_json_pointer` `~> 0.11` to prevent crashes on pointers into boolean schemas. Validation reports a missing reference, fragment compilation and bundling return `entry_not_found`, and `JSONSchex.Ref.resolve_selected/2` returns `:missing_target`. ([#86](https://github.com/xinz/jsonschex/pull/86))
+- Prevent crashes on pointers into boolean schemas. Validation reports a missing reference, fragment compilation and bundling return `entry_not_found`, and `JSONSchex.Ref.resolve_selected/2` returns `:missing_target`. ([#86](https://github.com/xinz/jsonschex/pull/86))
 
 #### Fragment compilation and bundling
 
@@ -55,6 +55,9 @@
 
 #### Regular expressions and formats
 
+- Require `ex_json_pointer` `~> 0.11.1` and accept line feeds and literal `#` in `relative-json-pointer` tokens such as `0/#key`. ([#91](https://github.com/xinz/jsonschex/pull/91))
+- Fix ECMA-262 `.` matching to exclude all four line terminators by default: LF, CR, U+2028, and U+2029. ([#91](https://github.com/xinz/jsonschex/pull/91))
+- Limit raw non-ASCII characters in `iri` and `iri-reference` to the `ucschar` ranges in RFC 3987. Queries also allow private-use characters. ([#91](https://github.com/xinz/jsonschex/pull/91))
 - Speed up common patterns in `patternProperties` and `additionalProperties` and reduce matcher compilation costs. ([#24](https://github.com/xinz/jsonschex/pull/24), [#36](https://github.com/xinz/jsonschex/pull/36), [#39](https://github.com/xinz/jsonschex/pull/39))
 - Fix ECMA-262 escape handling and Unicode whitespace matching for `\S` inside character classes. ([#30](https://github.com/xinz/jsonschex/pull/30), [#47](https://github.com/xinz/jsonschex/pull/47))
 - Reject unmatched quotes and control characters in `email` and `idn-email` local parts. Enforce the 64-byte limit for `idn-email`. ([#69](https://github.com/xinz/jsonschex/pull/69))

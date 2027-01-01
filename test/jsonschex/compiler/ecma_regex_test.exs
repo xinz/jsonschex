@@ -4,7 +4,149 @@ defmodule JSONSchex.Compiler.ECMARegexTest do
 
   doctest JSONSchex.Compiler.ECMARegex
 
+  require JSONSchex.Schema
+  JSONSchex.Schema.defvalidator :check_dot, %{"pattern" => "^.$"}
+
+  test "runtime and generated validators apply dot semantics to strings and object keys" do
+    schemas = [
+      {%{"pattern" => "^.$"}, "\u2028", "é"},
+      {%{"propertyNames" => %{"pattern" => "^.$"}}, %{"\r" => 1}, %{"a" => 1}},
+      {%{"patternProperties" => %{"^.$" => true}, "additionalProperties" => false},
+       %{"\u2029" => 1}, %{"." => 1}}
+    ]
+
+    for draft <- ["draft7", "draft2020_12"], {raw, invalid, valid} <- schemas do
+      assert {:ok, schema} = JSONSchex.compile(raw, draft: draft)
+      assert JSONSchex.valid?(schema, valid)
+      assert :ok = JSONSchex.validate(schema, valid)
+      refute JSONSchex.valid?(schema, invalid)
+      assert {:error, [_ | _]} = JSONSchex.validate(schema, invalid)
+    end
+
+    refute check_dot?("\u2028")
+    assert {:error, [%{rule: :pattern}]} = check_dot("\u2028")
+    assert check_dot?("😀")
+    assert :ok = check_dot("😀")
+  end
+
+  # OTP releases differ in which PCRE extensions they accept.
+  defp assert_pcre_scope(source, valid, invalid) do
+    case Regex.compile(source, [:unicode, :dollar_endonly]) do
+      {:ok, _} ->
+        assert {:ok, regex} = ECMARegex.compile(source)
+        assert Regex.match?(regex, valid), source
+        refute Regex.match?(regex, invalid), source
+
+      {:error, _} ->
+        assert {:error, _} = ECMARegex.compile(source)
+    end
+  end
+
   describe "compile/1" do
+    test "dot excludes exactly the four ECMAScript line terminators" do
+      assert {:ok, dot} = ECMARegex.compile("^.$")
+      assert {:ok, repeated} = ECMARegex.compile("^a.*b$")
+
+      for char <- ["\n", "\r", "\u2028", "\u2029"] do
+        refute Regex.match?(dot, char)
+        refute Regex.match?(repeated, "a" <> char <> "b")
+      end
+
+      for char <- ["\0", "\t", "\v", "\f", "\u0085", ".", "😀"] do
+        assert Regex.match?(dot, char)
+        assert Regex.match?(repeated, "a" <> char <> "b")
+      end
+    end
+
+    test "literal dots and escaped backslashes keep their meaning" do
+      for source <- [~S"^\.$", "^[.]$"] do
+        assert {:ok, literal} = ECMARegex.compile(source)
+        assert Regex.match?(literal, ".")
+        refute Regex.match?(literal, "x")
+      end
+
+      assert {:ok, escaped} = ECMARegex.compile(~S"^\\.$")
+      assert Regex.match?(escaped, "\\x")
+      refute Regex.match?(escaped, "\\\r")
+
+      assert {:ok, quoted} = ECMARegex.compile(~S"^\Q.()\E.$")
+      assert Regex.match?(quoted, ".()a")
+      refute Regex.match?(quoted, ".()\r")
+    end
+
+    test "a POSIX class does not end the enclosing character class" do
+      assert {:ok, filename} = ECMARegex.compile("^[[:alnum:]._-]+$")
+      for value <- ["file.txt", "a_b-1"], do: assert(Regex.match?(filename, value))
+      for value <- ["a_-]", "\n_-]"], do: refute(Regex.match?(filename, value))
+
+      assert {:ok, negated} = ECMARegex.compile("^[[:^digit:].]$")
+      assert Regex.match?(negated, "a")
+      refute Regex.match?(negated, "1")
+    end
+
+    test "only complete POSIX classes consume an inner closing bracket" do
+      assert {:ok, mixed} = ECMARegex.compile("^[[:alpha:][:digit:].].$")
+      for value <- ["a!", "1!", ".!"], do: assert(Regex.match?(mixed, value))
+      refute Regex.match?(mixed, "x\u2028")
+
+      # Without the closing colon, the first ] ends the outer class.
+      assert {:ok, literal} = ECMARegex.compile("^[[:digit].$")
+      assert Regex.match?(literal, "dx")
+      refute Regex.match?(literal, "d\r")
+      assert {:error, _} = ECMARegex.compile("^[[:unknown:].]$")
+    end
+
+    test "dotAll can be enabled and disabled within nested groups" do
+      assert {:ok, scoped} = ECMARegex.compile("^(?s:.).$")
+      assert Regex.match?(scoped, "\nx")
+      refute Regex.match?(scoped, "x\u2028")
+
+      assert {:ok, nested} = ECMARegex.compile("(?is)^(?:.(?-s:.).)$")
+      assert Regex.match?(nested, "\nx\n")
+      refute Regex.match?(nested, "\n\r\n")
+    end
+
+    test "mixed PCRE modifiers preserve dotAll only in their scope" do
+      for flags <- ~w(Us sU ns Js rs aDs s-i) do
+        assert_pcre_scope("^(?#{flags}:.).$", "\nx", "x\u2028")
+      end
+    end
+
+    test "PCRE option resets clear dotAll and extended mode before applying new flags" do
+      assert_pcre_scope("(?s)^(?^).$", "x", "\r")
+      assert_pcre_scope("(?xs)^(?^:#.)#[\n.$", "#x\n", "#\u2029\n")
+      assert_pcre_scope("(?x)^(?^s:#.).$", "#\nx", "#\n\r")
+    end
+
+    test "inline comments cannot open a class or change enclosing modifiers" do
+      assert {:ok, plain} = ECMARegex.compile("^(?#[).$")
+      assert Regex.match?(plain, "a")
+      refute Regex.match?(plain, "\u2028")
+
+      assert {:ok, dotall} = ECMARegex.compile("(?s)^(?#(?-s).$")
+      assert Regex.match?(dotall, "\n")
+      assert {:error, _} = ECMARegex.compile("(?#unterminated")
+    end
+
+    test "extended comments end at LF and ignore brackets, escapes and modifiers" do
+      for source <- ["(?x)^#[\n.$", "^(?x:#(?s)\\Q[\r\n.)$", "(?x)^#(?s)\n.$"] do
+        assert {:ok, regex} = ECMARegex.compile(source)
+        assert Regex.match?(regex, "a"), source
+        refute Regex.match?(regex, "\r"), source
+      end
+
+      assert {:ok, dotall} = ECMARegex.compile("(?xs)^#(?-s)\n.$# trailing [")
+      assert Regex.match?(dotall, "\n")
+    end
+
+    test "literal hashes do not start extended comments" do
+      for source <- ["^#.$", ~S"(?x)^\#.$", "(?x)^[#].$", ~S"(?x)^\Q#\E.$", "(?x)^(?-x:#.)$", "^(?x:)#.$"] do
+        assert {:ok, regex} = ECMARegex.compile(source)
+        assert Regex.match?(regex, "#x"), source
+        refute Regex.match?(regex, "#\u2029"), source
+      end
+    end
+
     test "non-multiline dollar asserts the actual end, including inside branches and lookaheads" do
       for source <- ["^ok$", "^ok$|^no$", "^ok(?=$)", ~S"^ok\r?$"] do
         assert {:ok, regex} = ECMARegex.compile(source)
