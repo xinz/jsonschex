@@ -79,6 +79,28 @@ defmodule JSONSchex.Formats.RegressionTest do
     end
   end
 
+  test "relative JSON Pointer treats control characters and literal hashes as token data after a slash" do
+    format = "relative-json-pointer"
+    valid = ["0/foo\0bar\n\tbaz", "12+1/\n~0/~1", "1-2/a\r\nb", "0/\n", "0/#", "0/#key", "0#", "1+0#", "2"]
+    invalid = ["0\n/a", "1\n", "1#\n", "0+1\n", "01/a", "1+01/a", "0/\n~2", "0/a\n~", "0#/a"]
+
+    for draft <- ["draft7", "draft2020_12"] do
+      {:ok, schema} = JSONSchex.compile(%{"format" => format}, draft: draft, format_assertion: true)
+
+      for value <- valid do
+        assert JSONSchex.valid?(schema, value)
+        assert :ok = JSONSchex.validate(schema, value)
+      end
+
+      for value <- invalid do
+        refute JSONSchex.valid?(schema, value)
+        assert {:error, [%Error{rule: :format, path: [], value: ^value, context: context}]} =
+                 JSONSchex.validate(schema, value)
+        assert %ErrorContext{contrast: ^format, input: ^value} = context
+      end
+    end
+  end
+
   test "format grammars require complete input" do
     assert {:error, _} = Formats.validate("duration", "P1D\n")
     assert {:error, _} = Formats.validate("uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380\n")

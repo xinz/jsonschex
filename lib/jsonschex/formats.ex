@@ -141,8 +141,7 @@ defmodule JSONSchex.Formats do
   end
 
   defp format_valid?("relative-json-pointer", data) do
-    Regex.match?(~r/\A(?:0|[1-9][0-9]*)(?:[+-](?:0|[1-9][0-9]*))?(?:\/(?:[^#].*)?|#)?\z/s, data) and
-      ExJSONPointer.valid_relative_json_pointer?(data)
+    ExJSONPointer.valid_relative_json_pointer?(data)
   end
 
   defp format_valid?("regex", data) do
