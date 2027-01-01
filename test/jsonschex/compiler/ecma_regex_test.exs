@@ -61,6 +61,28 @@ defmodule JSONSchex.Compiler.ECMARegexTest do
       refute Regex.match?(quoted, ".()\r")
     end
 
+    test "a POSIX class does not end the enclosing character class" do
+      assert {:ok, filename} = ECMARegex.compile("^[[:alnum:]._-]+$")
+      for value <- ["file.txt", "a_b-1"], do: assert(Regex.match?(filename, value))
+      for value <- ["a_-]", "\n_-]"], do: refute(Regex.match?(filename, value))
+
+      assert {:ok, negated} = ECMARegex.compile("^[[:^digit:].]$")
+      assert Regex.match?(negated, "a")
+      refute Regex.match?(negated, "1")
+    end
+
+    test "only complete POSIX classes consume an inner closing bracket" do
+      assert {:ok, mixed} = ECMARegex.compile("^[[:alpha:][:digit:].].$")
+      for value <- ["a!", "1!", ".!"], do: assert(Regex.match?(mixed, value))
+      refute Regex.match?(mixed, "x\u2028")
+
+      # Without the closing colon, the first ] ends the outer class.
+      assert {:ok, literal} = ECMARegex.compile("^[[:digit].$")
+      assert Regex.match?(literal, "dx")
+      refute Regex.match?(literal, "d\r")
+      assert {:error, _} = ECMARegex.compile("^[[:unknown:].]$")
+    end
+
     test "dotAll can be enabled and disabled within nested groups" do
       assert {:ok, scoped} = ECMARegex.compile("^(?s:.).$")
       assert Regex.match?(scoped, "\nx")

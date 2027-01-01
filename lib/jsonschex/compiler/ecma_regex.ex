@@ -104,6 +104,7 @@ defmodule JSONSchex.Compiler.ECMARegex do
                                     ~S"\x{FF00}-\x{10FFFF}\d"
 
   @ecma_dot ~S"[^\n\r\x{2028}\x{2029}]"
+  @posix_class ~r/\A\[:\^?(?:alnum|alpha|ascii|blank|cntrl|digit|graph|lower|print|punct|space|upper|word|xdigit):\]/
 
   def compile(pattern) do
     # ECMA-262 permits non-multiline `$` only at the actual end of the input,
@@ -225,6 +226,18 @@ defmodule JSONSchex.Compiler.ECMARegex do
 
   defp translate_ecma_pattern(<<?[, rest::binary>>, modes, acc) when is_list(modes) do
     translate_ecma_pattern(rest, {:class, modes}, <<acc::binary, ?[>>)
+  end
+
+  # In [[:digit:].], the first ] belongs to the POSIX token, not the outer class.
+  defp translate_ecma_pattern(<<"[:", rest::binary>> = pattern, {:class, _} = state, acc) do
+    case Regex.run(@posix_class, pattern) do
+      [token] ->
+        <<_::binary-size(byte_size(token)), tail::binary>> = pattern
+        translate_ecma_pattern(tail, state, <<acc::binary, token::binary>>)
+
+      nil ->
+        translate_ecma_pattern(rest, state, <<acc::binary, "[:">>)
+    end
   end
 
   defp translate_ecma_pattern(<<?], rest::binary>>, {:class, modes}, acc) do
