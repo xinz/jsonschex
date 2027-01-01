@@ -39,7 +39,7 @@
 - Discover Draft 2020-12 anchors and resources reached through JSON Pointers, including late `$dynamicAnchor` overrides. Reordering `allOf` no longer causes missing targets or loads the wrong fallback. ([#53](https://github.com/xinz/jsonschex/pull/53), [#79](https://github.com/xinz/jsonschex/pull/79), [#88](https://github.com/xinz/jsonschex/pull/88))
 - Resolve references back to anonymous containing documents identified by `:base_uri` or a URI `:entry` without calling `:loader`. ([#76](https://github.com/xinz/jsonschex/pull/76))
 - Speed up `JSONSchex.URIUtil.resolve/2` and preserve relative `$id` values, explicit default ports, and file targets for empty or fragment-only references. ([#81](https://github.com/xinz/jsonschex/pull/81), [#82](https://github.com/xinz/jsonschex/pull/82))
-- Require `ex_json_pointer` `~> 0.11` to prevent crashes on pointers into boolean schemas. Validation reports a missing reference, fragment compilation and bundling return `entry_not_found`, and `JSONSchex.Ref.resolve_selected/2` returns `:missing_target`. ([#86](https://github.com/xinz/jsonschex/pull/86))
+- Prevent crashes on pointers into boolean schemas. Validation reports a missing reference, fragment compilation and bundling return `entry_not_found`, and `JSONSchex.Ref.resolve_selected/2` returns `:missing_target`. ([#86](https://github.com/xinz/jsonschex/pull/86))
 
 #### Fragment compilation and bundling
 
@@ -55,6 +55,9 @@
 
 #### Regular expressions and formats
 
+- Require `ex_json_pointer` `~> 0.11.1` and accept line feeds and literal `#` in `relative-json-pointer` tokens such as `0/#key`.
+- Fix ECMA-262 `.` matching to exclude all four line terminators by default: LF, CR, U+2028, and U+2029.
+- Reject raw Unicode private-use characters outside the query component of `iri` and `iri-reference` values.
 - Speed up common patterns in `patternProperties` and `additionalProperties` and reduce matcher compilation costs. ([#24](https://github.com/xinz/jsonschex/pull/24), [#36](https://github.com/xinz/jsonschex/pull/36), [#39](https://github.com/xinz/jsonschex/pull/39))
 - Fix ECMA-262 escape handling and Unicode whitespace matching for `\S` inside character classes. ([#30](https://github.com/xinz/jsonschex/pull/30), [#47](https://github.com/xinz/jsonschex/pull/47))
 - Reject unmatched quotes and control characters in `email` and `idn-email` local parts. Enforce the 64-byte limit for `idn-email`. ([#69](https://github.com/xinz/jsonschex/pull/69))
