@@ -3,6 +3,21 @@ defmodule JSONSchex.Test.ValidatorEvaluatedKeysMergeTest do
 
   alias JSONSchex.Types.{Rule, Schema, ValidationContext}
 
+  test "empty rules preserve incoming annotations without entering a child scope" do
+    assert {:ok, root} = JSONSchex.compile(%{})
+    context = ValidationContext.from_root_schema(root)
+    scoped = %Schema{rules: [], source_id: "https://example.test/child", needs_scope_update: true}
+
+    # Older embedded schemas lack both the dispatch flag and the metadata
+    # needed to switch resource owners. Empty rules must not read either.
+    legacy = Map.drop(scoped, [:needs_scope_update, :document_dialect, :owner_id])
+
+    for schema <- [root, scoped, legacy], evaluated <- [nil, MapSet.new(["seed"])] do
+      assert {:ok, ^evaluated} =
+               JSONSchex.Validator.validate_entry(schema, %{}, ["child"], context, evaluated)
+    end
+  end
+
   test "allOf unions overlapping and disjoint successful evaluated keys" do
     assert {:ok, schema} =
              JSONSchex.compile(%{
