@@ -65,10 +65,25 @@ defmodule JSONSchex.Draft202012.ScopeScanner do
   defp scan_schema_at_base(schema, base, owner, acc) do
     acc = collect_scope(schema, base, owner, acc)
 
-    SchemaTraversal.reduce_scope_subschemas(schema, acc, fn subschema, acc ->
-      do_scan_schema(subschema, base, owner, acc)
-    end)
+    if scalar_leaf?(schema) do
+      acc
+    else
+      SchemaTraversal.reduce_scope_subschemas(schema, acc, fn subschema, acc ->
+        do_scan_schema(subschema, base, owner, acc)
+      end)
+    end
   end
+
+  # Bound the temporary values list and avoid building it for enum arrays.
+  # Even a string schema can contain $defs or allOf, but boolean subschemas
+  # cannot declare scopes.
+  defp scalar_leaf?(%{"type" => type} = schema)
+       when type in ~w(string integer number boolean null) and map_size(schema) <= 8 and
+              not is_map_key(schema, "enum") do
+    not Enum.any?(Map.values(schema), &(is_map(&1) or is_list(&1)))
+  end
+
+  defp scalar_leaf?(_), do: false
 
   defp do_scan_document(entries, base_uri, owner, acc, role, path)
        when SchemaTraversal.is_named_map(role, entries, path) do

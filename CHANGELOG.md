@@ -31,6 +31,7 @@
 
 #### Schema compilation and reference resolution
 
+- Speed up Draft 2020-12 compilation by skipping the search for child scopes in small scalar schemas without nested objects or arrays.
 - Speed up local `$ref` and `$dynamicRef` lookups and preserve the root `$id` when resolving cached `$defs` targets. ([#23](https://github.com/xinz/jsonschex/pull/23), [#25](https://github.com/xinz/jsonschex/pull/25))
 - Resolve JSON Pointers against the target resource and its rules, including cached remote targets, anonymous resources, and paths crossing embedded `$id` boundaries. ([#28](https://github.com/xinz/jsonschex/pull/28), [#37](https://github.com/xinz/jsonschex/pull/37), [#41](https://github.com/xinz/jsonschex/pull/41), [#60](https://github.com/xinz/jsonschex/pull/60))
 - Keep remote anchors separate from the caller's anchors, including when `:loader` returns an empty `:base_uri`. Respect outer Draft 2020-12 `$dynamicAnchor` overrides on remote loads. ([#29](https://github.com/xinz/jsonschex/pull/29), [#42](https://github.com/xinz/jsonschex/pull/42))
