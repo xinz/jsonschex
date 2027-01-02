@@ -80,6 +80,47 @@ defmodule JSONSchex.Test.SchemaTraversal do
              {%{}, MapSet.new(["#/definitions/child"])}
   end
 
+  test "scalar leaves retain local declarations and references on either side of the size cutoff" do
+    base = "https://example.test/leaf"
+    leaf = %{
+      "type" => "string",
+      "$id" => base,
+      "$anchor" => "static",
+      "$dynamicAnchor" => "dynamic",
+      "$ref" => "#static",
+      "$dynamicRef" => "#dynamic",
+      "if" => true,
+      "then" => false
+    }
+
+    for schema <- [leaf, Map.put(leaf, "minLength", 1)] do
+      {scopes, refs, owners} = ScopeScanner.scan_schema(schema, with_resource_contexts: true)
+      assert refs == MapSet.new(["#static", "#dynamic"])
+
+      for uri <- [base, base <> "#static", base <> "#dynamic"] do
+        assert scopes[uri] == schema
+        assert owners[uri] == %{raw: schema, source_id: base}
+      end
+    end
+  end
+
+  test "scalar types do not hide child scopes in maps or lists" do
+    child = %{"$anchor" => "child"}
+
+    for type <- ~w(string integer number boolean null),
+        {keyword, value} <- [{"$defs", %{"x" => child}}, {"allOf", [true, child]}, {"if", child}] do
+      schema = %{"type" => type, keyword => value}
+      assert {%{"#child" => ^child}, _} = ScopeScanner.scan_schema(schema)
+    end
+  end
+
+  test "a scalar schema can select a typed leaf in enum without exposing its siblings" do
+    target = %{"type" => "integer", "$anchor" => "selected"}
+    schema = %{"type" => "string", "$ref" => "#/enum/0", "enum" => [target, %{"$anchor" => "ignored"}]}
+
+    assert ScopeScanner.scan_schema(schema) == {%{"#selected" => target}, MapSet.new(["#/enum/0"])}
+  end
+
   test "path-aware scope traversal visits the same children at their actual list and map locations" do
     schema = %{
       "allOf" => [false, %{"const" => 1}],
