@@ -43,6 +43,7 @@
 
 #### Fragment compilation and bundling
 
+- Speed up fallback anchor discovery in `JSONSchex.bundle_fragment/2` by skipping scalar children, traversing arrays without intermediate index lists, and using a keyword lookup table for Draft 2020-12 schema detection.
 - Fix `JSONSchex.compile_fragment/2` and `JSONSchex.bundle_fragment/2` to distinguish OpenAPI containers from instance data. Explicit entries inside `const`, `enum`, `default`, or `examples` resolve without scanning unrelated values. ([#31](https://github.com/xinz/jsonschex/pull/31), [#43](https://github.com/xinz/jsonschex/pull/43), [#44](https://github.com/xinz/jsonschex/pull/44))
 - Align inherited base URIs, resource boundaries, and negative array index handling in `compile_fragment/2` with JSON Pointer resolution. ([#38](https://github.com/xinz/jsonschex/pull/38))
 - Avoid exponential traversal of shared schemas during Draft 2020-12 compilation and bundling in both drafts. Bundling may request external resources in a different order. ([#58](https://github.com/xinz/jsonschex/pull/58), [#59](https://github.com/xinz/jsonschex/pull/59))

@@ -425,12 +425,14 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     end)
   end
 
+  defguardp is_container(value) when is_map(value) or is_list(value)
+
   defp do_index_fallback_anchors(index, entries, base_uri, path, role, entry_path, context)
        when SchemaTraversal.is_named_map(role, entries, entry_path) do
     child_role = SchemaTraversal.named_child_role(role)
 
     Enum.reduce(entries, index, fn
-      {key, child}, acc when SchemaTraversal.is_traversable_entry(role, child) ->
+      {key, child}, acc when is_container(child) and SchemaTraversal.is_traversable_entry(role, child) ->
         rest = SchemaTraversal.child_path(entry_path, key)
         do_index_fallback_anchors(acc, child, base_uri, [key | path], child_role, rest, context)
 
@@ -447,7 +449,7 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
     # An explicitly selected subtree is indexed independently by walk_reachable/4.
     # The fallback must never open ignored siblings just to reach that entry.
     Enum.reduce(children, index, fn {key, child}, acc ->
-      if schema_context? and SchemaTraversal.instance_annotation?(key, child) do
+      if not is_container(child) or (schema_context? and SchemaTraversal.instance_annotation?(key, child)) do
         acc
       else
         child_role = SchemaTraversal.document_child_role(role, schema_context?, key, child)
@@ -462,16 +464,25 @@ defmodule JSONSchex.Compiler.Fragment.Bundle do
 
   defp do_index_fallback_anchors(index, value, base_uri, path, role, entry_path, context) when is_list(value) do
     entry_path = SchemaTraversal.list_path(value, entry_path)
-
-    value
-    |> Enum.with_index()
-    |> Enum.reduce(index, fn {child, position}, acc ->
-      rest = SchemaTraversal.child_path(entry_path, position)
-      do_index_fallback_anchors(acc, child, base_uri, [position | path], role, rest, context)
-    end)
+    index_fallback_list(value, 0, index, base_uri, path, role, entry_path, context)
   end
 
   defp do_index_fallback_anchors(index, _value, _base_uri, _path, _role, _entry_path, _context), do: index
+
+  # Keep original positions without materializing an indexed list or paths for scalars.
+  defp index_fallback_list([], _position, index, _base_uri, _path, _role, _entry_path, _context), do: index
+
+  defp index_fallback_list([child | tail], position, index, base_uri, path, role, entry_path, context) do
+    index =
+      if is_container(child) do
+        rest = SchemaTraversal.child_path(entry_path, position)
+        do_index_fallback_anchors(index, child, base_uri, [position | path], role, rest, context)
+      else
+        index
+      end
+
+    index_fallback_list(tail, position + 1, index, base_uri, path, role, entry_path, context)
+  end
 
   defp fallback_scope(value, role, base, "draft7") do
     schema? = SchemaTraversal.schema_context?(value, role, "draft7")

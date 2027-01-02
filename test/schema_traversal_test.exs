@@ -20,6 +20,28 @@ defmodule JSONSchex.Test.SchemaTraversal do
     assert ScopeRules.schema_candidate?(%{"dependencies" => %{"a" => ["b"]}})
   end
 
+  test "document shape inference distinguishes schema values from similarly named extensions" do
+    for {key, valid, invalid} <- [
+          {"$ref", "#target", %{}},
+          {"type", ["null", "string"], false},
+          {"properties", %{"flag" => false}, %{"flag" => []}},
+          {"dependencies", %{"a" => ["b"]}, %{"a" => 1}},
+          {"dependentRequired", %{"a" => ["b"]}, %{"a" => true}},
+          {"$vocabulary", %{"uri" => false}, %{"uri" => 1}},
+          {"prefixItems", [true], %{}},
+          {"items", [true], "items"},
+          {"then", false, []},
+          {"minimum", 1.5, "1.5"},
+          {"uniqueItems", true, 1}
+        ] do
+      assert SchemaTraversal.schema_candidate?(%{key => valid, "x" => []})
+      refute SchemaTraversal.schema_candidate?(%{key => invalid, "x" => []})
+    end
+
+    assert SchemaTraversal.schema_candidate?(%{"const" => nil})
+    refute SchemaTraversal.schema_candidate?(%{"default" => %{}, "nested" => [%{"$ref" => "#target"}]})
+  end
+
   test "Draft 7 scope filtering keeps extensions and only active additionalItems" do
     schema = %{"$defs" => %{}, "additionalItems" => false, "extension" => 1}
     tuple = Map.put(schema, "items", [true])
