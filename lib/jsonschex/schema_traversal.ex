@@ -29,6 +29,22 @@ defmodule JSONSchex.SchemaTraversal do
   )
   @list_value_keywords ~w(required enum examples)
   @boolean_value_keywords ~w(uniqueItems readOnly writeOnly deprecated)
+  # Extension keys are common in document scans. Classify each key once instead
+  # of testing it against every keyword group before rejecting it. Matching
+  # literal keys before this lookup can allocate a binary match context per key.
+  @candidate_shapes (for {shape, keys} <- [
+                           string: @string_value_keywords,
+                           schema_map: ["dependencies" | @document_schema_map_keywords],
+                           list: @schema_list_keywords ++ @list_value_keywords,
+                           schema: @document_single_schema_keywords,
+                           number: @numeric_value_keywords,
+                           boolean: @boolean_value_keywords,
+                           dependent_required: ["dependentRequired"],
+                           vocabulary: ["$vocabulary"],
+                           const: ["const"]
+                         ],
+                         key <- keys, into: %{}, do: {key, shape})
+
   @instance_values ~w(const default)
   @instance_lists ~w(examples enum)
 
@@ -124,37 +140,20 @@ defmodule JSONSchex.SchemaTraversal do
 
   @doc false
   def schema_candidate?(map) when is_map(map) do
-    Enum.any?(map, fn
-      {key, value} when key in @string_value_keywords ->
-        is_binary(value) or (key == "type" and is_list(value))
-
-      {key, value} when key in @document_schema_map_keywords or key == "dependencies" ->
-        schema_map_candidate?(key, value)
-
-      {"dependentRequired", value} ->
-        is_map(value) and Enum.all?(value, fn {_k, v} -> is_list(v) end)
-
-      {"$vocabulary", value} ->
-        is_map(value) and Enum.all?(value, fn {_k, v} -> is_boolean(v) end)
-
-      {key, value} when key in @schema_list_keywords or key in @list_value_keywords ->
-        is_list(value)
-
-      {key, value} when key in @document_single_schema_keywords ->
-        is_map(value) or is_boolean(value) or (key == "items" and is_list(value))
-
-      {key, value} when key in @numeric_value_keywords ->
-        is_number(value)
-
-      {key, value} when key in @boolean_value_keywords ->
-        is_boolean(value)
-
-      # Unlike `const`, `default` alone may name an OpenAPI response.
-      {"const", _value} ->
-        true
-
-      _ ->
-        false
+    Enum.any?(map, fn {key, value} ->
+      case Map.get(@candidate_shapes, key) do
+        :string -> is_binary(value) or (key == "type" and is_list(value))
+        :schema_map -> schema_map_candidate?(key, value)
+        :list -> is_list(value)
+        :schema -> is_map(value) or is_boolean(value) or (key == "items" and is_list(value))
+        :number -> is_number(value)
+        :boolean -> is_boolean(value)
+        :dependent_required -> is_map(value) and Enum.all?(value, fn {_k, v} -> is_list(v) end)
+        :vocabulary -> is_map(value) and Enum.all?(value, fn {_k, v} -> is_boolean(v) end)
+        # Unlike `const`, `default` alone may name an OpenAPI response.
+        :const -> true
+        nil -> false
+      end
     end)
   end
 

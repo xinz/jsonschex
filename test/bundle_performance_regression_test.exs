@@ -659,6 +659,22 @@ defmodule JSONSchex.Test.BundlePerformanceRegression do
            "quadrupling candidates used #{large_work} vs #{small_work} reductions"
   end
 
+  test "scalar siblings still count toward positive and negative fallback entry positions" do
+    for {draft, anchor} <- [{"draft7", %{"$id" => "#hit"}}, {"draft2020_12", %{"$anchor" => "hit"}}],
+        entry <- ["#/x/1", "#/x/-2"] do
+      # The last item is a document container, not the selected schema. Its
+      # default key must remain traversable to find the nested fallback anchor.
+      target = Map.put(anchor, "type", "integer")
+      doc = %{"x" => [nil, %{"$ref" => "#hit"}, %{"default" => [false, 42, ["x", target]]}]}
+      opts = [entry: entry, draft: draft, base_uri: "/api/root.json", loader: &flunk/1]
+
+      assert {:ok, bundle} = JSONSchex.bundle_fragment(doc, opts)
+      assert {:ok, compiled} = JSONSchex.compile(bundle, draft: draft, loader: &flunk/1)
+      assert :ok = JSONSchex.validate(compiled, 1)
+      assert {:error, [%{rule: :type}]} = JSONSchex.validate(compiled, "1")
+    end
+  end
+
   test "fallback ambiguity counts distinct paths, not keywords or equal values" do
     candidate = %{"$anchor" => "same", "$dynamicAnchor" => "same", "type" => "integer"}
     document = %{
