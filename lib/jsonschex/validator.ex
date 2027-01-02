@@ -120,7 +120,9 @@ defmodule JSONSchex.Validator do
     end
   end
 
-  def validate_entry(%Schema{rules: []}, _data, _path, _context, evaluated) do
+  # Match the same fields as the following clauses so the BEAM can fetch
+  # rules and needs_scope_update together, even for non-empty schemas.
+  def validate_entry(%Schema{rules: [], needs_scope_update: false}, _data, _path, _context, evaluated) do
     {:ok, evaluated}
   end
 
@@ -201,6 +203,12 @@ defmodule JSONSchex.Validator do
       ) do
     ctx = {path, initial_evaluated, context}
     run_rules(rules, data, path, context, initial_evaluated, ctx, [])
+  end
+
+  # Empty schemas never need a child context, even when the scope flag is
+  # true or missing from an older embedded schema.
+  def validate_entry(%Schema{rules: []}, _data, _path, _context, evaluated) do
+    {:ok, evaluated}
   end
 
   def validate_entry(
